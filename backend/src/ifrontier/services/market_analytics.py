@@ -60,6 +60,34 @@ def _volatility(prices: List[float], window: int) -> Optional[float]:
     return float(pstdev(returns))
 
 
+def _game_day_baseline(cfg, gt) -> datetime:
+    """游戏时间模式下，当前游戏日 00:00 对应的真实时钟时刻。
+
+    游戏时钟 = 真实流逝时间 × time_speed_multiplier，因此一个游戏日
+    边界在真实时钟上每隔 seconds_per_game_day / multiplier 秒出现一次。
+    不除以倍率会把 baseline 推到未来，导致所有真实成交被排除。
+    """
+    multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
+    if multiplier <= 0:
+        multiplier = 1.0
+    return cfg.epoch_utc + timedelta(
+        seconds=int(gt.game_day_index) * int(cfg.seconds_per_game_day) / multiplier
+    )
+
+
+def _quote_baseline(cfg, gt) -> datetime:
+    """涨跌幅对比基准（昨收 / 参考价起点）。
+
+    非加速（multiplier=1）时用游戏日 00:00 作“昨收”分界，保持日环比语义；
+    加速（multiplier>1）时“今日”窗口过窄（可能仅几秒真实时间），改用游戏起点
+    累计涨跌，让 top gainers/losers 在演示中有意义。
+    """
+    multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
+    if multiplier > 1.0:
+        return cfg.epoch_utc
+    return _game_day_baseline(cfg, gt)
+
+
 def get_quote(symbol: str, *, series_limit: int = 200) -> MarketQuote:
     prices = get_price_series(symbol=symbol, limit=series_limit)
     last_price = get_last_price(symbol)
@@ -89,8 +117,8 @@ def get_quote(symbol: str, *, series_limit: int = 200) -> MarketQuote:
             except Exception:
                 now_dt = None
         gt = game_time_now(cfg=cfg, real_now_utc=now_dt)
-        # 游戏时间模式：基准时间是今日凌晨（游戏日 00:00）
-        baseline_time = cfg.epoch_utc + timedelta(seconds=int(gt.game_day_index) * int(cfg.seconds_per_game_day))
+        # 游戏时间模式：基准时间 = 昨收分界（加速时取游戏起点累计）
+        baseline_time = _quote_baseline(cfg, gt)
     else:
         # 实时模式：基准时间是今日 UTC 凌晨
         now = datetime.now(timezone.utc)
@@ -193,17 +221,12 @@ def get_market_summary() -> MarketSummary:
     """获取全市场统计摘要"""
     cfg = load_game_time_config_from_env()
     baseline_time = None
-    
+
     if cfg.enabled:
-        now_iso = os.getenv("IF_GAME_NOW_UTC")
-        now_dt = None
-        if now_iso:
-            try:
-                now_dt = datetime.fromisoformat(now_iso)
-            except Exception:
-                now_dt = None
-        gt = game_time_now(cfg=cfg, real_now_utc=now_dt)
-        baseline_time = cfg.epoch_utc + timedelta(seconds=int(gt.game_day_index) * int(cfg.seconds_per_game_day))
+        # 游戏时间模式（可能带加速倍率）：统计窗口取游戏起点至今的累计成交，
+        # 避免“今日”窗口在加速下过窄（一个游戏日可能只有几秒真实时间），
+        # 导致前端演示看不到成交数。
+        baseline_time = cfg.epoch_utc
     else:
         now = datetime.now(timezone.utc)
         baseline_time = now.replace(hour=0, minute=0, second=0, microsecond=0)

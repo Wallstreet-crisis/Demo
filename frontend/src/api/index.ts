@@ -115,6 +115,17 @@ export type RoomGameSettings = {
   mass_bankruptcy_mode?: boolean | null
   min_active_players?: number | null
   scenario_id?: string | null
+  ai_simulation_mode?: boolean | null
+  small_news_interval_seconds?: number | null
+  chain_interval_seconds?: number | null
+  game_time_enabled?: boolean | null
+  game_epoch_utc?: string | null
+  seconds_per_game_day?: number | null
+  time_speed_multiplier?: number | null
+  trading_ratio?: number | null
+  closing_buffer_ratio?: number | null
+  holiday_every_days?: number | null
+  holiday_length_days?: number | null
   news_store_items?: RoomNewsStoreItemConfig[]
 }
 

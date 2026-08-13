@@ -532,6 +532,13 @@ class NewsTickEngine:
                     )
                     if broadcast_ev:
                         events.append(broadcast_ev.model_dump(mode="json"))
+                        # 剧情树新闻同样触发 commonbot 决策/下单，保持市场流动性
+                        emergency_events = self._commonbot_emergency_runner.maybe_react(
+                            broadcast_event=broadcast_ev,
+                            force=True,
+                        )
+                        for eev in emergency_events:
+                            events.append(eev.model_dump(mode="json"))
                     
         return events
 

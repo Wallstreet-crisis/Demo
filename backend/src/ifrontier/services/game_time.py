@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import time as _time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, Dict
 
 
 def _default_epoch_utc() -> datetime:
@@ -22,6 +24,9 @@ class GameTimeConfig:
     holiday_every_days: int
     holiday_length_days: int
 
+    # 时间加速倍率：游戏时钟相对真实时间流逝的倍数（1.0 = 实时）。
+    time_speed_multiplier: float = 1.0
+
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
     if value is None:
@@ -34,52 +39,112 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return default
 
 
-def load_game_time_config_from_env() -> GameTimeConfig:
-    enabled = _parse_bool(os.getenv("IF_GAME_TIME_ENABLED"), default=False)
+def _parse_epoch_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
 
-    epoch = None
-    epoch_raw = os.getenv("IF_GAME_EPOCH_UTC")
-    if epoch_raw:
-        try:
-            epoch = datetime.fromisoformat(epoch_raw)
-            if epoch.tzinfo is None:
-                epoch = epoch.replace(tzinfo=timezone.utc)
-            epoch = epoch.astimezone(timezone.utc)
-        except Exception:
-            epoch = _default_epoch_utc()
-    elif enabled:
+
+# 房间级时间配置读取缓存（避免每个 tick 都重读 meta.json）
+_ROOM_OVERRIDE_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_ROOM_OVERRIDE_TTL = 2.0
+
+
+def _room_time_overrides() -> Dict[str, Any]:
+    """读取当前房间的 game_settings 时间覆盖项（房间隔离，不影响其他房间）。"""
+    try:
+        from ifrontier.infra.sqlite.db import room_id_var
+        from ifrontier.app.room_meta import load_room_meta
+        room_id = room_id_var.get()
+        if not room_id:
+            return {}
+        now = _time.monotonic()
+        cache_hit = _ROOM_OVERRIDE_CACHE.get(room_id)
+        if cache_hit and (now - cache_hit[0]) < _ROOM_OVERRIDE_TTL:
+            return cache_hit[1]
+        meta = load_room_meta(room_id)
+        overrides: Dict[str, Any] = {}
+        if meta is not None and meta.game_settings is not None:
+            gs = meta.game_settings
+            if gs.seconds_per_game_day is not None:
+                overrides["seconds_per_game_day"] = int(gs.seconds_per_game_day)
+            if gs.time_speed_multiplier is not None:
+                overrides["time_speed_multiplier"] = float(gs.time_speed_multiplier)
+            if gs.game_time_enabled is not None:
+                overrides["enabled"] = bool(gs.game_time_enabled)
+            if gs.game_epoch_utc:
+                overrides["epoch_utc"] = str(gs.game_epoch_utc)
+            if gs.trading_ratio is not None:
+                overrides["trading_ratio"] = float(gs.trading_ratio)
+            if gs.closing_buffer_ratio is not None:
+                overrides["closing_buffer_ratio"] = float(gs.closing_buffer_ratio)
+            if gs.holiday_every_days is not None:
+                overrides["holiday_every_days"] = int(gs.holiday_every_days)
+            if gs.holiday_length_days is not None:
+                overrides["holiday_length_days"] = int(gs.holiday_length_days)
+        _ROOM_OVERRIDE_CACHE[room_id] = (now, overrides)
+        return overrides
+    except Exception:
+        return {}
+
+
+def _refresh_room_override_cache(room_id: str) -> None:
+    """房间 meta 更新时使其时间覆盖项立即失效。"""
+    _ROOM_OVERRIDE_CACHE.pop(room_id, None)
+
+
+def load_game_time_config_from_env() -> GameTimeConfig:
+    overrides = _room_time_overrides()
+
+    enabled = _parse_bool(os.getenv("IF_GAME_TIME_ENABLED"), default=False)
+    if "enabled" in overrides:
+        enabled = bool(overrides["enabled"])
+
+    epoch = _parse_epoch_utc(overrides.get("epoch_utc") or os.getenv("IF_GAME_EPOCH_UTC"))
+    if epoch is None and enabled:
         from ifrontier.infra.sqlite.db import get_connection
-        conn = get_connection()
-        row = conn.execute("SELECT value FROM game_meta WHERE key = 'epoch_utc'").fetchone()
-        if row:
-            try:
-                epoch = datetime.fromisoformat(row[0])
-                if epoch.tzinfo is None:
-                    epoch = epoch.replace(tzinfo=timezone.utc)
-            except Exception:
-                epoch = None
+        try:
+            conn = get_connection()
+            row = conn.execute("SELECT value FROM game_meta WHERE key = 'epoch_utc'").fetchone()
+            if row:
+                epoch = _parse_epoch_utc(row[0])
+        except Exception:
+            epoch = None
 
     if epoch is None:
         epoch = _default_epoch_utc()
-        
+
         # Persist if enabled
         if enabled:
             from ifrontier.infra.sqlite.db import get_connection
-            conn = get_connection()
-            with conn:
-                conn.execute("INSERT OR REPLACE INTO game_meta(key, value) VALUES ('epoch_utc', ?)", (epoch.isoformat(),))
+            try:
+                conn = get_connection()
+                with conn:
+                    conn.execute("INSERT OR REPLACE INTO game_meta(key, value) VALUES ('epoch_utc', ?)", (epoch.isoformat(),))
+            except Exception:
+                pass
 
-    seconds_per_game_day = int(os.getenv("IF_SECONDS_PER_GAME_DAY") or "120")  #120秒一天
+    seconds_per_game_day = int(overrides.get("seconds_per_game_day") or os.getenv("IF_SECONDS_PER_GAME_DAY") or "120")
     if seconds_per_game_day <= 0:
         seconds_per_game_day = 1200
 
-    trading_ratio = float(os.getenv("IF_TRADING_RATIO") or "0.85")
-    closing_ratio = float(os.getenv("IF_CLOSING_BUFFER_RATIO") or "0.15")
+    time_speed_multiplier = float(overrides.get("time_speed_multiplier") or os.getenv("IF_GAME_TIME_SPEED_MULTIPLIER") or "1.0")
+    if time_speed_multiplier <= 0:
+        time_speed_multiplier = 1.0
+
+    trading_ratio = float(overrides.get("trading_ratio") or os.getenv("IF_TRADING_RATIO") or "0.85")
+    closing_ratio = float(overrides.get("closing_buffer_ratio") or os.getenv("IF_CLOSING_BUFFER_RATIO") or "0.15")
     if trading_ratio <= 0 or closing_ratio <= 0 or abs((trading_ratio + closing_ratio) - 1.0) > 1e-6:
         trading_ratio, closing_ratio = 0.85, 0.15
 
-    holiday_every_days = int(os.getenv("IF_HOLIDAY_EVERY_DAYS") or "6")
-    holiday_length_days = int(os.getenv("IF_HOLIDAY_LENGTH_DAYS") or "1")
+    holiday_every_days = int(overrides.get("holiday_every_days") or os.getenv("IF_HOLIDAY_EVERY_DAYS") or "6")
+    holiday_length_days = int(overrides.get("holiday_length_days") or os.getenv("IF_HOLIDAY_LENGTH_DAYS") or "1")
     if holiday_every_days < 0:
         holiday_every_days = 0
     if holiday_length_days < 0:
@@ -93,6 +158,7 @@ def load_game_time_config_from_env() -> GameTimeConfig:
         closing_buffer_ratio=closing_ratio,
         holiday_every_days=holiday_every_days,
         holiday_length_days=holiday_length_days,
+        time_speed_multiplier=time_speed_multiplier,
     )
 
 
@@ -108,13 +174,9 @@ def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) 
     if now is None:
         override = os.getenv("IF_GAME_NOW_UTC")
         if override:
-            try:
-                dt = datetime.fromisoformat(override)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                now = dt.astimezone(timezone.utc)
-            except Exception:
-                now = None
+            dt = _parse_epoch_utc(override)
+            if dt is not None:
+                now = dt
 
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -122,9 +184,13 @@ def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) 
     now = now.astimezone(timezone.utc)
 
     delta = now - cfg.epoch_utc
-    total_seconds = int(delta.total_seconds())
-    if total_seconds < 0:
-        total_seconds = 0
+    real_seconds = delta.total_seconds()
+    if real_seconds < 0:
+        real_seconds = 0
+
+    # 时间加速：游戏时钟 = 真实流逝时间 × 倍率
+    multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
+    total_seconds = int(real_seconds * multiplier)
 
     day = total_seconds // cfg.seconds_per_game_day
     sec = total_seconds % cfg.seconds_per_game_day

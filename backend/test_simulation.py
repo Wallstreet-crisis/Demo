@@ -26,6 +26,11 @@ r = api('POST', '/rooms', {
         'ai_simulation_mode': True,
         'small_news_interval_seconds': 10,
         'chain_interval_seconds': 60,
+        # 自动测试用：单独开启房间级时间高速流逝（默认关闭，只影响本房间）
+        # 1 真实秒 = 60 游戏秒，120 秒为一个游戏日 => 每 2 真实秒过 1 天
+        'game_time_enabled': True,
+        'time_speed_multiplier': 60,
+        'seconds_per_game_day': 120,
     }
 })
 print(r)
@@ -103,5 +108,14 @@ print('\n=== Market Session ===')
 s = api('GET', '/market/session', room='ai-sim-1')
 if isinstance(s, dict):
     print(f'  phase={s.get("phase")}, day={s.get("game_day_index")}, elapsed={s.get("elapsed_seconds")}s')
+
+# 12. 验证时间加速（60x：每真实秒游戏时间 +60s，2 秒过一个游戏日）
+print('\n=== Time Speed Check (60x) ===')
+t0 = api('GET', '/market/session', room='ai-sim-1')
+time.sleep(2)
+t1 = api('GET', '/market/session', room='ai-sim-1')
+if isinstance(t0, dict) and isinstance(t1, dict):
+    d0, d1 = t0.get('game_day_index') or 0, t1.get('game_day_index') or 0
+    print(f'  day before={d0}, after 2s={d1}, day_delta={d1 - d0} (expect ~1)')
 
 print('\n=== Done ===')

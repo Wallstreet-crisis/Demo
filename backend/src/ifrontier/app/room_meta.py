@@ -40,6 +40,15 @@ class RoomGameSettings(BaseModel):
     ai_simulation_mode: Optional[bool] = None
     small_news_interval_seconds: Optional[int] = None
     chain_interval_seconds: Optional[int] = None
+    # 房间级游戏时间覆盖（测试用时间加速，不影响其他房间）
+    game_time_enabled: Optional[bool] = None
+    game_epoch_utc: Optional[str] = None
+    seconds_per_game_day: Optional[int] = None
+    time_speed_multiplier: Optional[float] = None
+    trading_ratio: Optional[float] = None
+    closing_buffer_ratio: Optional[float] = None
+    holiday_every_days: Optional[int] = None
+    holiday_length_days: Optional[int] = None
     news_store_items: List[RoomNewsStoreItemConfig] = Field(default_factory=list)
 
 
@@ -127,6 +136,13 @@ def create_or_update_room_meta(
     
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write(meta.model_dump_json())
+
+    # 使房间时间覆盖缓存失效，确保新设置立即生效
+    try:
+        from ifrontier.services.game_time import _refresh_room_override_cache
+        _refresh_room_override_cache(room_id)
+    except Exception:
+        pass
     
     return meta
 
