@@ -74,6 +74,11 @@ _victory_service = VictoryService()
 
 def assert_player_can_act(player_id: str):
     """检查玩家是否可以进行操作（未破产且未出局）。"""
+    if ":" not in player_id:
+        try:
+            player_id = get_snapshot(f"user:{player_id}").account_id
+        except ValueError:
+            pass  # Legacy accounts can have unprefixed IDs.
     try:
         try:
             _victory_service.update_player_settlement(player_id)
@@ -1013,6 +1018,7 @@ class HostingDisableResponse(BaseModel):
 @router.post("/hosting/{user_id}/enable")
 async def hosting_enable(user_id: str) -> HostingEnableResponse:
     prefixed = f"user:{user_id}" if not user_id.startswith("user:") else user_id
+    assert_player_can_act(prefixed)
     try:
         get_snapshot(prefixed)
     except Exception:
@@ -2372,6 +2378,7 @@ async def wealth_public_get(user_id: str) -> WealthPublicResponse:
 
 @router.post("/contracts/create")
 async def contract_create(req: ContractCreateRequest) -> ContractCreateResponse:
+    assert_player_can_act(req.actor_id)
     try:
         party_ids = _normalize_contract_party_ids(req.parties)
         contract_id = _get_room_contract_service().create_contract(
@@ -2560,6 +2567,7 @@ class ContractBatchCreateResponse(BaseModel):
 
 @router.post("/contracts/batch_create")
 async def contract_batch_create(req: ContractBatchCreateRequest) -> ContractBatchCreateResponse:
+    assert_player_can_act(req.actor_id)
     try:
         contract_dicts = [
             {
@@ -2649,6 +2657,7 @@ class ContractJoinRequest(BaseModel):
 
 @router.post("/contracts/{contract_id}/join")
 async def contract_join(contract_id: str, req: ContractJoinRequest) -> None:
+    assert_player_can_act(req.joiner)
     try:
         _get_room_contract_service().join_contract(contract_id=contract_id, joiner=req.joiner)
     except ValueError as exc:
@@ -2679,6 +2688,7 @@ class ContractActivateRequest(BaseModel):
 
 @router.post("/contracts/{contract_id}/activate")
 async def contract_activate(contract_id: str, req: ContractActivateRequest) -> None:
+    assert_player_can_act(req.actor_id)
     try:
         _get_room_contract_service().activate_contract(contract_id=contract_id, actor_id=req.actor_id)
     except ValueError as exc:
@@ -2699,6 +2709,7 @@ class ContractProposalCreateResponse(BaseModel):
 async def contract_proposal_create(
     contract_id: str, req: ContractProposalCreateRequest
 ) -> ContractProposalCreateResponse:
+    assert_player_can_act(req.proposer)
     try:
         proposal_id = _get_room_contract_service().create_proposal(
             contract_id=contract_id,
@@ -2726,6 +2737,7 @@ class ContractProposalApproveResponse(BaseModel):
 async def contract_proposal_approve(
     contract_id: str, proposal_id: str, req: ContractProposalApproveRequest
 ) -> ContractProposalApproveResponse:
+    assert_player_can_act(req.approver)
     try:
         result = _get_room_contract_service().approve_proposal(
             contract_id=contract_id,
@@ -3405,6 +3417,7 @@ async def studio_news_scenario_cards(scenario_id: str, actor_id: str) -> List[Di
 async def news_create_card(req: NewsCreateCardRequest) -> NewsCreateCardResponse:
     # 该端点用于 GM、脚本或调试场景直接铸造卡牌。
     # 正式玩法中，玩家应通过 /news/store/purchase 获得卡牌，而不是自行创建。
+    assert_player_can_act(req.actor_id)
     allow_direct_create = str(os.getenv("IF_NEWS_ALLOW_DIRECT_CREATE") or "0").strip().lower() in {
         "1",
         "true",
@@ -3465,6 +3478,7 @@ class NewsEmitVariantResponse(BaseModel):
 
 @router.post("/news/variants/emit")
 async def news_emit_variant(req: NewsEmitVariantRequest) -> NewsEmitVariantResponse:
+    assert_player_can_act(req.author_id)
     try:
         variant_id, event_json = _get_room_news_service().emit_variant(
             card_id=req.card_id,
@@ -3704,6 +3718,7 @@ async def news_propagate(req: NewsPropagateRequest) -> NewsPropagateResponse:
 
 @router.post("/news/broadcast")
 async def news_broadcast(req: NewsBroadcastRequest) -> NewsBroadcastResponse:
+    assert_player_can_act(req.actor_id)
     try:
         delivered, ev = _get_room_news_service().broadcast_variant(
             variant_id=req.variant_id,
@@ -3888,6 +3903,7 @@ async def news_ownership_grant(req: NewsOwnershipGrantRequest) -> NewsOwnershipE
 
 @router.post("/news/ownership/transfer")
 async def news_ownership_transfer(req: NewsOwnershipTransferRequest) -> NewsOwnershipEventResponse:
+    assert_player_can_act(req.from_user_id)
     try:
         event_json = _get_room_news_service().transfer_ownership(
             card_id=req.card_id,
@@ -4023,6 +4039,7 @@ def _expand_store_chain_tree(
 
 @router.post("/news/store/purchase")
 async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchaseResponse:
+    assert_player_can_act(req.buyer_user_id)
     from ifrontier.infra.sqlite.securities import list_securities
 
     kind_key = str(req.kind).upper()

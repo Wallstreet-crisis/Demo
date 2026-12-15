@@ -54,6 +54,13 @@ class UserCapabilityFacade:
 
     # --- Read-only observations (user-visible) ---
 
+    def _require_active(self) -> None:
+        from ifrontier.services.victory import PlayerStatus, VictoryService
+
+        result = VictoryService().update_player_settlement(self._account_id())
+        if result["status"] != PlayerStatus.ACTIVE:
+            raise PermissionError(f"PLAYER_{result['status']}: read-only account")
+
     def get_account_snapshot(self) -> AccountSnapshot:
         return get_snapshot(self._account_id())
 
@@ -160,6 +167,7 @@ class UserCapabilityFacade:
         invited_parties: List[str] | None = None,
         trigger_policy: Dict[str, Any] | None = None,
     ) -> str:
+        self._require_active()
         return self.contract_service.create_contract(
             kind=kind,
             title=title,
@@ -173,16 +181,20 @@ class UserCapabilityFacade:
         )
 
     def sign_contract(self, *, contract_id: str) -> str:
+        self._require_active()
         status = self.contract_service.sign_contract(contract_id=contract_id, signer=self.user_id)
         return status.value
 
     def activate_contract(self, *, contract_id: str) -> None:
+        self._require_active()
         self.contract_service.activate_contract(contract_id=contract_id, actor_id=self.user_id)
 
     def join_contract(self, *, contract_id: str) -> None:
+        self._require_active()
         self.contract_service.join_contract(contract_id=contract_id, joiner=self.user_id)
 
     def create_proposal(self, *, contract_id: str, proposal_type: str, details: Dict[str, Any]) -> str:
+        self._require_active()
         return self.contract_service.create_proposal(
             contract_id=contract_id,
             proposal_type=proposal_type,
@@ -191,6 +203,7 @@ class UserCapabilityFacade:
         )
 
     def approve_proposal(self, *, contract_id: str, proposal_id: str) -> Dict[str, Any]:
+        self._require_active()
         return self.contract_service.approve_proposal(
             contract_id=contract_id,
             proposal_id=proposal_id,
@@ -200,6 +213,7 @@ class UserCapabilityFacade:
     # --- Trading ---
 
     def submit_limit_order(self, *, symbol: str, side: str, price: float, quantity: float):
+        self._require_active()
         return submit_limit_order(
             account_id=self._account_id(),
             symbol=symbol,
@@ -209,6 +223,7 @@ class UserCapabilityFacade:
         )
 
     def submit_market_order(self, *, symbol: str, side: str, quantity: float):
+        self._require_active()
         return submit_market_order(
             account_id=self._account_id(),
             symbol=symbol,
@@ -219,6 +234,7 @@ class UserCapabilityFacade:
     # --- Order management (missing but critical for AI) ---
 
     def cancel_limit_order(self, *, order_id: str):
+        self._require_active()
         cancel_order(order_id=order_id, account_id=self._account_id())
 
     def list_my_open_orders(self, *, symbol: str | None = None, limit: int = 50):
@@ -242,6 +258,7 @@ class UserCapabilityFacade:
         symbols: list[str] | None = None,
         truth_payload: dict | None = None,
     ):
+        self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
         card_id, _ = self.news_service.create_card(
@@ -254,16 +271,19 @@ class UserCapabilityFacade:
         return card_id
 
     def emit_news_variant(self, *, card_id: str, text: str):
+        self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
         return self.news_service.emit_variant(card_id=card_id, author_id=self._account_id(), text=text)
 
     def propagate_news(self, *, variant_id: str, limit: int = 10):
+        self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
         return self.news_service.deliver_variant(variant_id=variant_id, from_actor_id=self._account_id(), limit=limit)
 
     def broadcast_news(self, *, variant_id: str, channel: str = "GLOBAL"):
+        self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
         return self.news_service.broadcast_variant(variant_id=variant_id, actor_id=self._account_id(), channel=channel)

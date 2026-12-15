@@ -119,6 +119,9 @@ class HostingScheduler:
 
             try:
                 facade = self._make_facade(st.user_id)
+                # Do not spend model quota on a read-only account.
+                if (await asyncio.to_thread(facade.get_account_snapshot)).status in {"BANKRUPT", "SPECTATOR"}:
+                    continue
                 agent = UserHostingAgent(user_id=st.user_id, facade=facade)
 
                 # 异步执行，不阻塞调度循环

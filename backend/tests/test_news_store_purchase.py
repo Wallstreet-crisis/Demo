@@ -32,7 +32,7 @@ def test_news_store_purchase_delivers_only_to_buyer_and_spends_cash() -> None:
     buyer = f"user:purchase:buyer:{uuid4()}"
     other = f"user:purchase:other:{uuid4()}"
 
-    create_account(buyer, owner_type="user", initial_cash=100.0)
+    create_account(buyer, owner_type="user", initial_cash=3100.0)
 
     # Ensure other user exists in graph
     resp = client.post("/social/follow", json={"follower_id": other, "followee_id": buyer})
@@ -55,7 +55,7 @@ def test_news_store_purchase_delivers_only_to_buyer_and_spends_cash() -> None:
     assert body["variant_id"]
 
     snap = get_snapshot(buyer)
-    assert abs(float(snap.cash) - 70.0) < 1e-6
+    assert abs(float(snap.cash) - 3070.0) < 1e-6
 
     inbox_buyer = client.get(f"/news/inbox/{buyer}?limit=50")
     assert inbox_buyer.status_code == 200
@@ -71,18 +71,29 @@ def test_news_store_purchase_delivers_only_to_buyer_and_spends_cash() -> None:
 
 def test_news_store_purchase_fails_when_insufficient_cash() -> None:
     buyer = f"user:purchase:poor:{uuid4()}"
-    create_account(buyer, owner_type="user", initial_cash=0.0)
+    create_account(buyer, owner_type="user", initial_cash=3000.0)
 
     resp = client.post(
         "/news/store/purchase",
         json={
             "buyer_user_id": buyer,
             "kind": "RUMOR",
-            "price_cash": 10.0,
+            "price_cash": 4000.0,
             "initial_text": "hello",
         },
     )
     assert resp.status_code == 400
+
+
+def test_bankrupt_buyer_cannot_purchase_even_when_cash_covers_price() -> None:
+    buyer = f"user:purchase:bankrupt:{uuid4()}"
+    create_account(buyer, owner_type="user", initial_cash=100.0)
+    response = client.post("/news/store/purchase", json={
+        "buyer_user_id": buyer, "kind": "RUMOR", "price_cash": 10.0, "initial_text": "hello",
+    })
+    assert response.status_code == 403
+    assert "PLAYER_BANKRUPT" in response.json()["detail"]
+    assert get_snapshot(buyer).cash == 100.0
 
 
 def test_news_store_purchase_rejects_missing_symbols_for_symbol_required_kind() -> None:
