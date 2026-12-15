@@ -275,6 +275,11 @@ class NewsTickEngine:
             scenario_events = await self._tick_scenario_cards(now=now, limit=limit)
             spawn_events.extend(scenario_events)
 
+            # 0.6) 发布已获批且已到公开时间的企业披露（只读公开投影，不读内部事实）
+            company_publications = await self._publish_company_disclosures(now=now)
+            for publication in company_publications:
+                spawn_events.extend(publication.get("events") or [])
+
             chains = await self._list_active_chains(now=now, limit=limit)
 
             results: List[Dict[str, Any]] = []
@@ -284,8 +289,61 @@ class NewsTickEngine:
             return {
                 "now": now.isoformat(), 
                 "chains": results,
-                "spawned_events": spawn_events
+                "spawned_events": spawn_events,
+                "company_disclosures": [
+                    {k: v for k, v in publication.items() if k != "events"}
+                    for publication in company_publications
+                ],
             }
+
+    async def _publish_company_disclosures(self, *, now: datetime) -> List[Dict[str, Any]]:
+        """Connects approved company disclosures to the public news feed.
+
+        The logical tick snapshot drives publication time, not the wall clock.
+        The existing common-bot emergency runner is the only reaction consumer;
+        the adapter keeps the whole step retry-safe by ``disclosure_id``.
+        """
+        from ifrontier.services import company_news
+
+        def _publish():
+            return company_news.publish_ready_company_disclosures(
+                now=now,
+                news_service=self._news,
+                event_store=self._event_store,
+                reactor=lambda event: self._commonbot_emergency_runner.maybe_react(
+                    broadcast_event=event, force=True
+                ),
+            )
+
+        try:
+            outcomes = await asyncio.to_thread(_publish)
+        except Exception:
+            _log.exception("Company disclosure publication step failed")
+            return []
+
+        summaries: List[Dict[str, Any]] = []
+        for outcome in outcomes:
+            # A tick reports work it actually performed; already-published
+            # disclosures are the normal steady-state and would otherwise flood
+            # the tick result on every pass.
+            if outcome.status == company_news.STATUS_ALREADY_PUBLISHED:
+                continue
+            summaries.append(
+                {
+                    "disclosure_id": outcome.disclosure_id,
+                    "symbol": outcome.symbol,
+                    "state": outcome.state,
+                    "status": outcome.status,
+                    "card_id": outcome.card_id,
+                    "variant_id": outcome.variant_id,
+                    "reacted": outcome.reacted,
+                    "error": outcome.error,
+                    "events": [
+                        event.model_dump(mode="json") for event in outcome.events
+                    ],
+                }
+            )
+        return summaries
 
     async def _periodic_spawn(self, *, now: datetime) -> List[Dict[str, Any]]:
         """系统自动投放逻辑：每隔一段时间尝试生成一条新闻"""
