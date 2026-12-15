@@ -156,7 +156,28 @@ class NewsTickEngine:
         }
         truth_payload.update(self._news.get_preset_news_params(kind=kind))
         if extra_truth:
-            truth_payload.update(extra_truth)
+            protected_truth_fields = {
+                "chain_id",
+                "kind",
+                "system_spawn",
+                "phase",
+                "t0_at",
+                "abort_probability",
+                "symbols",
+                "grant_count",
+                "omen_interval_seconds",
+                "seed",
+                "next_publish_at",
+                "next_omen_at",
+                "root_card_id",
+                "major_card_id",
+                "current_card_id",
+                "suppression_budget_grants",
+                "suppression_budget_total",
+            }
+            for key, value in extra_truth.items():
+                if key not in protected_truth_fields:
+                    truth_payload[key] = value
 
         major_card_id, card_event_json = self._news.create_card(
             kind=kind,
@@ -552,9 +573,16 @@ class NewsTickEngine:
         next_omen_at = datetime.fromisoformat(str(chain.get("next_omen_at") or chain.get("next_publish_at")))
         omen_interval_seconds = int(chain["omen_interval_seconds"])
         abort_probability = float(chain["abort_probability"])
-        grant_count = int(chain.get("grant_count") or chain.get("suppression_budget_grants") or 0)
+        # 名额独立存储；0 名额时不能回退使用 suppression_budget_grants
+        grant_count = max(0, int(chain.get("grant_count") or 0))
         seed = int(chain["seed"])
-        symbols = chain.get("symbols") or []
+        raw_symbols = chain.get("symbols") or []
+        if isinstance(raw_symbols, str):
+            try:
+                raw_symbols = json.loads(raw_symbols)
+            except (json.JSONDecodeError, TypeError):
+                raw_symbols = []
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
 
         rnd = py_random.Random(f"{chain_id}:{seed}")
 
@@ -566,12 +594,19 @@ class NewsTickEngine:
         # 1) Emit omen(s) up to now, but do not advance beyond T0
         if now >= next_omen_at and now < t0_at:
             signal_class = rnd.choice(["DIPLOMACY", "MOBILIZATION", "LOGISTICS"])
+            candidates: List[str] = []
+            if grant_count > 0:
+                raw_users = await asyncio.to_thread(self._news.list_users, limit=5000)
+                candidates = self._eligible_grant_candidates(raw_users)
+                rnd.shuffle(candidates)
+
+            requested = min(len(candidates), grant_count) if grant_count > 0 else 0
             suppressed, suppression_left = await self._consume_suppression_budget(
                 chain_id=chain_id,
                 signal_class=signal_class,
-                requested=int(grant_count),
+                requested=int(requested),
             )
-            effective_grant_count = max(0, int(grant_count) - int(suppressed))
+            effective_grant_count = max(0, int(requested) - int(suppressed))
             
             # 从链的真相中提取针对各标的的冲击方向，传递给预兆
             # 这允许内幕机器人通过预兆提前布局
@@ -616,10 +651,7 @@ class NewsTickEngine:
 
             delivered_to: List[str] = []
             if effective_grant_count > 0:
-                users = await asyncio.to_thread(self._news.list_users, limit=5000)
-                rnd.shuffle(users)
-                for u in users[: min(effective_grant_count, len(users))]:
-                    to_player_id = str(u)
+                for to_player_id in candidates[:effective_grant_count]:
                     _deliv_id, deliv_ev = await asyncio.to_thread(
                         self._news.deliver_variant,
                         variant_id=omen_variant_id,
@@ -801,14 +833,30 @@ class NewsTickEngine:
         )
 
     async def _consume_suppression_budget(self, *, chain_id: str, signal_class: str, requested: int) -> tuple[int, float]:
-        if requested <= 0:
-            return 0, 0.0
-
         return await asyncio.to_thread(
             news_chain_db.consume_suppression_budget,
             chain_id=chain_id,
             requested=int(requested)
         )
+
+    @staticmethod
+    def _eligible_grant_candidates(users: List[Any] | None) -> List[str]:
+        """去重、去空、排除 system 后的候选接收者。"""
+        seen: set[str] = set()
+        result: List[str] = []
+        for raw in users or []:
+            if raw is None:
+                continue
+            user_id = str(raw).strip()
+            if not user_id:
+                continue
+            if user_id.lower() == "system":
+                continue
+            if user_id in seen:
+                continue
+            seen.add(user_id)
+            result.append(user_id)
+        return result
 
     @staticmethod
     def _update_next_omen_tx(tx, params: Dict[str, Any]) -> None:
