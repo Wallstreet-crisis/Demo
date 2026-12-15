@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import enum
-import math
 from typing import Any
 from ifrontier.infra.sqlite.ledger import get_snapshot, AccountSnapshot
-from ifrontier.infra.sqlite.market import get_last_price
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services.valuation import value_snapshot
 
 
 # 破产阈值
@@ -34,17 +33,16 @@ class VictoryService:
 
     @staticmethod
     def _valuation(snap: AccountSnapshot) -> float:
-        total = float(snap.cash)
-        for symbol, qty in snap.positions.items():
-            if qty <= 0:
-                continue
-            price = get_last_price(symbol)
-            if price is None:
-                raise ValueError(f"Missing valuation price for {symbol}")
-            total += qty * price
-        if not math.isfinite(total):
-            raise ValueError("Invalid account valuation")
-        return total
+        valuation = value_snapshot(snap)
+        if valuation.missing_prices:
+            if len(valuation.missing_prices) == 1:
+                raise ValueError(
+                    f"Missing valuation price for {valuation.missing_prices[0]}"
+                )
+            raise ValueError(
+                "Missing valuation price for " + ", ".join(valuation.missing_prices)
+            )
+        return valuation.total_value
 
     def compute_total_valuation(self, account_id: str) -> float:
         return self._valuation(get_snapshot(account_id))
