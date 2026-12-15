@@ -147,6 +147,16 @@ def test_studio_and_debug_require_admin_token(auth_env, monkeypatch):
     assert debug_ok.status_code == 200
 
 
+def test_clock_controls_require_admin_token(auth_env, monkeypatch):
+    client, headers, _ = auth_env
+    assert client.get("/admin/clock", headers=headers).status_code == 403
+    monkeypatch.setenv("IF_ADMIN_TOKEN", "admin-secret")
+    admin = {**headers, "X-Admin-Token": "admin-secret"}
+    resp = client.get("/admin/clock", headers=admin)
+    assert resp.status_code == 200
+    assert resp.json()["room_id"]
+
+
 def test_legacy_compatibility_switch_can_disable_enforcement(auth_env, monkeypatch):
     client, headers, _ = auth_env
     monkeypatch.setenv("IF_AUTH_REQUIRED", "0")

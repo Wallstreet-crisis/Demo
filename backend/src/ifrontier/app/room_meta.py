@@ -49,6 +49,9 @@ class RoomGameSettings(BaseModel):
     closing_buffer_ratio: Optional[float] = None
     holiday_every_days: Optional[int] = None
     holiday_length_days: Optional[int] = None
+    game_time_paused: Optional[bool] = None
+    game_time_paused_at_utc: Optional[str] = None
+    game_time_paused_duration_seconds: Optional[float] = None
     news_store_items: List[RoomNewsStoreItemConfig] = Field(default_factory=list)
 
 

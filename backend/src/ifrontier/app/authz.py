@@ -32,7 +32,7 @@ from ifrontier.services.auth import (
 
 router = APIRouter()
 
-ADMIN_PREFIXES = ("/debug", "/studio", "/global/studio", "/hosting/debug")
+ADMIN_PREFIXES = ("/debug", "/studio", "/global/studio", "/hosting/debug", "/admin")
 PUBLIC_EXEMPT_PREFIXES = (
     "/auth/",
     "/health",

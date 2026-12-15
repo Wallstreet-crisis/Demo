@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from ifrontier.app.api import router as api_router
 from ifrontier.app.ws import router as ws_router
 from ifrontier.app.authz import AuthzMiddleware, router as auth_router
+from ifrontier.app.clock_api import router as clock_router
 from ifrontier.infra.sqlite.db import room_id_var
 from ifrontier.app.room_engine import room_manager
 from ifrontier.app.room_meta import room_exists
@@ -93,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(api_router)
     app.include_router(ws_router)
     app.include_router(auth_router)
+    app.include_router(clock_router)
     app.add_middleware(AuthzMiddleware)
     return app
 

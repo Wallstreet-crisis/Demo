@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time as _time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
@@ -26,6 +27,10 @@ class GameTimeConfig:
 
     # 时间加速倍率：游戏时钟相对真实时间流逝的倍数（1.0 = 实时）。
     time_speed_multiplier: float = 1.0
+    # 房间暂停：暂停期间经济时钟与游戏日/秒保持冻结。
+    paused: bool = False
+    paused_at_utc: datetime | None = None
+    paused_duration_seconds: float = 0.0
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -112,6 +117,12 @@ def _room_time_overrides() -> Dict[str, Any]:
                 overrides["holiday_every_days"] = int(gs.holiday_every_days)
             if gs.holiday_length_days is not None:
                 overrides["holiday_length_days"] = int(gs.holiday_length_days)
+            if gs.game_time_paused is not None:
+                overrides["paused"] = bool(gs.game_time_paused)
+            if gs.game_time_paused_at_utc:
+                overrides["paused_at_utc"] = str(gs.game_time_paused_at_utc)
+            if gs.game_time_paused_duration_seconds is not None:
+                overrides["paused_duration_seconds"] = float(gs.game_time_paused_duration_seconds)
         _ROOM_OVERRIDE_CACHE[room_id] = (now, overrides)
         return overrides
     except Exception:
@@ -174,6 +185,20 @@ def load_game_time_config_from_env() -> GameTimeConfig:
     if holiday_length_days < 0:
         holiday_length_days = 0
 
+    paused = _parse_bool(os.getenv("IF_GAME_TIME_PAUSED"), default=False)
+    if "paused" in overrides:
+        paused = bool(overrides["paused"])
+    paused_at = _parse_epoch_utc(
+        str(overrides.get("paused_at_utc") or os.getenv("IF_GAME_PAUSED_AT_UTC") or "")
+    )
+    paused_duration_raw = overrides.get("paused_duration_seconds")
+    if paused_duration_raw is None:
+        paused_duration_raw = os.getenv("IF_GAME_PAUSED_DURATION_SECONDS") or "0"
+    try:
+        paused_duration_seconds = max(0.0, float(paused_duration_raw))
+    except (TypeError, ValueError):
+        paused_duration_seconds = 0.0
+
     return GameTimeConfig(
         enabled=enabled,
         epoch_utc=epoch,
@@ -183,6 +208,9 @@ def load_game_time_config_from_env() -> GameTimeConfig:
         holiday_every_days=holiday_every_days,
         holiday_length_days=holiday_length_days,
         time_speed_multiplier=time_speed_multiplier,
+        paused=paused,
+        paused_at_utc=paused_at,
+        paused_duration_seconds=paused_duration_seconds,
     )
 
 
@@ -193,24 +221,35 @@ class GameTimeSnapshot:
     seconds_into_day: int
 
 
-def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) -> GameTimeSnapshot:
-    now = real_now_utc
-    if now is None:
-        override = os.getenv("IF_GAME_NOW_UTC")
-        if override:
-            dt = _parse_epoch_utc(override)
-            if dt is not None:
-                now = dt
+def _resolve_real_now_utc(real_now_utc: datetime | str | None = None) -> datetime:
+    if real_now_utc is not None:
+        return parse_time_utc(real_now_utc, name="real_now_utc")
+    override = os.getenv("IF_GAME_NOW_UTC")
+    if override:
+        dt = _parse_epoch_utc(override)
+        if dt is not None:
+            return dt
+    return datetime.now(timezone.utc)
 
-    now = now or datetime.now(timezone.utc)
+
+def _active_elapsed_seconds(cfg: GameTimeConfig, real_now_utc: datetime) -> float:
+    """Real seconds counted by the room clock, excluding paused wall time."""
+    elapsed = (real_now_utc - cfg.epoch_utc).total_seconds()
+    if cfg.paused:
+        cutoff = cfg.paused_at_utc or cfg.epoch_utc
+        elapsed = min(elapsed, (cutoff - cfg.epoch_utc).total_seconds())
+    else:
+        elapsed -= float(cfg.paused_duration_seconds or 0.0)
+    return max(0.0, elapsed)
+
+
+def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) -> GameTimeSnapshot:
+    now = _resolve_real_now_utc(real_now_utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     now = now.astimezone(timezone.utc)
 
-    delta = now - cfg.epoch_utc
-    real_seconds = delta.total_seconds()
-    if real_seconds < 0:
-        real_seconds = 0
+    real_seconds = _active_elapsed_seconds(cfg, now)
 
     # 时间加速：游戏时钟 = 真实流逝时间 × 倍率
     multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
@@ -234,9 +273,7 @@ def game_time_logical_now(
     snapshot = game_time_now(cfg=cfg, real_now_utc=real_now_utc)
     if not cfg.enabled:
         return snapshot.real_now_utc
-    elapsed = (snapshot.real_now_utc - cfg.epoch_utc).total_seconds()
-    if elapsed < 0:
-        elapsed = 0.0
+    elapsed = _active_elapsed_seconds(cfg, snapshot.real_now_utc)
     return cfg.epoch_utc + timedelta(seconds=elapsed * float(cfg.time_speed_multiplier))
 
 
@@ -248,6 +285,113 @@ def economic_now(
         cfg=cfg if cfg is not None else load_game_time_config_from_env(),
         real_now_utc=real_now_utc,
     )
+
+
+def _current_room_id(room_id: str | None = None) -> str:
+    if room_id:
+        return str(room_id)
+    from ifrontier.infra.sqlite.db import room_id_var
+
+    return str(room_id_var.get() or "default")
+
+
+@contextmanager
+def _room_scope(room_id: str):
+    from ifrontier.infra.sqlite.db import room_id_var
+
+    token = room_id_var.set(room_id)
+    try:
+        yield
+    finally:
+        room_id_var.reset(token)
+
+
+def room_clock_state(
+    *, room_id: str | None = None, real_now_utc: datetime | str | None = None
+) -> Dict[str, Any]:
+    room = _current_room_id(room_id)
+    with _room_scope(room):
+        cfg = load_game_time_config_from_env()
+        real = _resolve_real_now_utc(real_now_utc)
+        logical = game_time_logical_now(cfg=cfg, real_now_utc=real)
+        snapshot = game_time_now(cfg=cfg, real_now_utc=real)
+        return {
+            "room_id": room,
+            "game_time_enabled": bool(cfg.enabled),
+            "time_speed_multiplier": float(cfg.time_speed_multiplier),
+            "paused": bool(cfg.paused),
+            "paused_at_utc": (
+                cfg.paused_at_utc.isoformat()
+                if cfg.paused and cfg.paused_at_utc is not None
+                else None
+            ),
+            "paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0),
+            "real_now_utc": real.isoformat(),
+            "logical_now_utc": logical.isoformat(),
+            "game_day_index": int(snapshot.game_day_index),
+            "seconds_into_day": int(snapshot.seconds_into_day),
+        }
+
+
+def pause_room_clock(
+    *, room_id: str | None = None, real_now_utc: datetime | str | None = None
+) -> Dict[str, Any]:
+    """Freeze the room's economic clock at the current logical instant."""
+    room = _current_room_id(room_id)
+    with _room_scope(room):
+        from ifrontier.app.room_meta import create_or_update_room_meta, load_room_meta
+
+        meta = load_room_meta(room)
+        if meta is None:
+            raise ValueError("room metadata not found")
+        cfg = load_game_time_config_from_env()
+        if not cfg.enabled:
+            raise ValueError("game time must be enabled to pause")
+        real = _resolve_real_now_utc(real_now_utc)
+        if cfg.paused:
+            return room_clock_state(room_id=room, real_now_utc=real)
+        create_or_update_room_meta(
+            room_id=room,
+            player_id=meta.player_id or "UNKNOWN",
+            game_settings={
+                "game_time_paused": True,
+                "game_time_paused_at_utc": real.isoformat(),
+                "game_time_paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0),
+            },
+        )
+        return room_clock_state(room_id=room, real_now_utc=real)
+
+
+def resume_room_clock(
+    *, room_id: str | None = None, real_now_utc: datetime | str | None = None
+) -> Dict[str, Any]:
+    """Resume a paused clock, excluding the paused real duration from elapsed time."""
+    room = _current_room_id(room_id)
+    with _room_scope(room):
+        from ifrontier.app.room_meta import create_or_update_room_meta, load_room_meta
+
+        meta = load_room_meta(room)
+        if meta is None:
+            raise ValueError("room metadata not found")
+        cfg = load_game_time_config_from_env()
+        if not cfg.enabled:
+            raise ValueError("game time must be enabled to resume")
+        real = _resolve_real_now_utc(real_now_utc)
+        if not cfg.paused:
+            return room_clock_state(room_id=room, real_now_utc=real)
+        paused_at = cfg.paused_at_utc or real
+        pause_delta = max(0.0, (real - paused_at).total_seconds())
+        create_or_update_room_meta(
+            room_id=room,
+            player_id=meta.player_id or "UNKNOWN",
+            game_settings={
+                "game_time_paused": False,
+                "game_time_paused_at_utc": "",
+                "game_time_paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0)
+                + pause_delta,
+            },
+        )
+        return room_clock_state(room_id=room, real_now_utc=real)
 
 
 def is_holiday(*, cfg: GameTimeConfig, day_index: int) -> bool:
