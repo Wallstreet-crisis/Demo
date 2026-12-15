@@ -1,5 +1,6 @@
 import './App.css'
 
+import { useEffect } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 
 import Layout from './app/Layout'
@@ -18,12 +19,29 @@ import MainMenuPage from './pages/MainMenuPage'
 import NewsStudioPage from './pages/NewsStudioPage'
 
 import { useAppSession } from './app/context'
+import { Api, getPlayerToken, storePlayerToken } from './api'
 
 const PLAYER_ID_RE = /^[a-zA-Z0-9_]{3,20}$/
 
 function App() {
-  const { playerId } = useAppSession()
+  const { playerId, roomId } = useAppSession()
   const playerIdOk = !!playerId && PLAYER_ID_RE.test(playerId)
+
+  useEffect(() => {
+    if (!playerIdOk || getPlayerToken(playerId, roomId)) return
+    let cancelled = false
+    Api.authClaim({ actor_id: playerId })
+      .then((auth) => {
+        if (!cancelled) storePlayerToken(playerId, auth.token, roomId)
+      })
+      .catch(() => {
+        // The onboarding flow claims new accounts; a missing account here is
+        // expected and will be retried after onboarding.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [playerId, playerIdOk, roomId])
 
   return (
     <Routes>

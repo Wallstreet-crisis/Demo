@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Api, ApiError } from '../api'
+import { Api, ApiError, storePlayerToken } from '../api'
 import { useAppSession } from '../app/context'
 import { CASTES, type CasteId } from '../app/constants'
 
@@ -38,6 +38,12 @@ export default function OnboardingPage() {
           const found = CASTES.find(c => c.id === res.caste_id)
           if (found) {
             setGlobalCasteId(found.id as CasteId)
+          }
+          try {
+            const auth = await Api.authClaim({ actor_id: globalPlayerId })
+            storePlayerToken(globalPlayerId, auth.token)
+          } catch (authErr) {
+            console.error('Player identity claim failed', authErr)
           }
           nav('/dashboard', { replace: true })
           return
@@ -113,6 +119,14 @@ export default function OnboardingPage() {
           player_id: globalPlayerId,
           caste_id: selected.id,
         })
+        // Claim this player identity in the current room and keep the signed
+        // session token for subsequent authenticated requests.
+        try {
+          const auth = await Api.authClaim({ actor_id: globalPlayerId })
+          storePlayerToken(globalPlayerId, auth.token)
+        } catch (authErr) {
+          console.error('Player identity claim failed', authErr)
+        }
         
         // 并行预加载首屏数据，填入 BootstrapCache 从而加快后续页面展现速度
         const prefetchTasks = [

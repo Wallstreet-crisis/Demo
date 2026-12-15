@@ -37,6 +37,36 @@ function joinUrl(baseUrl: string, path: string): string {
   return `${b}/${p}`
 }
 
+function currentRoomId(): string {
+  return localStorage.getItem('if_room_id') || 'default'
+}
+
+function currentNetworkTarget(): string {
+  return localStorage.getItem('if_network_target') || 'local'
+}
+
+export function playerTokenKey(playerId: string, roomId = currentRoomId()): string {
+  return `if_auth_token::${currentNetworkTarget()}::${roomId}::${String(playerId || '').trim().toLowerCase()}`
+}
+
+export function getPlayerToken(playerId?: string, roomId?: string): string | null {
+  const pid = String(playerId ?? localStorage.getItem('if_player_id') ?? '').trim()
+  if (!pid) return null
+  return localStorage.getItem(playerTokenKey(pid, roomId ?? currentRoomId()))
+}
+
+export function storePlayerToken(playerId: string, token: string, roomId?: string): void {
+  const pid = String(playerId || '').trim()
+  if (!pid || !token) return
+  localStorage.setItem(playerTokenKey(pid, roomId ?? currentRoomId()), token)
+}
+
+export function clearPlayerToken(playerId?: string, roomId?: string): void {
+  const pid = String(playerId ?? localStorage.getItem('if_player_id') ?? '').trim()
+  if (!pid) return
+  localStorage.removeItem(playerTokenKey(pid, roomId ?? currentRoomId()))
+}
+
 async function readJsonSafe(res: Response): Promise<unknown> {
   const contentType = res.headers.get('content-type')
   const text = await res.text()
@@ -84,6 +114,10 @@ export class ApiClient {
     }
     // 默认发送 X-Room-Id，确保后端广播到正确房间
     headers['X-Room-Id'] = localStorage.getItem('if_room_id') || 'default'
+    const token = getPlayerToken()
+    if (token) headers['X-Player-Token'] = token
+    const adminToken = localStorage.getItem('if_admin_token')
+    if (adminToken) headers['X-Admin-Token'] = adminToken
     return headers
   }
 

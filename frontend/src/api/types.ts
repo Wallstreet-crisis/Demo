@@ -93,6 +93,15 @@ export type PlayerBootstrapRequest = {
   caste_id?: string | null
 }
 
+export type AuthClaimRequest = {
+  actor_id: string
+}
+
+export type AuthClaimResponse = {
+  actor_id: string
+  token: string
+}
+
 export type PlayerBootstrapResponse = PlayerAccountResponse
 
 export type RoomJoinRequest = {

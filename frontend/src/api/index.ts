@@ -87,6 +87,8 @@ import type {
   ContractResponse,
   PlayerBootstrapRequest,
   PlayerBootstrapResponse,
+  AuthClaimRequest,
+  AuthClaimResponse,
   PlayerLimitOrderRequest,
   RoomJoinRequest,
   RoomJoinResponse,
@@ -235,6 +237,7 @@ export const Api = {
     api.post<void>(`/orders/${encodeURIComponent(order_id)}/cancel`, req, roomRequest),
 
   playersBootstrap: (req: PlayerBootstrapRequest) => api.post<PlayerBootstrapResponse>('/players/bootstrap', req, roomRequest),
+  authClaim: (req: AuthClaimRequest) => api.post<AuthClaimResponse>('/auth/claim', req, roomRequest),
 
   playerAccount: (player_id: string) => getWithBootstrapCache<PlayerAccountResponse>(`playerAccount:${String(player_id).toLowerCase()}`, 8000, () => api.get<PlayerAccountResponse>(`/players/${encodeURIComponent(player_id)}/account`, undefined, roomRequest)),
   accountValuation: (account_id: string, discount_factor = 1.0) =>
