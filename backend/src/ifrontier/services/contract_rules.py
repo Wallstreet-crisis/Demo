@@ -8,6 +8,7 @@ import json
 from ifrontier.infra.sqlite.contracts import get_contract
 from ifrontier.infra.sqlite.ledger import ContractTransfer, get_snapshot
 from ifrontier.infra.sqlite.market import get_last_price
+from ifrontier.services.game_time import economic_now, parse_time_utc
 
 
 @dataclass(frozen=True)
@@ -229,7 +230,13 @@ def _eval_value(v: Any) -> float:
     raise ValueError("invalid value")
 
 
-def should_run(schedule: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def should_run(
+    schedule: Dict[str, Any],
+    state: Dict[str, Any],
+    *,
+    now: datetime | str | None = None,
+    activated_at: datetime | str | None = None,
+) -> bool:
     """Return True if schedule allows this rule run now.
 
     schedule:
@@ -271,12 +278,22 @@ def should_run(schedule: Dict[str, Any], state: Dict[str, Any]) -> bool:
             raise ValueError("invalid interval_seconds")
 
         last = state.get("last_run_at")
+        first_run_policy = str(schedule.get("first_run") or "immediate").strip().lower()
+        if first_run_policy not in {"immediate", "after_interval"}:
+            raise ValueError("invalid first_run policy")
+
         if not last:
+            if first_run_policy == "after_interval":
+                if activated_at is None:
+                    return False
+                baseline = parse_time_utc(activated_at, name="activated_at")
+                now_dt = parse_time_utc(now, name="now") if now is not None else economic_now()
+                return (now_dt - baseline).total_seconds() >= interval
             return True
 
-        last_dt = datetime.fromisoformat(str(last))
-        now = datetime.now(timezone.utc)
-        return (now - last_dt).total_seconds() >= interval
+        last_dt = parse_time_utc(last, name="rule last_run_at")
+        now_dt = parse_time_utc(now, name="now") if now is not None else economic_now()
+        return (now_dt - last_dt).total_seconds() >= interval
 
     raise ValueError("unsupported schedule type")
 

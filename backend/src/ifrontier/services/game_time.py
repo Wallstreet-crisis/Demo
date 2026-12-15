@@ -51,6 +51,30 @@ def _parse_epoch_utc(raw: str | None) -> datetime | None:
         return None
 
 
+def parse_time_utc(value: object, *, name: str = "timestamp") -> datetime:
+    """Parse an ISO timestamp for economic comparisons, rejecting invalid values.
+
+    ``Z``/explicit offsets are preserved, legacy naive timestamps are treated as
+    UTC for backwards compatibility, and malformed values raise instead of
+    being treated as "due now".
+    """
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        raw = value.strip()
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid {name}") from exc
+    else:
+        raise ValueError(f"invalid {name}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 # 房间级时间配置读取缓存（避免每个 tick 都重读 meta.json）
 _ROOM_OVERRIDE_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _ROOM_OVERRIDE_TTL = 2.0
@@ -195,6 +219,35 @@ def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) 
     day = total_seconds // cfg.seconds_per_game_day
     sec = total_seconds % cfg.seconds_per_game_day
     return GameTimeSnapshot(real_now_utc=now, game_day_index=int(day), seconds_into_day=int(sec))
+
+
+def game_time_logical_now(
+    *, cfg: GameTimeConfig, real_now_utc: datetime | None = None
+) -> datetime:
+    """Return the room's economic clock (logical UTC) for one decision.
+
+    With game time disabled the wall clock is the room clock.  With game time
+    enabled, elapsed real seconds since the room epoch are scaled by
+    ``time_speed_multiplier``.  A wall clock before the epoch is clamped to the
+    epoch so a clock rollback can never move an obligation into the past.
+    """
+    snapshot = game_time_now(cfg=cfg, real_now_utc=real_now_utc)
+    if not cfg.enabled:
+        return snapshot.real_now_utc
+    elapsed = (snapshot.real_now_utc - cfg.epoch_utc).total_seconds()
+    if elapsed < 0:
+        elapsed = 0.0
+    return cfg.epoch_utc + timedelta(seconds=elapsed * float(cfg.time_speed_multiplier))
+
+
+def economic_now(
+    *, cfg: GameTimeConfig | None = None, real_now_utc: datetime | None = None
+) -> datetime:
+    """Convenience wrapper using the current room's configuration."""
+    return game_time_logical_now(
+        cfg=cfg if cfg is not None else load_game_time_config_from_env(),
+        real_now_utc=real_now_utc,
+    )
 
 
 def is_holiday(*, cfg: GameTimeConfig, day_index: int) -> bool:

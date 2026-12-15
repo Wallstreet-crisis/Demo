@@ -44,6 +44,7 @@ from ifrontier.infra.sqlite.db import get_connection, is_transaction_active, sav
 from ifrontier.core.logger import get_logger
 from ifrontier.services.victory import VictoryService
 from ifrontier.services.contract_rules import eval_condition, parse_transfers, should_run
+from ifrontier.services.game_time import economic_now
 
 
 _log = get_logger(__name__)
@@ -769,7 +770,7 @@ class ContractService:
         return ContractStatus(status)
 
     def activate_contract(self, *, contract_id: str, actor_id: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
 
         contract = sqlite_get_contract(contract_id)
         if contract is None or contract.status != "SIGNED":
@@ -777,7 +778,7 @@ class ContractService:
         self._assert_trigger_authorized(contract, actor_id=actor_id, action="activate")
         self._assert_actor_may_initiate(actor_id, action="activate a contract")
 
-        sqlite_update_contract_status(contract_id, "ACTIVE")
+        sqlite_update_contract_status(contract_id, "ACTIVE", now=now, activated_at=now)
 
         payload = ContractActivatedPayload(contract_id=contract_id, activated_at=now)
         env = EventEnvelope[ContractActivatedPayload](
@@ -809,7 +810,7 @@ class ContractService:
         )
 
     def settle_contract(self, *, contract_id: str, actor_id: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         affected_accounts: List[str] = [actor_id]
 
         with self._atomic_contract_mutation():
@@ -860,7 +861,7 @@ class ContractService:
                 if fill_ratio >= 1.0 - 1e-9
                 else ContractStatus.DEFAULTED.value
             )
-            sqlite_update_contract_status(contract_id, new_status)
+            sqlite_update_contract_status(contract_id, new_status, now=now)
 
             if new_status == ContractStatus.DEFAULTED.value:
                 payload = ContractDefaultedPayload(
@@ -894,7 +895,7 @@ class ContractService:
         self._refresh_settlement_for_accounts(affected_accounts)
 
     def run_rules(self, *, contract_id: str, actor_id: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         affected_accounts: List[str] = [actor_id]
 
         # 一次 run_rules 是一个事务：读取合同状态、规则状态、划拨、事件、
@@ -959,7 +960,14 @@ class ContractService:
                 if not isinstance(st, dict):
                     raise ValueError("invalid rule_state")
 
-                if not should_run(schedule, st):
+                if not should_run(
+                    schedule,
+                    st,
+                    now=now,
+                    activated_at=contract.activated_at
+                    or contract.status_changed_at
+                    or contract.created_at,
+                ):
                     payload = ContractRuleExecutedPayload(
                         contract_id=contract_id,
                         rule_id=rule_id,
@@ -1066,7 +1074,9 @@ class ContractService:
                 sqlite_save_contract_rule_state(contract_id, rule_state)
 
             if defaulted:
-                sqlite_update_contract_status(contract_id, ContractStatus.DEFAULTED.value)
+                sqlite_update_contract_status(
+                    contract_id, ContractStatus.DEFAULTED.value, now=now
+                )
             else:
                 all_exhausted = True
                 for rule in rules_raw:
@@ -1106,7 +1116,9 @@ class ContractService:
                         break
 
                 if all_exhausted:
-                    sqlite_update_contract_status(contract_id, ContractStatus.SETTLED.value)
+                    sqlite_update_contract_status(
+                        contract_id, ContractStatus.SETTLED.value, now=now
+                    )
 
         # 只在事务成功提交后刷新账户估值与状态；若处于外层事务中，
         # 回滚时这些同一连接上的写入也会一起回滚，且此处不发送任何通知。

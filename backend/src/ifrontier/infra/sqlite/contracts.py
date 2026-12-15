@@ -32,6 +32,7 @@ class ContractRecord:
     invited_by: Optional[str]
     invited_at: Optional[str]
     status_changed_at: Optional[str]
+    activated_at: Optional[str] = None
     
     # Helper properties to deserialize JSON fields
     @property
@@ -129,7 +130,8 @@ def init_contracts_schema() -> None:
             creator_id TEXT,
             invited_by TEXT,
             invited_at TEXT,
-            status_changed_at TEXT
+            status_changed_at TEXT,
+            activated_at TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_contracts_status ON contracts(status);
@@ -157,6 +159,12 @@ def init_contracts_schema() -> None:
     if "trigger_policy_json" not in columns:
         try:
             cur.execute("ALTER TABLE contracts ADD COLUMN trigger_policy_json TEXT")
+            conn.commit()
+        except Exception:
+            pass
+    if "activated_at" not in columns:
+        try:
+            cur.execute("ALTER TABLE contracts ADD COLUMN activated_at TEXT")
             conn.commit()
         except Exception:
             pass
@@ -231,6 +239,7 @@ def get_contract(contract_id: str) -> Optional[ContractRecord]:
         invited_by=row["invited_by"],
         invited_at=row["invited_at"],
         status_changed_at=row["status_changed_at"],
+        activated_at=row["activated_at"] if "activated_at" in row.keys() else None,
     )
 
 
@@ -329,14 +338,39 @@ def list_contracts_for_player(player_id: str, limit: int = 50) -> List[ContractR
     ]
 
 
-def update_contract_status(contract_id: str, new_status: str) -> None:
+def update_contract_status(
+    contract_id: str,
+    new_status: str,
+    *,
+    now: datetime | None = None,
+    activated_at: datetime | None = None,
+) -> None:
     conn = get_connection()
-    now = datetime.now(timezone.utc).isoformat()
+    stamp_dt = now or datetime.now(timezone.utc)
+    if stamp_dt.tzinfo is None:
+        stamp_dt = stamp_dt.replace(tzinfo=timezone.utc)
+    stamp = stamp_dt.astimezone(timezone.utc).isoformat()
     with conn:
-        conn.execute(
-            "UPDATE contracts SET status = ?, status_changed_at = ?, updated_at = ? WHERE contract_id = ?",
-            (new_status, now, now, contract_id),
-        )
+        if str(new_status).upper() == "ACTIVE":
+            activation_stamp = activated_at or stamp_dt
+            if activation_stamp.tzinfo is None:
+                activation_stamp = activation_stamp.replace(tzinfo=timezone.utc)
+            conn.execute(
+                "UPDATE contracts SET status = ?, status_changed_at = ?, updated_at = ?, "
+                "activated_at = COALESCE(activated_at, ?) WHERE contract_id = ?",
+                (
+                    new_status,
+                    stamp,
+                    stamp,
+                    activation_stamp.astimezone(timezone.utc).isoformat(),
+                    contract_id,
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE contracts SET status = ?, status_changed_at = ?, updated_at = ? WHERE contract_id = ?",
+                (new_status, stamp, stamp, contract_id),
+            )
 
 
 def set_contract_has_rules(contract_id: str, has_rules: bool) -> None:

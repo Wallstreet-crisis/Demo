@@ -258,10 +258,10 @@ def test_defaulted_status_write_failure_leaves_no_partial_default(
 
     original_update = sqlite_contracts.update_contract_status
 
-    def _fail_defaulted(contract_id_arg: str, new_status: str) -> None:
+    def _fail_defaulted(contract_id_arg: str, new_status: str, **kwargs) -> None:
         if new_status == "DEFAULTED":
             raise RuntimeError("injected defaulted status failure")
-        return original_update(contract_id_arg, new_status)
+        return original_update(contract_id_arg, new_status, **kwargs)
 
     monkeypatch.setattr(contracts_module, "sqlite_update_contract_status", _fail_defaulted)
     with pytest.raises(RuntimeError, match="injected defaulted status failure"):
