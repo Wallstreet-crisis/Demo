@@ -109,7 +109,7 @@ def test_contract_creator_only_trigger_policy_blocks_non_creator_activation() ->
     assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
 
 
-def test_contract_scheduled_rule_execution_blocks_manual_trigger_but_allows_system_tick() -> None:
+def test_contract_scheduled_rule_execution_blocks_manual_trigger_and_rejects_forged_system_tick() -> None:
     _reset_sqlite()
 
     create_account("user:alice", owner_type="user", initial_cash=3000.0)
@@ -159,9 +159,9 @@ def test_contract_scheduled_rule_execution_blocks_manual_trigger_but_allows_syst
     assert resp.status_code == 400
 
     resp = client.post(f"/contracts/{contract_id}/run_rules", json={"actor_id": "system:tick"})
-    assert resp.status_code == 200
-    assert get_snapshot("user:alice").cash == 2990.0
-    assert get_snapshot("user:bob").cash == 3010.0
+    assert resp.status_code == 400
+    assert get_snapshot("user:alice").cash == 3000.0
+    assert get_snapshot("user:bob").cash == 3000.0
 
 
 def test_contract_sign_nonexistent_returns_400() -> None:

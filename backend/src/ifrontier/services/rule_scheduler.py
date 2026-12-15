@@ -5,7 +5,7 @@ from typing import Awaitable, Callable, List, Optional
 
 from ifrontier.core.logger import get_logger
 from ifrontier.infra.sqlite.contracts import list_contracts_with_rules
-from ifrontier.services.contracts import ContractService
+from ifrontier.services.contracts import ContractService, trusted_system_execution
 
 _log = get_logger(__name__)
 
@@ -83,11 +83,12 @@ class ContractRuleScheduler:
     async def _run_one(self, contract_id: str, sem: asyncio.Semaphore) -> None:
         async with sem:
             try:
-                await asyncio.to_thread(
-                    self._contract_service.run_rules,
-                    contract_id=contract_id,
-                    actor_id="system:tick",
-                )
+                with trusted_system_execution():
+                    await asyncio.to_thread(
+                        self._contract_service.run_rules,
+                        contract_id=contract_id,
+                        actor_id="system:tick",
+                    )
             except Exception as exc:
                 _log.warning("run_rules failed: %s: %s", contract_id, exc)
                 return

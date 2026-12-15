@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List
@@ -46,6 +47,21 @@ from ifrontier.services.contract_rules import eval_condition, parse_transfers, s
 
 
 _log = get_logger(__name__)
+
+# system:* 身份只能由进程内的受信任调用方（如 RuleScheduler）授予。
+# HTTP 请求体里的 actor_id 字符串不能自行获得系统身份。
+_trusted_system_execution: ContextVar[bool] = ContextVar(
+    "trusted_system_contract_execution", default=False
+)
+
+
+@contextmanager
+def trusted_system_execution() -> Iterator[None]:
+    token = _trusted_system_execution.set(True)
+    try:
+        yield
+    finally:
+        _trusted_system_execution.reset(token)
 
 
 class ContractService:
@@ -159,7 +175,7 @@ class ContractService:
         creator_norm = self._normalize_account_id(contract.creator_id or "")
 
         if scope == "SYSTEM_ONLY":
-            return actor_norm in self._SYSTEM_ACTORS or actor_norm.startswith("system:")
+            return self._is_system_actor(actor_id)
 
         if scope == "CREATOR_ONLY":
             return bool(actor_norm) and bool(creator_norm) and actor_norm == creator_norm
@@ -176,6 +192,8 @@ class ContractService:
         return bool(actor_norm) and (actor_norm in parties or actor_norm in invited or actor_norm in required or actor_norm == creator_norm)
 
     def _is_system_actor(self, actor_id: str) -> bool:
+        if not _trusted_system_execution.get():
+            return False
         actor_norm = self._normalize_account_id(actor_id)
         return actor_norm in self._SYSTEM_ACTORS or actor_norm.startswith("system:")
 
@@ -807,93 +825,146 @@ class ContractService:
 
     def run_rules(self, *, contract_id: str, actor_id: str) -> None:
         now = datetime.now(timezone.utc)
+        affected_accounts: List[str] = [actor_id]
 
-        contract = sqlite_get_contract(contract_id)
-        if contract is None:
-            raise ValueError("contract not found")
-        self._assert_trigger_authorized(contract, actor_id=actor_id, action="run_rules")
+        # 一次 run_rules 是一个事务：读取合同状态、规则状态、划拨、事件、
+        # 计数、违约与合同终态在同一事务内提交或一起回滚。先拿写锁再读取，
+        # 避免并发事务基于旧快照重复执行同一条规则。
+        with self._atomic_contract_mutation():
+            self._acquire_contract_write_lock(contract_id)
 
-        status = contract.status
-        if status == ContractStatus.SETTLED.value:
-            return
-        if status == ContractStatus.DEFAULTED.value:
-            raise ValueError("contract defaulted")
-        if status != ContractStatus.ACTIVE.value:
-            raise ValueError("contract not active")
+            contract = sqlite_get_contract(contract_id)
+            if contract is None:
+                raise ValueError("contract not found")
+            self._assert_trigger_authorized(contract, actor_id=actor_id, action="run_rules")
 
-        terms_json = contract.terms_json
-        try:
-            terms = json.loads(terms_json)
-        except json.JSONDecodeError as exc:
-            raise ValueError("invalid contract terms") from exc
+            status = contract.status
+            if status == ContractStatus.SETTLED.value:
+                return
+            if status == ContractStatus.DEFAULTED.value:
+                raise ValueError("contract defaulted")
+            if status != ContractStatus.ACTIVE.value:
+                raise ValueError("contract not active")
 
-        rules_raw = terms.get("rules")
-        if rules_raw is None:
-            raise ValueError("contract rules missing")
-        if not isinstance(rules_raw, list):
-            raise ValueError("contract rules invalid")
+            terms_json = contract.terms_json
+            try:
+                terms = json.loads(terms_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid contract terms") from exc
 
-        has_exec_rules = any(isinstance(x, dict) for x in rules_raw)
-        if not has_exec_rules:
-            sqlite_set_contract_has_rules(contract_id, False)
-            return
+            rules_raw = terms.get("rules")
+            if rules_raw is None:
+                raise ValueError("contract rules missing")
+            if not isinstance(rules_raw, list):
+                raise ValueError("contract rules invalid")
 
-        rule_state_json = contract.rule_state_json
-        try:
-            rule_state = json.loads(rule_state_json) if rule_state_json else {}
-        except json.JSONDecodeError as exc:
-            raise ValueError("invalid contract rule_state") from exc
-        if not isinstance(rule_state, dict):
-            raise ValueError("invalid contract rule_state")
+            has_exec_rules = any(isinstance(x, dict) for x in rules_raw)
+            if not has_exec_rules:
+                sqlite_set_contract_has_rules(contract_id, False)
+                return
 
-        state_changed = False
-        defaulted = False
-        for rule in rules_raw:
+            rule_state_json = contract.rule_state_json
+            try:
+                rule_state = json.loads(rule_state_json) if rule_state_json else {}
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid contract rule_state") from exc
+            if not isinstance(rule_state, dict):
+                raise ValueError("invalid contract rule_state")
 
-            if not isinstance(rule, dict):
-                raise ValueError("invalid rule")
-            rule_id = str(rule.get("rule_id") or "")
-            if not rule_id:
-                raise ValueError("rule_id missing")
+            state_changed = False
+            defaulted = False
+            for rule in rules_raw:
 
-            schedule = rule.get("schedule") or {"type": "once"}
-            if not isinstance(schedule, dict):
-                raise ValueError("invalid schedule")
+                if not isinstance(rule, dict):
+                    raise ValueError("invalid rule")
+                rule_id = str(rule.get("rule_id") or "")
+                if not rule_id:
+                    raise ValueError("rule_id missing")
 
-            st = rule_state.get(rule_id) or {}
-            if not isinstance(st, dict):
-                raise ValueError("invalid rule_state")
+                schedule = rule.get("schedule") or {"type": "once"}
+                if not isinstance(schedule, dict):
+                    raise ValueError("invalid schedule")
 
-            if not should_run(schedule, st):
-                payload = ContractRuleExecutedPayload(
-                    contract_id=contract_id,
-                    rule_id=rule_id,
-                    evaluated=False,
-                    executed=False,
-                    reason="schedule blocked",
-                    settlement_event_id=None,
-                    executed_at=now,
+                st = rule_state.get(rule_id) or {}
+                if not isinstance(st, dict):
+                    raise ValueError("invalid rule_state")
+
+                if not should_run(schedule, st):
+                    payload = ContractRuleExecutedPayload(
+                        contract_id=contract_id,
+                        rule_id=rule_id,
+                        evaluated=False,
+                        executed=False,
+                        reason="schedule blocked",
+                        settlement_event_id=None,
+                        executed_at=now,
+                    )
+                    env = EventEnvelope[ContractRuleExecutedPayload](
+                        event_type=EventType.CONTRACT_RULE_EXECUTED,
+                        correlation_id=uuid4(),
+                        actor=EventActor(user_id=actor_id),
+                        payload=payload,
+                    )
+                    self._event_store.append(EventEnvelopeJson.from_envelope(env))
+                    continue
+
+                condition = rule.get("condition", True)
+                condition_norm = self._normalize_condition_expr(condition, contract_id=contract_id)
+                cond_ok = bool(eval_condition(condition_norm))
+                if not cond_ok:
+                    payload = ContractRuleExecutedPayload(
+                        contract_id=contract_id,
+                        rule_id=rule_id,
+                        evaluated=True,
+                        executed=False,
+                        reason="condition false",
+                        settlement_event_id=None,
+                        executed_at=now,
+                    )
+                    env = EventEnvelope[ContractRuleExecutedPayload](
+                        event_type=EventType.CONTRACT_RULE_EXECUTED,
+                        correlation_id=uuid4(),
+                        actor=EventActor(user_id=actor_id),
+                        payload=payload,
+                    )
+                    self._event_store.append(EventEnvelopeJson.from_envelope(env))
+                    continue
+
+                actions = rule.get("actions") or {}
+                if not isinstance(actions, dict):
+                    raise ValueError("invalid actions")
+
+                transfers = parse_transfers(actions.get("transfers"))
+                default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
+                scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
+                    transfers=transfers,
+                    default_policy=default_policy if isinstance(default_policy, dict) else None,
                 )
-                env = EventEnvelope[ContractRuleExecutedPayload](
-                    event_type=EventType.CONTRACT_RULE_EXECUTED,
-                    correlation_id=uuid4(),
-                    actor=EventActor(user_id=actor_id),
-                    payload=payload,
-                )
-                self._event_store.append(EventEnvelopeJson.from_envelope(env))
-                continue
 
-            condition = rule.get("condition", True)
-            condition_norm = self._normalize_condition_expr(condition, contract_id=contract_id)
-            cond_ok = bool(eval_condition(condition_norm))
-            if not cond_ok:
+                settlement_event_id = str(uuid4())
+                if scaled:
+                    apply_contract_transfers(transfers=scaled, event_id=settlement_event_id)
+
+                for t in scaled:
+                    affected_accounts.append(t.from_account_id)
+                    affected_accounts.append(t.to_account_id)
+
+                if fill_ratio < 1.0 - 1e-9:
+                    defaulted = True
+
+                runs = int(st.get("runs") or 0) + 1
+                st["runs"] = runs
+                st["last_run_at"] = now.isoformat()
+                rule_state[rule_id] = st
+                state_changed = True
+
                 payload = ContractRuleExecutedPayload(
                     contract_id=contract_id,
                     rule_id=rule_id,
                     evaluated=True,
-                    executed=False,
-                    reason="condition false",
-                    settlement_event_id=None,
+                    executed=True,
+                    reason=None,
+                    settlement_event_id=settlement_event_id,
                     executed_at=now,
                 )
                 env = EventEnvelope[ContractRuleExecutedPayload](
@@ -903,118 +974,73 @@ class ContractService:
                     payload=payload,
                 )
                 self._event_store.append(EventEnvelopeJson.from_envelope(env))
-                continue
 
-            actions = rule.get("actions") or {}
-            if not isinstance(actions, dict):
-                raise ValueError("invalid actions")
+                if defaulted:
+                    payload = ContractDefaultedPayload(
+                        contract_id=contract_id,
+                        settlement_event_id=settlement_event_id,
+                        fill_ratio=float(fill_ratio),
+                        shortfall_by_from=shortfall_by_from,
+                        defaulted_at=now,
+                    )
+                    env = EventEnvelope[ContractDefaultedPayload](
+                        event_type=EventType.CONTRACT_DEFAULTED,
+                        correlation_id=uuid4(),
+                        actor=EventActor(user_id=actor_id),
+                        payload=payload,
+                    )
+                    self._event_store.append(EventEnvelopeJson.from_envelope(env))
+                    break
 
-            transfers = parse_transfers(actions.get("transfers"))
-            default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
-            scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
-                transfers=transfers,
-                default_policy=default_policy if isinstance(default_policy, dict) else None,
-            )
-
-            settlement_event_id = str(uuid4())
-            if scaled:
-                apply_contract_transfers(transfers=scaled, event_id=settlement_event_id)
-
-            affected_accounts = [actor_id]
-            for t in scaled:
-                affected_accounts.append(t.from_account_id)
-                affected_accounts.append(t.to_account_id)
-            self._refresh_settlement_for_accounts(affected_accounts)
-
-            if fill_ratio < 1.0 - 1e-9:
-                defaulted = True
-
-            runs = int(st.get("runs") or 0) + 1
-            st["runs"] = runs
-            st["last_run_at"] = now.isoformat()
-            rule_state[rule_id] = st
-            state_changed = True
-
-            payload = ContractRuleExecutedPayload(
-                contract_id=contract_id,
-                rule_id=rule_id,
-                evaluated=True,
-                executed=True,
-                reason=None,
-                settlement_event_id=settlement_event_id,
-                executed_at=now,
-            )
-            env = EventEnvelope[ContractRuleExecutedPayload](
-                event_type=EventType.CONTRACT_RULE_EXECUTED,
-                correlation_id=uuid4(),
-                actor=EventActor(user_id=actor_id),
-                payload=payload,
-            )
-            self._event_store.append(EventEnvelopeJson.from_envelope(env))
+            if state_changed:
+                sqlite_save_contract_rule_state(contract_id, rule_state)
 
             if defaulted:
-                payload = ContractDefaultedPayload(
-                    contract_id=contract_id,
-                    settlement_event_id=settlement_event_id,
-                    fill_ratio=float(fill_ratio),
-                    shortfall_by_from=shortfall_by_from,
-                    defaulted_at=now,
-                )
-                env = EventEnvelope[ContractDefaultedPayload](
-                    event_type=EventType.CONTRACT_DEFAULTED,
-                    correlation_id=uuid4(),
-                    actor=EventActor(user_id=actor_id),
-                    payload=payload,
-                )
-                self._event_store.append(EventEnvelopeJson.from_envelope(env))
-                break
-
-        if state_changed:
-            sqlite_save_contract_rule_state(contract_id, rule_state)
-
-        if defaulted:
-            sqlite_update_contract_status(contract_id, ContractStatus.DEFAULTED.value)
-            return
-
-        all_exhausted = True
-        for rule in rules_raw:
-            if not isinstance(rule, dict):
-                continue
-            rule_id = str(rule.get("rule_id") or "")
-            if not rule_id:
-                all_exhausted = False
-                break
-
-            schedule = rule.get("schedule") or {"type": "once"}
-            if not isinstance(schedule, dict):
-                all_exhausted = False
-                break
-
-            st = rule_state.get(rule_id) or {}
-            if not isinstance(st, dict):
-                all_exhausted = False
-                break
-
-            stype = str(schedule.get("type") or "once")
-            runs_now = int(st.get("runs") or 0)
-            if stype == "once":
-                if runs_now < 1:
-                    all_exhausted = False
-                    break
-            elif stype == "interval":
-                max_runs = schedule.get("max_runs")
-                if max_runs is None:
-                    all_exhausted = False
-                    break
-                if runs_now < int(max_runs):
-                    all_exhausted = False
-                    break
+                sqlite_update_contract_status(contract_id, ContractStatus.DEFAULTED.value)
             else:
-                all_exhausted = False
-                break
+                all_exhausted = True
+                for rule in rules_raw:
+                    if not isinstance(rule, dict):
+                        continue
+                    rule_id = str(rule.get("rule_id") or "")
+                    if not rule_id:
+                        all_exhausted = False
+                        break
 
-        if all_exhausted:
-            sqlite_update_contract_status(contract_id, ContractStatus.SETTLED.value)
+                    schedule = rule.get("schedule") or {"type": "once"}
+                    if not isinstance(schedule, dict):
+                        all_exhausted = False
+                        break
+
+                    st = rule_state.get(rule_id) or {}
+                    if not isinstance(st, dict):
+                        all_exhausted = False
+                        break
+
+                    stype = str(schedule.get("type") or "once")
+                    runs_now = int(st.get("runs") or 0)
+                    if stype == "once":
+                        if runs_now < 1:
+                            all_exhausted = False
+                            break
+                    elif stype == "interval":
+                        max_runs = schedule.get("max_runs")
+                        if max_runs is None:
+                            all_exhausted = False
+                            break
+                        if runs_now < int(max_runs):
+                            all_exhausted = False
+                            break
+                    else:
+                        all_exhausted = False
+                        break
+
+                if all_exhausted:
+                    sqlite_update_contract_status(contract_id, ContractStatus.SETTLED.value)
+
+        # 只在事务成功提交后刷新账户估值与状态；若处于外层事务中，
+        # 回滚时这些同一连接上的写入也会一起回滚，且此处不发送任何通知。
+        self._refresh_settlement_for_accounts(affected_accounts)
 
     def get_contract(self, *, contract_id: str) -> Dict[str, Any]:
         """获取单个合约的详细信息"""
