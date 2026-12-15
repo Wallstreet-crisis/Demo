@@ -16,6 +16,7 @@ from ifrontier.infra.sqlite.news_chain import init_news_chain_schema
 from ifrontier.infra.sqlite.orders import init_order_schema
 from ifrontier.infra.sqlite.settings import init_settings_schema
 from ifrontier.infra.sqlite.securities import init_securities_schema, load_securities_pool_from_env
+from ifrontier.infra.sqlite.companies import init_company_schema
 
 
 def init_schema() -> None:
@@ -95,6 +96,7 @@ def init_schema() -> None:
 
     init_securities_schema()
     load_securities_pool_from_env()
+    init_company_schema()
 
     init_contract_agent_schema()
 

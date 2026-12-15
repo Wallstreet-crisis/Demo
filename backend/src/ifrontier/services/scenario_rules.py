@@ -63,7 +63,7 @@ def parse_world_v1(success_criteria: Any) -> Optional[Dict[str, Any]]:
     world = success_criteria["world_v1"]
     if not isinstance(world, dict):
         raise ScenarioConditionError("world_v1 must be a dict")
-    if world.keys() - {"min_window_seconds", "min_cash", "active_symbol",
+    if world.keys() - {"min_window_seconds", "min_cash", "active_symbol", "company_state",
                        "requires_broadcast_card", "excludes_broadcast_card"}:
         raise ScenarioConditionError("unknown world_v1 condition")
     return world
@@ -249,6 +249,17 @@ def _evaluate_conditions(
             return False, "MIN_CASH_NOT_MET"
         if not math.isfinite(cash) or cash + 1e-9 < float(amount):
             return False, "MIN_CASH_NOT_MET"
+
+    if "company_state" in world:
+        from ifrontier.infra.sqlite.companies import STATES, current_company
+
+        spec = world["company_state"]
+        if (not isinstance(spec, dict) or not isinstance(spec.get("symbol"), str)
+                or not isinstance(spec.get("state"), str) or spec["state"] not in STATES):
+            raise ScenarioConditionError("invalid company_state")
+        company = current_company(spec["symbol"])
+        if not company or company["state"] != spec["state"]:
+            return False, "COMPANY_STATE_MISMATCH"
 
     if "active_symbol" in world:
         symbol = world["active_symbol"]
