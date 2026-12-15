@@ -368,7 +368,7 @@ def list_news(limit: int = 50, offset: int = 0) -> List[NewsRecord]:
         WITH broadcasts AS (
             SELECT json_extract(payload_json, '$.variant_id') AS variant_id,
                    MAX(occurred_at) AS broadcast_at
-            FROM events WHERE event_type = 'news.broadcasted'
+            FROM events WHERE event_type IN ('news.broadcasted', 'EventType.NEWS_BROADCASTED')
             GROUP BY json_extract(payload_json, '$.variant_id')
         )
         SELECT b.broadcast_at AS published_at, n.*

@@ -22,6 +22,16 @@ _ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}$")
 _SEND_TIMEOUT = 2.0
 
 
+def _private_news(payload: dict) -> bool:
+    # Room channels have no per-recipient authorization. Private versions
+    # and their delivery/ownership history belong in the recipient inbox.
+    kind = str(payload.get("event_type", ""))
+    return kind.startswith(("news.", "EventType.NEWS_")) and kind not in {
+        "news.broadcasted", "EventType.NEWS_BROADCASTED",
+        "news.truth_revealed", "EventType.NEWS_TRUTH_REVEALED",
+    }
+
+
 class WsHub:
     """高性能 WebSocket 广播中枢。
 
@@ -83,6 +93,8 @@ class WsHub:
                     del self._channels[key]
 
     async def broadcast_json(self, channel: str, payload: dict, room_id: str | None = None) -> None:
+        if _private_news(payload):
+            return
         if room_id is None:
             room_id = room_id_var.get()
         key = f"room:{room_id}:{channel}"
@@ -119,6 +131,8 @@ class WsHub:
 
     async def broadcast_many(self, channels: List[str], payload: dict, room_id: str | None = None) -> None:
         """一次性向多个 channel 广播同一条消息，共享预序列化结果，减少锁次数。"""
+        if _private_news(payload):
+            return
         if room_id is None:
             room_id = room_id_var.get()
 
