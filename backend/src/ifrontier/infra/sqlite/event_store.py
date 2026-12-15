@@ -42,6 +42,8 @@ def init_event_store_schema() -> None:
         CREATE INDEX IF NOT EXISTS idx_events_correlation_id ON events(correlation_id);
         CREATE INDEX IF NOT EXISTS idx_events_contract_id_type ON events(contract_id, event_type);
         CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_events_broadcasts ON events(occurred_at)
+            WHERE event_type = 'news.broadcasted';
         """
     )
     conn.commit()

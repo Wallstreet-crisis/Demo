@@ -361,9 +361,21 @@ def get_variant(variant_id: str) -> Optional[Dict[str, Any]]:
 
 
 def list_news(limit: int = 50, offset: int = 0) -> List[NewsRecord]:
+    """Public feed shared by the player UI and assistant. Emission alone is private."""
     conn = get_connection()
     rows = conn.execute(
-        "SELECT * FROM news ORDER BY published_at DESC LIMIT ? OFFSET ?",
+        """
+        WITH broadcasts AS (
+            SELECT json_extract(payload_json, '$.variant_id') AS variant_id,
+                   MAX(occurred_at) AS broadcast_at
+            FROM events WHERE event_type = 'news.broadcasted'
+            GROUP BY json_extract(payload_json, '$.variant_id')
+        )
+        SELECT b.broadcast_at AS published_at, n.*
+        FROM broadcasts b JOIN news n ON n.variant_id = b.variant_id
+        WHERE n.is_suppressed = 0
+        ORDER BY b.broadcast_at DESC, n.variant_id LIMIT ? OFFSET ?
+        """,
         (limit, offset),
     ).fetchall()
     return [NewsRecord.from_row(r) for r in rows]
