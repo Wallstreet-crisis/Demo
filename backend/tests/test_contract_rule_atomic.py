@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,7 +15,11 @@ if str(SRC) not in sys.path:
 
 from ifrontier.domain.events.envelope import EventEnvelopeJson
 from ifrontier.infra.sqlite import db as sqlite_db
-from ifrontier.infra.sqlite.contracts import get_contract, init_contracts_schema
+from ifrontier.infra.sqlite.contracts import (
+    get_contract,
+    init_contracts_schema,
+    save_contract_rule_state,
+)
 from ifrontier.infra.sqlite.db import (
     close_connection,
     get_connection,
@@ -517,3 +522,83 @@ def test_condition_false_does_not_pay_and_is_not_counted_as_run(isolated_rule_db
     assert len(events) == 1
     assert '"executed":false' in events[0][1].replace(" ", "")
     assert '"evaluated":true' in events[0][1].replace(" ", "")
+
+
+def _interval_rule(interval_seconds: int = 3600, max_runs: int = 2) -> list[dict]:
+    return [
+        {
+            "rule_id": "r1",
+            "schedule": {
+                "type": "interval",
+                "interval_seconds": interval_seconds,
+                "max_runs": max_runs,
+            },
+            "condition": True,
+            "actions": {
+                "transfers": [
+                    {
+                        "from": "user:alice",
+                        "to": "user:bob",
+                        "asset_type": "CASH",
+                        "symbol": "CASH",
+                        "quantity": 4000.0,
+                    }
+                ]
+            },
+        }
+    ]
+
+
+def test_interval_not_due_does_not_pay_or_count_run(isolated_rule_db: str) -> None:
+    _seed_accounts()
+    service = _new_service()
+    contract_id = _make_active_rule_contract(service, rules=_interval_rule())
+    save_contract_rule_state(
+        contract_id,
+        {"r1": {"runs": 1, "last_run_at": datetime.now(timezone.utc).isoformat()}},
+    )
+
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+
+    assert _balances() == (pytest.approx(50000.0), pytest.approx(10000.0))
+    assert get_contract(contract_id).rule_state["r1"]["runs"] == 1
+    assert get_contract(contract_id).status == "ACTIVE"
+    events = _contract_events(contract_id, "rule_executed")
+    assert len(events) == 1
+    payload = events[0][1].replace(" ", "")
+    assert '"evaluated":false' in payload
+    assert '"executed":false' in payload
+    assert "scheduleblocked" in payload.lower()
+
+
+def test_interval_due_executes_once_and_respects_max_runs(isolated_rule_db: str) -> None:
+    _seed_accounts()
+    service = _new_service()
+    contract_id = _make_active_rule_contract(service, rules=_interval_rule())
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    save_contract_rule_state(contract_id, {"r1": {"runs": 0, "last_run_at": old}})
+
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+
+    assert _balances() == (pytest.approx(46000.0), pytest.approx(14000.0))
+    assert get_contract(contract_id).rule_state["r1"]["runs"] == 1
+    assert get_contract(contract_id).status == "ACTIVE"
+
+    # 达到 max_runs 后不再付款；已执行次数保持不变。
+    save_contract_rule_state(
+        contract_id,
+        {
+            "r1": {
+                "runs": 2,
+                "last_run_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+            }
+        },
+    )
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+
+    assert _balances() == (pytest.approx(46000.0), pytest.approx(14000.0))
+    assert get_contract(contract_id).rule_state["r1"]["runs"] == 2
+    assert get_contract(contract_id).status == "SETTLED"
+    events = _contract_events(contract_id, "rule_executed")
+    assert len(events) == 2
+    assert '"executed":false' in events[-1][1].replace(" ", "")
