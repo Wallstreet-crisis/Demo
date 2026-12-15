@@ -3,6 +3,7 @@ from __future__ import annotations
 from ifrontier.core.logger import get_logger
 from ifrontier.infra.sqlite.bots import init_bot_accounts
 from ifrontier.infra.sqlite.auth import init_auth_schema
+from ifrontier.infra.sqlite.rights import init_rights_schema
 
 _log = get_logger(__name__)
 from ifrontier.infra.sqlite.chat import init_chat_schema
@@ -102,6 +103,8 @@ def init_schema() -> None:
     init_contract_agent_schema()
 
     init_auth_schema()
+
+    init_rights_schema()
 
     init_chat_schema()
 

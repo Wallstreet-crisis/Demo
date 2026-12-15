@@ -38,12 +38,13 @@ from ifrontier.infra.sqlite.contracts import (
     add_proposal_approval as sqlite_add_proposal_approval,
 )
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
+from ifrontier.infra.sqlite import rights as rights_db
 from ifrontier.infra.sqlite.ledger import ContractTransfer, apply_contract_transfers, get_snapshot
 from ifrontier.infra.sqlite.db import get_connection, is_transaction_active, savepoint, transaction
 from ifrontier.core.logger import get_logger
 from ifrontier.services.victory import VictoryService
 from ifrontier.services.contract_rules import eval_condition, parse_transfers, should_run
-from ifrontier.services.game_time import economic_now
+from ifrontier.services.game_time import economic_now, parse_time_utc
 
 
 _log = get_logger(__name__)
@@ -335,6 +336,7 @@ class ContractService:
         *,
         transfers: List[ContractTransfer],
         default_policy: Dict[str, Any] | None,
+        now: Any = None,
     ) -> tuple[List[ContractTransfer], float, Dict[str, Any]]:
         if not transfers:
             raise ValueError("transfers must be non-empty")
@@ -356,14 +358,31 @@ class ContractService:
             from_map[k2] = float(from_map.get(k2) or 0.0) + float(t.quantity)
 
         ratios: List[float] = []
+        now_dt = parse_time_utc(now, name="now") if now is not None else economic_now()
         for (from_id, asset_type, symbol), req in required_by_key.items():
             if req <= 0:
                 continue
-            snap = get_snapshot(from_id)
             if asset_type == "CASH":
+                snap = get_snapshot(from_id)
                 avail = float(snap.cash)
-            else:
+            elif asset_type == "EQUITY":
+                snap = get_snapshot(from_id)
                 avail = float(snap.positions.get(symbol, 0.0))
+            elif asset_type == "RIGHT":
+                right = rights_db.get_right_row(symbol)
+                avail = 0.0
+                if right is not None and str(right["holder_id"]) == str(from_id):
+                    status = str(right["status"])
+                    expired = False
+                    if right.get("expires_at"):
+                        try:
+                            expired = parse_time_utc(right["expires_at"]) <= now_dt
+                        except ValueError:
+                            expired = True
+                    if status in {"ACTIVE", "LOCKED"} and not expired:
+                        avail = 1.0
+            else:
+                avail = 0.0
             ratios.append(avail / float(req))
 
         if not ratios:
@@ -372,6 +391,10 @@ class ContractService:
             global_ratio = min(1.0, float(min(ratios)))
 
         if global_ratio < min_fill_ratio:
+            global_ratio = 0.0
+        # A right is indivisible: a mixed cash+right exchange executes only when
+        # both sides are fully available, otherwise it defaults atomically.
+        if any(t.asset_type == "RIGHT" for t in transfers) and global_ratio < 1.0 - 1e-9:
             global_ratio = 0.0
 
         scaled: List[ContractTransfer] = []
@@ -855,6 +878,7 @@ class ContractService:
             scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
                 transfers=transfers,
                 default_policy=default_policy if isinstance(default_policy, dict) else None,
+                now=now,
             )
 
             settlement_event_id = str(uuid4())
@@ -1036,6 +1060,7 @@ class ContractService:
                 scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
                     transfers=transfers,
                     default_policy=default_policy if isinstance(default_policy, dict) else None,
+                    now=now,
                 )
 
                 settlement_event_id = str(uuid4())

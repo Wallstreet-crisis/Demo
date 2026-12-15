@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
+from ifrontier.infra.sqlite import rights as rights_db
+from ifrontier.services.game_time import economic_now
 
 
 @dataclass
@@ -218,8 +220,10 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
     for t in transfers:
         if t.quantity <= 0:
             raise ValueError("transfer quantity must be positive")
-        if t.asset_type not in {"CASH", "EQUITY"}:
+        if t.asset_type not in {"CASH", "EQUITY", "RIGHT"}:
             raise ValueError("unsupported asset_type")
+        if t.asset_type == "RIGHT" and abs(float(t.quantity) - 1.0) > 1e-9:
+            raise ValueError("right transfer quantity must be 1")
         if not t.symbol:
             raise ValueError("symbol is required")
         if not t.from_account_id or not t.to_account_id:
@@ -243,6 +247,7 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
             )
 
         # Pre-check: no overdraft / no negative positions
+        right_now = economic_now()
         for t in transfers:
             if t.asset_type == "CASH":
                 cash_row = cur.execute(
@@ -252,7 +257,7 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
                 from_cash = float(cash_row["cash"]) if cash_row is not None else 0.0
                 if from_cash < t.quantity - 1e-9:
                     raise ValueError("insufficient cash")
-            else:
+            elif t.asset_type == "EQUITY":
                 pos_row = cur.execute(
                     "SELECT quantity FROM positions WHERE account_id = ? AND symbol = ?",
                     (t.from_account_id, t.symbol),
@@ -260,6 +265,19 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
                 from_qty = float(pos_row["quantity"]) if pos_row is not None else 0.0
                 if from_qty < t.quantity - 1e-9:
                     raise ValueError("insufficient position")
+            else:
+                right = rights_db.get_right_row(t.symbol)
+                if (
+                    right is None
+                    or str(right["holder_id"]) != t.from_account_id
+                    or str(right["status"]) not in {"ACTIVE", "LOCKED"}
+                    or (
+                        right.get("expires_at")
+                        and datetime.fromisoformat(str(right["expires_at"]).replace("Z", "+00:00"))
+                        <= right_now
+                    )
+                ):
+                    raise ValueError("right unavailable")
 
         # Apply transfers
         for t in transfers:
@@ -277,7 +295,7 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
                     "UPDATE accounts SET cash = cash + ? WHERE account_id = ?",
                     (t.quantity, t.to_account_id),
                 )
-            else:
+            elif t.asset_type == "EQUITY":
                 cur.execute(
                     "UPDATE positions SET quantity = quantity - ? WHERE account_id = ? AND symbol = ?",
                     (t.quantity, t.from_account_id, t.symbol),
@@ -286,6 +304,30 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
                     "INSERT INTO positions(account_id, symbol, quantity) VALUES (?, ?, ?) "
                     "ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = quantity + excluded.quantity",
                     (t.to_account_id, t.symbol, t.quantity),
+                )
+            else:
+                right = rights_db.get_right_row(t.symbol)
+                if right is None or str(right["holder_id"]) != t.from_account_id:
+                    raise ValueError("right unavailable")
+                new_version = int(right["version"]) + 1
+                cur.execute(
+                    "UPDATE rights SET holder_id=?, status='ACTIVE', locked_by=NULL, "
+                    "lock_expires_at=NULL, version=? WHERE credential_id=?",
+                    (t.to_account_id, new_version, t.symbol),
+                )
+                right_event_id = f"{event_id}:RIGHT:{t.symbol}"
+                if rights_db.get_right_event(right_event_id) is not None:
+                    raise ValueError("right already transferred for this event")
+                rights_db.insert_right_event(
+                    event_id=right_event_id,
+                    credential_id=t.symbol,
+                    event_type="TRANSFERRED",
+                    version=new_version,
+                    occurred_at=right_now.isoformat(),
+                    actor_id=t.from_account_id,
+                    from_holder=t.from_account_id,
+                    to_holder=t.to_account_id,
+                    holder_id=t.from_account_id,
                 )
 
         # Safety: no negative cash / positions
