@@ -9,6 +9,29 @@ from ifrontier.domain.events.envelope import EventEnvelopeJson
 from ifrontier.infra.sqlite.db import get_connection
 
 
+def _event_type_aliases(event_type: str) -> tuple[str, ...]:
+    """Return every persisted spelling for one logical event type.
+
+    Event writers currently serialize ``EventType.CONTRACT_RULE_EXECUTED`` as
+    ``"EventType.CONTRACT_RULE_EXECUTED"`` (``str(EventType.X)``), while read
+    paths pass the canonical value ``"contract.rule_executed"``.  Older rows
+    and tests use both forms, so a lookup must match either spelling instead
+    of silently returning an empty receipt list.
+    """
+    raw = str(event_type or "").strip()
+    if not raw:
+        return ("",)
+    aliases = [raw]
+    if raw.startswith("EventType."):
+        aliases.append(raw[len("EventType.") :].lower().replace("_", "."))
+    elif "." in raw:
+        aliases.append("EventType." + raw.replace(".", "_").upper())
+    else:
+        aliases.append("EventType." + raw.upper())
+        aliases.append(raw.lower().replace("_", "."))
+    return tuple(dict.fromkeys(aliases))
+
+
 @dataclass(frozen=True)
 class StoredEvent:
     event_id: str
@@ -125,16 +148,18 @@ class SqliteEventStore:
         self, *, contract_id: str, event_type: str, limit: int = 200
     ) -> List[StoredEvent]:
         conn = get_connection()
+        aliases = _event_type_aliases(event_type)
+        marks = ",".join("?" for _ in aliases)
         rows = conn.execute(
-            """
+            f"""
             SELECT event_id, event_type, occurred_at, correlation_id, causation_id,
                    actor_json, payload_json
             FROM events
-            WHERE contract_id = ? AND event_type = ?
+            WHERE contract_id = ? AND event_type IN ({marks})
             ORDER BY occurred_at DESC
             LIMIT ?
             """,
-            (str(contract_id), str(event_type), int(limit)),
+            (str(contract_id), *aliases, int(limit)),
         ).fetchall()
 
         return [

@@ -189,15 +189,13 @@ def _path_actor_checks(method: str, path: str, actor: str) -> tuple[int, str] | 
     if parts[:2] == ["news", "ownership"] and method == "GET" and len(parts) == 3:
         if not same_actor(actor, unquote(parts[2])):
             return 403, "ownership list belongs to another player"
-    if parts[:2] == ["contracts"] and method == "GET" and len(parts) == 2:
-        # /contracts/<id> and /contracts/<id>/rule_events
+    if parts and parts[0] == "contracts" and method == "GET" and len(parts) >= 2:
         contract_id = unquote(parts[1])
-        if contract_id != "list" and not _contract_allows_actor(contract_id, actor):
-            return 403, "contract is private to its parties"
-    if parts[:2] == ["contracts"] and method == "GET" and len(parts) == 3 and parts[2] == "rule_events":
-        contract_id = unquote(parts[1])
-        if not _contract_allows_actor(contract_id, actor):
-            return 403, "contract is private to its parties"
+        is_detail = len(parts) == 2
+        is_rule_events = len(parts) == 3 and parts[2] == "rule_events"
+        if contract_id != "list" and (is_detail or is_rule_events):
+            if not _contract_allows_actor(contract_id, actor):
+                return 403, "contract is private to its parties"
     if parts[0] == "accounts" and len(parts) >= 3 and parts[2] in {"ledger", "valuation"}:
         if not same_actor(actor, unquote(parts[1])):
             return 403, "account data belongs to another player"
