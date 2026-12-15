@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import sqlite3
@@ -38,6 +38,7 @@ class NewsRecord:
     failure_outcome: Dict[str, Any] = None
     scenario_id: Optional[str] = None
     activated_at: Optional[str] = None
+    scenario_outcome: Optional[str] = None
 
     @staticmethod
     def from_row(row: Any) -> NewsRecord:
@@ -70,13 +71,19 @@ class NewsRecord:
 
         sc_json = get_v("success_criteria_json")
         if sc_json:
-            try: success_criteria = json.loads(sc_json)
-            except: pass
+            try:
+                parsed_sc = json.loads(sc_json)
+                success_criteria = parsed_sc if isinstance(parsed_sc, dict) else {"__invalid__": True}
+            except Exception:
+                success_criteria = {"__invalid__": True}
 
         fo_json = get_v("failure_outcome_json")
         if fo_json:
-            try: failure_outcome = json.loads(fo_json)
-            except: pass
+            try:
+                parsed_fo = json.loads(fo_json)
+                failure_outcome = parsed_fo if isinstance(parsed_fo, dict) else {"__invalid__": True}
+            except Exception:
+                failure_outcome = {"__invalid__": True}
 
         return NewsRecord(
             card_id=get_v("card_id"),
@@ -105,6 +112,7 @@ class NewsRecord:
             failure_outcome=failure_outcome,
             scenario_id=get_v("scenario_id"),
             activated_at=get_v("activated_at"),
+            scenario_outcome=get_v("scenario_outcome"),
         )
 
 
@@ -149,7 +157,8 @@ def init_news_schema(conn: Optional[sqlite3.Connection] = None) -> None:
             parent_variant_id TEXT,
             rarity TEXT DEFAULT 'COMMON',
             faction TEXT,
-            activated_at TEXT
+            activated_at TEXT,
+            scenario_outcome TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_news_card_id ON news(card_id);
         CREATE INDEX IF NOT EXISTS idx_news_variant_id ON news(variant_id);
@@ -191,6 +200,7 @@ def init_news_schema(conn: Optional[sqlite3.Connection] = None) -> None:
     _add_column_if_not_exists(cur, "news", "failure_outcome_json", "TEXT")
     _add_column_if_not_exists(cur, "news", "scenario_id", "TEXT")
     _add_column_if_not_exists(cur, "news", "activated_at", "TEXT")
+    _add_column_if_not_exists(cur, "news", "scenario_outcome", "TEXT")
 
     conn.commit()
 
@@ -214,6 +224,7 @@ def init_news_schema(conn: Optional[sqlite3.Connection] = None) -> None:
         ("influence_cost", "REAL DEFAULT 0.0"),
         ("risk_roll_json", "TEXT"),
         ("activated_at", "TEXT"),
+        ("scenario_outcome", "TEXT"),
     ]
     
     for col_name, col_def in migrations:
@@ -604,30 +615,39 @@ def list_owned_cards(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def list_pending_scenario_cards(limit: int = 50) -> List[NewsRecord]:
+def list_pending_scenario_cards(
+    limit: int = 50,
+    *,
+    after_scheduled_at: Optional[str] = None,
+    after_card_id: Optional[str] = None,
+) -> List[NewsRecord]:
     conn = get_connection()
     _ensure_news_column(conn, "activated_at", "TEXT")
-    # Find cards that:
-    # 1. Have no variant (not yet emitted)
-    # 2. Are not suppressed
-    # 3. Have a scheduled_at time
-    # 4. DO NOT have any associated variants already emitted
+    _ensure_news_column(conn, "scenario_outcome", "TEXT")
+    # 按 (scheduled_at, card_id) 稳定游标分页，避免被阻塞的早到卡片造成 pending 饥饿。
+    cursor_sql = ""
+    params: List[Any] = []
+    if after_scheduled_at is not None:
+        cursor_sql = " AND (n.scheduled_at > ? OR (n.scheduled_at = ? AND n.card_id > ?))"
+        params.extend([str(after_scheduled_at), str(after_scheduled_at), str(after_card_id or "")])
+    params.append(int(limit))
     rows = conn.execute(
-        """
+        f"""
         SELECT n.* FROM news n
         WHERE n.variant_id IS NULL 
         AND n.is_suppressed = 0 
         AND n.scheduled_at IS NOT NULL
         AND n.activated_at IS NULL
+        {cursor_sql}
         AND NOT EXISTS (
             SELECT 1 FROM news v 
             WHERE v.card_id = n.card_id 
             AND v.variant_id IS NOT NULL
         )
-        ORDER BY n.scheduled_at ASC 
+        ORDER BY n.scheduled_at ASC, n.card_id ASC
         LIMIT ?
         """,
-        (limit,),
+        tuple(params),
     ).fetchall()
     return [NewsRecord.from_row(r) for r in rows]
 
@@ -639,6 +659,33 @@ def has_variant(card_id: str) -> bool:
         (card_id,),
     ).fetchone()
     return row is not None
+
+
+def get_scenario_state(card_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_connection()
+    _ensure_news_column(conn, "scenario_outcome", "TEXT")
+    row = conn.execute(
+        "SELECT scenario_outcome, is_suppressed FROM news "
+        "WHERE card_id = ? AND variant_id IS NULL LIMIT 1",
+        (str(card_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "scenario_outcome": row["scenario_outcome"],
+        "is_suppressed": bool(row["is_suppressed"]),
+    }
+
+
+def mark_scenario_outcome(card_id: str, outcome: str) -> None:
+    conn = get_connection()
+    _ensure_news_column(conn, "scenario_outcome", "TEXT")
+    with conn:
+        conn.execute(
+            "UPDATE news SET scenario_outcome = ? "
+            "WHERE card_id = ? AND variant_id IS NULL",
+            (str(outcome), str(card_id)),
+        )
 
 
 def deliver_variant(
@@ -891,5 +938,4 @@ def list_deliveries_by_user(user_id: str, limit: int = 50) -> List[Dict[str, Any
         d["text"] = r["text"] if r["text"] else ""
         result.append(d)
     return result
-
 

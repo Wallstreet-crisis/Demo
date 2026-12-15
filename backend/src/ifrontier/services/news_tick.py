@@ -467,100 +467,178 @@ class NewsTickEngine:
 
     async def _tick_scenario_cards(self, *, now: datetime, limit: int = 50) -> List[Dict[str, Any]]:
         """处理基于剧情树（scenario）定义的定时、依赖、概率触发逻辑"""
-        from ifrontier.infra.sqlite.news import (
-            claim_scenario_card,
-            has_variant,
-            list_pending_scenario_cards,
-            release_scenario_card,
-            suppress_news,
-        )
-        
-        pending = await asyncio.to_thread(list_pending_scenario_cards, limit=limit)
-        events = []
-        
-        for card in pending:
-            # 1. 检查时间
-            if not card.scheduled_at:
-                continue
-            
-            try:
-                # 处理 ISO 字符串，兼容带或不带时区的情况
-                t_str = card.scheduled_at
-                if t_str.endswith('Z'):
-                    t_str = t_str[:-1] + '+00:00'
-                sched_at = datetime.fromisoformat(t_str)
-                if sched_at.tzinfo is None:
-                    sched_at = sched_at.replace(tzinfo=timezone.utc)
-            except Exception as e:
-                _log.warning("Invalid scheduled_at format for card %s: %s", card.card_id, card.scheduled_at)
-                continue
-                
-            if now < sched_at:
-                continue
-                
-            # 2. 检查依赖 (Parent-Child Dependency)
-            if card.parent_card_id:
-                parent_exists = await asyncio.to_thread(has_variant, card.parent_card_id)
-                if not parent_exists:
-                    # 父节点还没触发，跳过（等待父节点）
-                    continue
-            
-            # 3. 检查概率 (Activation Probability)
-            prob = card.activation_prob
-            if prob < 1.0:
-                if py_random.random() > prob:
-                    # 触发失败，标记为抑制（剧情树分支在此断开）
-                    await asyncio.to_thread(suppress_news, card.card_id, "PROBABILITY_FAILURE")
-                    _log.info("Scenario Card %s failed probability check (prob=%f)", card.card_id, prob)
-                    continue
+        from ifrontier.infra.sqlite import news as news_db
+        from ifrontier.services import scenario_rules as rules
 
-            claimed = await asyncio.to_thread(claim_scenario_card, card.card_id)
-            if not claimed:
-                _log.info("Scenario Card %s already claimed by another tick", card.card_id)
-                continue
-            
-            # 4. 执行发布 (Emission)
-            _log.info("Activating scenario card %s (kind=%s, scenario=%s)", card.card_id, card.kind, card.scenario_id)
-            
-            # 自动生成内容：如果文本为空，尝试从蓝图获取
-            text = card.text
-            if not text:
-                text = self._news.get_preset_template(kind=card.kind, symbols=card.symbols)
-            
-            # 发布变体
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now = now.astimezone(timezone.utc)
+        limit = int(limit)
+        if limit <= 0:
+            return []
+
+        events: List[Dict[str, Any]] = []
+        acted = 0
+        page_size = max(1, limit)
+        prev_cursor: tuple[str, str] | None = None
+        cursor: tuple[str, str] | None = None
+
+        async def _fetch_pending(after: tuple[str, str] | None) -> List[Any]:
+            after_s = after[0] if after else None
+            after_c = after[1] if after else None
             try:
-                variant_id, var_ev = await asyncio.to_thread(
+                return await asyncio.to_thread(
+                    news_db.list_pending_scenario_cards,
+                    limit=page_size,
+                    after_scheduled_at=after_s,
+                    after_card_id=after_c,
+                )
+            except TypeError:
+                # 兼容只接受 limit 的旧实现/测试替身，避免分页参数破坏调用。
+                if after is None:
+                    return await asyncio.to_thread(
+                        news_db.list_pending_scenario_cards, limit=page_size
+                    )
+                return []
+
+        async def _handle_failure(card: Any, decision: Any) -> None:
+            failure_text = decision.failure_text
+            if failure_text:
+                await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "FAILURE")
+                _variant_id, var_ev = await asyncio.to_thread(
                     self._news.emit_variant,
                     card_id=card.card_id,
                     author_id=card.publisher_id or "system",
-                    text=text
+                    text=failure_text,
                 )
-            except Exception:
-                await asyncio.to_thread(release_scenario_card, card.card_id)
-                raise
-            events.append(var_ev.model_dump(mode="json"))
-            
-            # 如果是重大新闻，自动广播给全体玩家
-            if card.kind in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS"}:
-                # 检查 broadcast_variant 是否存在（在 NewsService 中）
-                if hasattr(self._news, 'broadcast_variant'):
-                    broadcasted, broadcast_ev = await asyncio.to_thread(
-                        self._news.broadcast_variant,
-                        variant_id=variant_id,
-                        channel="GLOBAL_MANDATORY",
-                        visibility_level="NORMAL",
-                        actor_id="system"
+                events.append(var_ev.model_dump(mode="json"))
+                # Publish the alternative report without triggering the success reaction.
+                if card.kind in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS"}:
+                    _, report = await asyncio.to_thread(
+                        self._news.broadcast_variant, variant_id=_variant_id,
+                        channel="GLOBAL_MANDATORY", visibility_level="NORMAL", actor_id="system",
                     )
-                    if broadcast_ev:
-                        events.append(broadcast_ev.model_dump(mode="json"))
-                        # 剧情树新闻同样触发 commonbot 决策/下单，保持市场流动性
-                        emergency_events = self._commonbot_emergency_runner.maybe_react(
-                            broadcast_event=broadcast_ev,
-                            force=True,
+                    events.append(report.model_dump(mode="json"))
+            else:
+                await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "SUPPRESSED")
+                await asyncio.to_thread(
+                    news_db.suppress_news, card.card_id, decision.reason or "SCENARIO_FAILED"
+                )
+            _log.info("Scenario Card %s failed: %s", card.card_id, decision.reason)
+
+        while acted < limit:
+            pending = await _fetch_pending(cursor)
+            if not pending:
+                break
+
+            for card in pending:
+                if acted >= limit:
+                    break
+                if card.activated_at is not None:
+                    continue
+                if not card.scheduled_at:
+                    continue
+                try:
+                    t_str = str(card.scheduled_at)
+                    if t_str.endswith("Z"):
+                        t_str = t_str[:-1] + "+00:00"
+                    sched_at = datetime.fromisoformat(t_str)
+                    if sched_at.tzinfo is None:
+                        sched_at = sched_at.replace(tzinfo=timezone.utc)
+                    sched_at = sched_at.astimezone(timezone.utc)
+                except Exception:
+                    _log.warning(
+                        "Invalid scheduled_at format for card %s: %s",
+                        card.card_id,
+                        card.scheduled_at,
+                    )
+                    continue
+                if now < sched_at:
+                    continue
+
+                prereq = await asyncio.to_thread(rules.evaluate_prerequisites, card, now=now)
+                if prereq.action == "wait":
+                    continue
+
+                claimed = await asyncio.to_thread(news_db.claim_scenario_card, card.card_id)
+                if not claimed:
+                    _log.info("Scenario Card %s already claimed by another tick", card.card_id)
+                    continue
+
+                if prereq.action == "blocked":
+                    await asyncio.to_thread(
+                        news_db.mark_scenario_outcome, card.card_id, "SUPPRESSED"
+                    )
+                    await asyncio.to_thread(
+                        news_db.suppress_news,
+                        card.card_id,
+                        prereq.reason or "PARENT_FAILED",
+                    )
+                    acted += 1
+                    continue
+
+                decision = await asyncio.to_thread(rules.evaluate_due_card, card, now=now)
+                if decision.action != "success":
+                    try:
+                        await _handle_failure(card, decision)
+                    except Exception:
+                        _log.exception("Scenario Card %s failure emission error", card.card_id)
+                        await asyncio.to_thread(
+                            news_db.suppress_news, card.card_id, "FAILURE_EMIT_ERROR"
                         )
-                        for eev in emergency_events:
-                            events.append(eev.model_dump(mode="json"))
-                    
+                    acted += 1
+                    continue
+
+                _log.info(
+                    "Activating scenario card %s (kind=%s, scenario=%s)",
+                    card.card_id,
+                    card.kind,
+                    card.scenario_id,
+                )
+                text = card.text or self._news.get_preset_template(
+                    kind=card.kind, symbols=card.symbols
+                )
+                try:
+                    variant_id, var_ev = await asyncio.to_thread(
+                        self._news.emit_variant,
+                        card_id=card.card_id,
+                        author_id=card.publisher_id or "system",
+                        text=text,
+                    )
+                except Exception:
+                    await asyncio.to_thread(news_db.release_scenario_card, card.card_id)
+                    raise
+                await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "SUCCESS")
+                events.append(var_ev.model_dump(mode="json"))
+
+                if card.kind in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS"}:
+                    if hasattr(self._news, "broadcast_variant"):
+                        _broadcasted, broadcast_ev = await asyncio.to_thread(
+                            self._news.broadcast_variant,
+                            variant_id=variant_id,
+                            channel="GLOBAL_MANDATORY",
+                            visibility_level="NORMAL",
+                            actor_id="system",
+                        )
+                        if broadcast_ev:
+                            events.append(broadcast_ev.model_dump(mode="json"))
+                            emergency_events = self._commonbot_emergency_runner.maybe_react(
+                                broadcast_event=broadcast_ev,
+                                force=True,
+                            )
+                            for eev in emergency_events:
+                                events.append(eev.model_dump(mode="json"))
+                acted += 1
+
+            last = pending[-1]
+            new_cursor = (str(last.scheduled_at or ""), str(last.card_id or ""))
+            if len(pending) < page_size:
+                break
+            if prev_cursor is not None and new_cursor <= prev_cursor:
+                break
+            prev_cursor = new_cursor
+            cursor = new_cursor
+
         return events
 
 
