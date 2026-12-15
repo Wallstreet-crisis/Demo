@@ -185,6 +185,10 @@ def _detect_lock_schema_markers(conn: Any) -> List[Dict[str, Any]]:
     for row in rows:
         table = str(row["name"])
         table_lower = table.lower()
+        # Transferable-right locks are not cash/position reservations for this
+        # account report; they are verified through the rights registry.
+        if table_lower in {"rights", "right_events"}:
+            continue
         table_hits = [keyword for keyword in _LOCK_SCHEMA_KEYWORDS if keyword in table_lower]
         if table_hits:
             markers.append(
