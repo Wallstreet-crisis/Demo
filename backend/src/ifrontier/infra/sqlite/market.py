@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services.game_time import economic_now
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,9 @@ def get_candles(*, symbol: str, interval_seconds: int = 60, limit: int = 200) ->
 
     # 仅加载覆盖 limit 个桶所需的时间范围，避免全表扫描
     lookback_seconds = int(interval_seconds) * int(limit) * 2  # 2x 余量
-    cutoff = datetime.now(timezone.utc)
+    # 成交时间按房间逻辑时钟写入；K 线窗口必须用同一时钟截断，
+    # 否则暂停/低速房间的逻辑时间戳会被墙钟误判为过期。
+    cutoff = economic_now()
     since = (cutoff - timedelta(seconds=lookback_seconds)).isoformat()
 
     rows = conn.execute(

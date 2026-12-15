@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services.game_time import economic_now
 
 # 兼容历史事件流中两种广播事件枚举写法。
 BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
@@ -43,9 +44,10 @@ def _parse_time(value: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def _normalize_now(now: datetime) -> datetime:
+def _normalize_now(now: Any = None) -> datetime:
+    """Use the caller's snapshot when given; otherwise fall back to the room clock."""
     dt = _parse_time(now)
-    return dt or datetime.now(timezone.utc)
+    return dt or economic_now()
 
 
 def _is_number(value: Any) -> bool:
@@ -88,13 +90,20 @@ def _event_payload(raw: Any) -> Dict[str, Any]:
         return {}
 
 
-def get_parent_activity_start(parent_card_id: str, *, now: datetime) -> Optional[datetime]:
-    """父版本最早一次真实投递或广播时间（只看 now 及以前）。"""
+def get_parent_activity_start(
+    parent_card_id: str, *, now: datetime | None = None
+) -> Optional[datetime]:
+    """父版本最早一次真实投递或广播时间（只看 now 及以前）。
+
+    事件流的 occurred_at 由经济时钟写入，是窗口的真实业务时间；旧数据或
+    直接写投递表的记录才回退到 news_deliveries.delivered_at。
+    """
     now_dt = _normalize_now(now)
     try:
         variants = _parent_variants(parent_card_id)
         conn = get_connection()
-        starts: List[datetime] = []
+        delivery_starts: List[datetime] = []
+        event_starts: List[datetime] = []
         if variants:
             marks = ",".join("?" for _ in variants)
             rows = conn.execute(
@@ -105,7 +114,7 @@ def get_parent_activity_start(parent_card_id: str, *, now: datetime) -> Optional
             for row in rows:
                 dt = _parse_time(row["delivered_at"])
                 if dt is not None and dt <= now_dt:
-                    starts.append(dt)
+                    delivery_starts.append(dt)
 
         event_types = (*BROADCAST_EVENT_TYPES, *DELIVERED_EVENT_TYPES)
         marks = ",".join("?" for _ in event_types)
@@ -124,13 +133,14 @@ def get_parent_activity_start(parent_card_id: str, *, now: datetime) -> Optional
             if dt is None:
                 dt = _parse_time(payload.get("broadcasted_at") or payload.get("delivered_at"))
             if dt is not None and dt <= now_dt:
-                starts.append(dt)
+                event_starts.append(dt)
+        starts = event_starts or delivery_starts
         return min(starts) if starts else None
     except Exception:
         return None
 
 
-def card_was_broadcast(card_id: str, *, now: datetime) -> bool:
+def card_was_broadcast(card_id: str, *, now: datetime | None = None) -> bool:
     """在模拟 now 之前，该卡片是否已有广播事件（兼容两种枚举）。"""
     now_dt = _normalize_now(now)
     variants = _parent_variants(card_id)
@@ -179,7 +189,7 @@ def _window_seconds(world: Dict[str, Any]) -> Optional[float]:
     return float(value)
 
 
-def evaluate_prerequisites(card: Any, *, now: datetime) -> ScenarioDecision:
+def evaluate_prerequisites(card: Any, *, now: datetime | None = None) -> ScenarioDecision:
     """检查父节点状态与真实投递/广播后的最小窗口；未到时间保持 pending。"""
     now_dt = _normalize_now(now)
     try:
@@ -288,15 +298,16 @@ def _evaluate_conditions(
 
 
 def evaluate_due_card(
-    card: Any, *, now: datetime, rng: Any = random
+    card: Any, *, now: datetime | None = None, rng: Any = random
 ) -> ScenarioDecision:
     """卡片到期后的世界条件与概率判定；异常/不满足均返回 failure。"""
+    now_dt = _normalize_now(now)
     parent_id = getattr(card, "parent_card_id", None)
     try:
         world = parse_world_v1(getattr(card, "success_criteria", None))
         if world is not None:
             ok, reason = _evaluate_conditions(
-                world, now=now, parent_card_id=str(parent_id) if parent_id else None
+                world, now=now_dt, parent_card_id=str(parent_id) if parent_id else None
             )
             if not ok:
                 return ScenarioDecision("failure", reason=reason, failure_text=_failure_text(card))
@@ -322,9 +333,10 @@ def evaluate_due_card(
 
 
 def evaluate_scenario_card(
-    card: Any, *, now: datetime, rng: Any = random
+    card: Any, *, now: datetime | None = None, rng: Any = random
 ) -> ScenarioDecision:
-    prereq = evaluate_prerequisites(card, now=now)
+    now_dt = _normalize_now(now)
+    prereq = evaluate_prerequisites(card, now=now_dt)
     if prereq.action != "ready":
         return prereq
-    return evaluate_due_card(card, now=now, rng=rng)
+    return evaluate_due_card(card, now=now_dt, rng=rng)

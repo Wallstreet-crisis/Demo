@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random as py_random
 import os
@@ -25,7 +26,22 @@ from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite import news_chain as news_chain_db
 from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
 from ifrontier.services.news import NewsService
-from ifrontier.services.game_time import game_time_now, load_game_time_config_from_env
+from ifrontier.services.game_time import economic_now, parse_time_utc
+
+
+def _accepts_now(fn: Any) -> bool:
+    """Whether a news collaborator accepts the explicit economic-now snapshot.
+
+    Production ``NewsService`` methods accept ``now``; lightweight test doubles
+    without it keep working by falling back to their internal clock.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "now" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 @dataclass(frozen=True)
@@ -61,10 +77,16 @@ class NewsTickEngine:
             broadcaster=broadcaster,
         )
         self._tick_lock = asyncio.Lock()
-        # 初始化为过去的某个时间，确保启动后立即触发首轮投放
-        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        # 初始化为逻辑时钟的过去时刻，确保启动后立即触发首轮投放；
+        # 暂停中的房间也以冻结的逻辑时刻为基准，不读取墙钟。
+        past = economic_now() - timedelta(hours=1)
         self._last_small_news_at: datetime | None = past
         self._last_chain_at: datetime | None = past
+
+    @staticmethod
+    def _news_now_kwargs(method: Any, now: datetime) -> Dict[str, Any]:
+        """Pass the tick snapshot to real NewsService methods, skip for old test doubles."""
+        return {"now": now} if _accepts_now(method) else {}
 
     def suppress_propagation(
         self,
@@ -79,7 +101,7 @@ class NewsTickEngine:
         if spend_influence <= 0:
             raise ValueError("spend_influence must be > 0")
 
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         suppression_id = str(uuid4())
         sc = str(signal_class or "ANY")
 
@@ -99,6 +121,7 @@ class NewsTickEngine:
         )
         env = EventEnvelope[NewsPropagationSuppressedPayload](
             event_type=EventType.NEWS_PROPAGATION_SUPPRESSED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=str(actor_id)),
             payload=payload,
@@ -121,6 +144,7 @@ class NewsTickEngine:
         symbols: List[str] | None = None,
         correlation_id: UUID | None = None,
         extra_truth: Dict[str, Any] | None = None,
+        now: datetime | str | None = None,
     ) -> Dict[str, Any]:
         if t0_seconds <= 0:
             raise ValueError("t0_seconds must be > 0")
@@ -131,8 +155,7 @@ class NewsTickEngine:
         if grant_count < 0:
             raise ValueError("grant_count must be >= 0")
 
-        cfg = load_game_time_config_from_env()
-        now = game_time_now(cfg=cfg, real_now_utc=None).real_now_utc
+        now = economic_now() if now is None else parse_time_utc(now, name="now")
         chain_id = str(uuid4())
         min_t0_at = now + timedelta(seconds=int(t0_seconds))
         if t0_at is None:
@@ -188,6 +211,7 @@ class NewsTickEngine:
             tags=["chain"],
             actor_id=actor_id,
             correlation_id=correlation_id,
+            **self._news_now_kwargs(self._news.create_card, now),
         )
 
         news_chain_db.create_news_chain(
@@ -202,6 +226,9 @@ class NewsTickEngine:
             symbols=symbols,
             extra_truth=extra_truth,
         )
+        # create_news_chain 用墙钟初始化 next_publish_at；调度语义必须用逻辑时钟，
+        # 否则暂停/低速房间的链要等到墙钟追平才被 list_due_chains 选中。
+        news_chain_db.update_news_chain(chain_id, next_publish_at=now.isoformat())
 
         corr = correlation_id or uuid4()
         chain_payload = NewsChainStartedPayload(
@@ -213,6 +240,7 @@ class NewsTickEngine:
         )
         chain_envelope = EventEnvelope[NewsChainStartedPayload](
             event_type=EventType.NEWS_CHAIN_STARTED,
+            occurred_at=now,
             correlation_id=corr,
             actor=EventActor(user_id=actor_id),
             payload=chain_payload,
@@ -236,7 +264,9 @@ class NewsTickEngine:
     ) -> Dict[str, Any]:
         async with self._tick_lock:
             if now is None:
-                now = datetime.now(timezone.utc)
+                now = economic_now()
+            else:
+                now = parse_time_utc(now, name="now")
 
             # 0) 定期生成新的系统新闻
             spawn_events = await self._periodic_spawn(now=now)
@@ -305,12 +335,14 @@ class NewsTickEngine:
                     truth_payload=truth_payload,
                     symbols=[target_symbol],
                     tags=["system_spawn"],
-                    actor_id="system"
+                    actor_id="system",
+                    **self._news_now_kwargs(self._news.create_card, now),
                 )
                 variant_id, var_ev = self._news.emit_variant(
                     card_id=card_id,
                     author_id="system",
-                    text=text
+                    text=text,
+                    **self._news_now_kwargs(self._news.emit_variant, now),
                 )
                 spawned_events.append(card_ev.model_dump(mode="json"))
                 spawned_events.append(var_ev.model_dump(mode="json"))
@@ -325,7 +357,8 @@ class NewsTickEngine:
                             to_player_id=str(uid),
                             from_actor_id="system",
                             visibility_level="NORMAL",
-                            delivery_reason="SYSTEM_SPAWN"
+                            delivery_reason="SYSTEM_SPAWN",
+                            **self._news_now_kwargs(self._news.deliver_variant, now),
                         )
                         spawned_events.append(deliv_ev.model_dump(mode="json"))
                         
@@ -458,18 +491,23 @@ class NewsTickEngine:
                         "theme": theme,
                         "impact_map": final_impact_map,
                         **self._news.get_preset_news_params(kind=kind, theme=theme),
-                    }
+                    },
+                    now=now,
                 )
                 spawned_events.append(res["card_created_event"].model_dump(mode="json"))
                 spawned_events.append(res["chain_started_event"].model_dump(mode="json"))
 
         return spawned_events
 
-    async def _tick_scenario_cards(self, *, now: datetime, limit: int = 50) -> List[Dict[str, Any]]:
+    async def _tick_scenario_cards(
+        self, *, now: datetime | None = None, limit: int = 50
+    ) -> List[Dict[str, Any]]:
         """处理基于剧情树（scenario）定义的定时、依赖、概率触发逻辑"""
         from ifrontier.infra.sqlite import news as news_db
         from ifrontier.services import scenario_rules as rules
 
+        if now is None:
+            now = economic_now()
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         now = now.astimezone(timezone.utc)
@@ -501,7 +539,7 @@ class NewsTickEngine:
                     )
                 return []
 
-        async def _handle_failure(card: Any, decision: Any) -> None:
+        async def _handle_failure(card: Any, decision: Any, *, now: datetime) -> None:
             failure_text = decision.failure_text
             if failure_text:
                 await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "FAILURE")
@@ -510,6 +548,7 @@ class NewsTickEngine:
                     card_id=card.card_id,
                     author_id=card.publisher_id or "system",
                     text=failure_text,
+                    **self._news_now_kwargs(self._news.emit_variant, now),
                 )
                 events.append(var_ev.model_dump(mode="json"))
                 # Publish the alternative report without triggering the success reaction.
@@ -517,6 +556,7 @@ class NewsTickEngine:
                     _, report = await asyncio.to_thread(
                         self._news.broadcast_variant, variant_id=_variant_id,
                         channel="GLOBAL_MANDATORY", visibility_level="NORMAL", actor_id="system",
+                        **self._news_now_kwargs(self._news.broadcast_variant, now),
                     )
                     events.append(report.model_dump(mode="json"))
             else:
@@ -580,7 +620,7 @@ class NewsTickEngine:
                 decision = await asyncio.to_thread(rules.evaluate_due_card, card, now=now)
                 if decision.action != "success":
                     try:
-                        await _handle_failure(card, decision)
+                        await _handle_failure(card, decision, now=now)
                     except Exception:
                         _log.exception("Scenario Card %s failure emission error", card.card_id)
                         await asyncio.to_thread(
@@ -604,6 +644,7 @@ class NewsTickEngine:
                         card_id=card.card_id,
                         author_id=card.publisher_id or "system",
                         text=text,
+                        **self._news_now_kwargs(self._news.emit_variant, now),
                     )
                 except Exception:
                     await asyncio.to_thread(news_db.release_scenario_card, card.card_id)
@@ -619,6 +660,7 @@ class NewsTickEngine:
                             channel="GLOBAL_MANDATORY",
                             visibility_level="NORMAL",
                             actor_id="system",
+                            **self._news_now_kwargs(self._news.broadcast_variant, now),
                         )
                         if broadcast_ev:
                             events.append(broadcast_ev.model_dump(mode="json"))
@@ -713,6 +755,7 @@ class NewsTickEngine:
                 tags=["omen"],
                 actor_id="system",
                 correlation_id=None,
+                **self._news_now_kwargs(self._news.create_card, now),
             )
 
             omen_text = self._news.get_preset_template(kind="OMEN", symbols=symbols)
@@ -725,6 +768,7 @@ class NewsTickEngine:
                 influence_cost=0.0,
                 risk_roll=None,
                 correlation_id=None,
+                **self._news_now_kwargs(self._news.emit_variant, now),
             )
 
             delivered_to: List[str] = []
@@ -738,6 +782,7 @@ class NewsTickEngine:
                         visibility_level="NORMAL",
                         delivery_reason="SYSTEM_GRANT",
                         correlation_id=None,
+                        **self._news_now_kwargs(self._news.deliver_variant, now),
                     )
                     delivered_to.append(to_player_id)
                     
@@ -785,6 +830,7 @@ class NewsTickEngine:
                 influence_cost=0.0,
                 risk_roll={"abort_probability": abort_probability, "aborted": aborted},
                 correlation_id=None,
+                **self._news_now_kwargs(self._news.emit_variant, now),
             )
 
             # 更新链状态
@@ -813,6 +859,7 @@ class NewsTickEngine:
             )
             truth_env = EventEnvelope[NewsTruthRevealedPayload](
                 event_type=EventType.NEWS_TRUTH_REVEALED,
+                occurred_at=now,
                 correlation_id=uuid4(),
                 actor=EventActor(user_id="system"),
                 payload=truth_payload,
@@ -830,6 +877,7 @@ class NewsTickEngine:
                 )
                 aborted_env = EventEnvelope[NewsChainAbortedPayload](
                     event_type=EventType.NEWS_CHAIN_ABORTED,
+                    occurred_at=now,
                     correlation_id=uuid4(),
                     actor=EventActor(user_id="system"),
                     payload=aborted_payload,
@@ -850,6 +898,7 @@ class NewsTickEngine:
                     actor_id="system",
                     limit_users=5000,
                     correlation_id=None,
+                    **self._news_now_kwargs(self._news.broadcast_variant, now),
                 )
                 if broadcast_event is not None:
                     emergency_events = self._commonbot_emergency_runner.maybe_react(

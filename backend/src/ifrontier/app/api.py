@@ -38,7 +38,7 @@ from ifrontier.services.chat import ChatService
 from ifrontier.services.news import NewsService
 from ifrontier.services.news_tick import NewsTickEngine
 from ifrontier.domain.news.prototypes import StoreTriggerMode, prototype_registry
-from ifrontier.services.game_time import load_game_time_config_from_env
+from ifrontier.services.game_time import economic_now, load_game_time_config_from_env
 from ifrontier.services.market_session import get_market_session
 from ifrontier.infra.sqlite.hosting import get_hosting_state, upsert_hosting_state
 from ifrontier.services.hosting_scheduler import HostingScheduler
@@ -4144,7 +4144,7 @@ async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchas
                     except ValueError:
                         pass
 
-                    base_time = datetime.now(timezone.utc)
+                    base_time = economic_now()
                     chain_events = _expand_store_chain_tree(
                         chain_tree=chain_tree,
                         root_card_id=root_card_id,

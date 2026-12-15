@@ -15,6 +15,7 @@ from typing import List, Optional
 from uuid import uuid4
 
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services.game_time import economic_now
 
 
 @dataclass
@@ -56,7 +57,15 @@ def init_order_schema() -> None:
     conn.commit()
 
 
-def insert_limit_order(account_id: str, symbol: str, side: str, price: float, quantity: float) -> Order:
+def insert_limit_order(
+    account_id: str,
+    symbol: str,
+    side: str,
+    price: float,
+    quantity: float,
+    *,
+    now: datetime | None = None,
+) -> Order:
     if side not in {"BUY", "SELL"}:
         raise ValueError("side must be BUY or SELL")
     if price <= 0 or quantity <= 0:
@@ -65,7 +74,10 @@ def insert_limit_order(account_id: str, symbol: str, side: str, price: float, qu
     conn = get_connection()
     account_id = str(account_id).lower()
     order_id = str(uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_dt = now if now is not None else economic_now()
+    if created_dt.tzinfo is None:
+        created_dt = created_dt.replace(tzinfo=timezone.utc)
+    created_at = created_dt.astimezone(timezone.utc).isoformat()
 
     with conn:
         conn.execute(
@@ -135,6 +147,10 @@ def fetch_best_opposite_orders(symbol: str, side: str) -> List[Order]:
     For an incoming BUY, we look for SELLs ordered by price ASC, created_at ASC.
     For an incoming SELL, we look for BUYs ordered by price DESC, created_at ASC.
 
+    created_at is the room's economic clock, so orders submitted at the same
+    logical instant (e.g. while paused) need a deterministic FIFO secondary key:
+    SQLite rowid records insertion order and never changes.
+
     Note: 市价单不进入 orders 表，因此这里永远只会返回 LIMIT 订单。
     """
 
@@ -145,14 +161,14 @@ def fetch_best_opposite_orders(symbol: str, side: str) -> List[Order]:
         sql = (
             "SELECT * FROM orders "
             "WHERE symbol = ? AND side = ? AND order_type = 'LIMIT' AND status IN ('OPEN','PARTIAL_FILLED') "
-            "ORDER BY price ASC, created_at ASC"
+            "ORDER BY price ASC, created_at ASC, rowid ASC"
         )
     elif side == "SELL":
         opp_side = "BUY"
         sql = (
             "SELECT * FROM orders "
             "WHERE symbol = ? AND side = ? AND order_type = 'LIMIT' AND status IN ('OPEN','PARTIAL_FILLED') "
-            "ORDER BY price DESC, created_at ASC"
+            "ORDER BY price DESC, created_at ASC, rowid ASC"
         )
     else:
         raise ValueError("side must be BUY or SELL")
@@ -183,9 +199,9 @@ def list_open_orders(symbol: str, side: str, limit: int = 20) -> List[Order]:
 
     lim = max(1, min(int(limit or 20), 200))
     if side_u == "BUY":
-        order_sql = "ORDER BY price DESC, created_at ASC"
+        order_sql = "ORDER BY price DESC, created_at ASC, rowid ASC"
     else:
-        order_sql = "ORDER BY price ASC, created_at ASC"
+        order_sql = "ORDER BY price ASC, created_at ASC, rowid ASC"
 
     rows = conn.execute(
         (
@@ -225,7 +241,7 @@ def list_open_orders_by_account(account_id: str, symbol: Optional[str] = None, l
     if symbol:
         sql += " AND symbol = ?"
         params.append(symbol)
-    sql += " ORDER BY created_at DESC LIMIT ?"
+    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
     params.append(lim)
 
     rows = conn.execute(sql, params).fetchall()

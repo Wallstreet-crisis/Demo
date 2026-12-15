@@ -10,7 +10,6 @@ from __future__ import annotations
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import List
 from uuid import UUID, uuid4
 
@@ -29,7 +28,7 @@ from ifrontier.infra.sqlite.orders import (
     update_order_quantity_and_status,
 )
 from ifrontier.infra.sqlite.securities import assert_symbol_tradable
-from ifrontier.services.game_time import load_game_time_config_from_env
+from ifrontier.services.game_time import economic_now, load_game_time_config_from_env
 from ifrontier.services.market_session import assert_market_accepts_orders
 
 
@@ -86,9 +85,12 @@ def submit_limit_order(
 
     assert_symbol_tradable(symbol)
 
+    # 同一笔下单/撮合决策使用同一个房间逻辑时刻。
+    now = economic_now()
+
     with transaction():
         # 先插入订单
-        order = insert_limit_order(account_id, symbol, side, price, quantity)
+        order = insert_limit_order(account_id, symbol, side, price, quantity, now=now)
 
         remaining = order.quantity_remaining
         matches: List[MatchResult] = []
@@ -122,7 +124,7 @@ def submit_limit_order(
             event_json = EventEnvelopeJson(
                 event_id=uuid4(),
                 event_type=str(EventType.TRADE_EXECUTED),
-                occurred_at=datetime.now(timezone.utc),
+                occurred_at=now,
                 correlation_id=None,
                 causation_id=None,
                 actor={"agent_id": "matching-engine"},
@@ -203,6 +205,8 @@ def submit_market_order(
     if quantity <= 0:
         raise ValueError("quantity must be positive")
 
+    now = economic_now()
+
     with transaction():
         remaining = quantity
         matches: List[MatchResult] = []
@@ -228,7 +232,7 @@ def submit_market_order(
             event_json = EventEnvelopeJson(
                 event_id=uuid4(),
                 event_type=str(EventType.TRADE_EXECUTED),
-                occurred_at=datetime.now(timezone.utc),
+                occurred_at=now,
                 correlation_id=None,
                 causation_id=None,
                 actor={"agent_id": "matching-engine"},

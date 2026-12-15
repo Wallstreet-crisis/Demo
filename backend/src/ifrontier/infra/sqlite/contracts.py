@@ -7,6 +7,15 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services.game_time import economic_now
+
+
+def _stamp_utc(now: datetime | None = None) -> datetime:
+    """Economic clock timestamp for contract records (legacy naive values = UTC)."""
+    dt = now if now is not None else economic_now()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 @dataclass
@@ -189,9 +198,10 @@ def create_contract(
     participation_mode: str = "ALL_SIGNERS",
     has_rules: bool = False,
     trigger_policy: Dict[str, Any] | None = None,
+    now: datetime | None = None,
 ) -> None:
     conn = get_connection()
-    now = datetime.now(timezone.utc).isoformat()
+    now = _stamp_utc(now).isoformat()
     
     terms_json = json.dumps(terms, ensure_ascii=False)
     parties_json = json.dumps(parties, ensure_ascii=False)
@@ -353,10 +363,8 @@ def update_contract_status(
     activated_at: datetime | None = None,
 ) -> None:
     conn = get_connection()
-    stamp_dt = now or datetime.now(timezone.utc)
-    if stamp_dt.tzinfo is None:
-        stamp_dt = stamp_dt.replace(tzinfo=timezone.utc)
-    stamp = stamp_dt.astimezone(timezone.utc).isoformat()
+    stamp_dt = _stamp_utc(now)
+    stamp = stamp_dt.isoformat()
     with conn:
         if str(new_status).upper() == "ACTIVE":
             activation_stamp = activated_at or stamp_dt
@@ -399,13 +407,15 @@ def save_contract_rule_state(contract_id: str, rule_state: Dict[str, Any]) -> No
         )
 
 
-def save_contract_terms(contract_id: str, terms: Dict[str, Any]) -> None:
+def save_contract_terms(
+    contract_id: str, terms: Dict[str, Any], *, now: datetime | None = None
+) -> None:
     conn = get_connection()
     terms_json = json.dumps(terms, ensure_ascii=False)
     with conn:
         conn.execute(
             "UPDATE contracts SET terms_json = ?, updated_at = ? WHERE contract_id = ?",
-            (terms_json, datetime.now(timezone.utc).isoformat(), contract_id),
+            (terms_json, _stamp_utc(now).isoformat(), contract_id),
         )
 
 
@@ -428,7 +438,7 @@ def join_contract(contract_id: str, joiner: str) -> bool:
     return True
 
 
-def sign_contract(contract_id: str, signer: str) -> bool:
+def sign_contract(contract_id: str, signer: str, *, now: datetime | None = None) -> bool:
     conn = get_connection()
     contract = get_contract(contract_id)
     if contract is None:
@@ -438,7 +448,7 @@ def sign_contract(contract_id: str, signer: str) -> bool:
     if signer not in signed_parties:
         signed_parties.append(signer)
         signed_parties_json = json.dumps(signed_parties, ensure_ascii=False)
-        now = datetime.now(timezone.utc).isoformat()
+        now = _stamp_utc(now).isoformat()
         
         with conn:
             conn.execute(
@@ -448,7 +458,7 @@ def sign_contract(contract_id: str, signer: str) -> bool:
     return True
 
 
-def invite_to_contract(contract_id: str, invitee: str) -> bool:
+def invite_to_contract(contract_id: str, invitee: str, *, now: datetime | None = None) -> bool:
     conn = get_connection()
     contract = get_contract(contract_id)
     if contract is None:
@@ -458,11 +468,12 @@ def invite_to_contract(contract_id: str, invitee: str) -> bool:
     if invitee not in invited:
         invited.append(invitee)
         invited_parties_json = json.dumps(invited, ensure_ascii=False)
+        invited_at = _stamp_utc(now).isoformat()
         
         with conn:
             conn.execute(
                 "UPDATE contracts SET invited_parties_json = ?, invited_at = ? WHERE contract_id = ?",
-                (invited_parties_json, datetime.now(timezone.utc).isoformat(), contract_id),
+                (invited_parties_json, invited_at, contract_id),
             )
     return True
 
@@ -592,10 +603,12 @@ def create_proposal(
     proposal_type: str,
     proposer: str,
     details: Dict[str, Any],
+    *,
+    now: datetime | None = None,
 ) -> None:
     conn = get_connection()
     details_json = json.dumps(details, ensure_ascii=False)
-    now = datetime.now(timezone.utc).isoformat()
+    now = _stamp_utc(now).isoformat()
     with conn:
         conn.execute(
             """

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
@@ -19,9 +19,17 @@ from ifrontier.domain.events.payloads import (
 from ifrontier.domain.events.types import EventType
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite import news as news_db
-from ifrontier.services.game_time import game_time_now, load_game_time_config_from_env
+from ifrontier.services.game_time import economic_now, parse_time_utc
 
 from ifrontier.domain.news.prototypes import NewsPrototype, prototype_registry
+
+
+def _resolve_now(now: datetime | str | None = None) -> datetime:
+    """Economic clock for news records/events; explicit snapshots win."""
+    if now is None:
+        return economic_now()
+    return parse_time_utc(now, name="now")
+
 
 class NewsService:
     _REPEATABLE_DELIVERY_REASONS = {
@@ -50,7 +58,7 @@ class NewsService:
         news_db.follow(follower_id=str(follower_id), followee_id=str(followee_id))
 
     def _now_game_utc(self) -> datetime:
-        return datetime.now(timezone.utc)
+        return economic_now()
 
     def get_preset_news_params(self, *, kind: str, theme: str | None = None) -> Dict[str, Any]:
         kind_key = str(kind or "UNKNOWN").upper()
@@ -141,8 +149,10 @@ class NewsService:
         tags: List[str] | None = None,
         correlation_id: UUID | None = None,
         limit_users: int = 5000,
+        now: datetime | str | None = None,
     ) -> tuple[int, EventEnvelopeJson]:
         """将系统事件发布为新闻卡片并广播给全体用户。"""
+        now_dt = _resolve_now(now)
         card_id, _ = self.create_card(
             kind=kind,
             image_anchor_id=None,
@@ -152,6 +162,7 @@ class NewsService:
             tags=tags or [],
             actor_id=actor_id,
             correlation_id=correlation_id,
+            now=now_dt,
         )
         template = self.get_preset_template(kind, symbols or [])
         variant_id, _ = self.emit_variant(
@@ -162,6 +173,7 @@ class NewsService:
             influence_cost=0.0,
             risk_roll=None,
             correlation_id=correlation_id,
+            now=now_dt,
         )
         return self.broadcast_variant(
             variant_id=variant_id,
@@ -170,6 +182,7 @@ class NewsService:
             actor_id=actor_id,
             limit_users=limit_users,
             correlation_id=correlation_id,
+            now=now_dt,
         )
 
     def generate_market_shelf(
@@ -178,13 +191,14 @@ class NewsService:
         player_id: str, 
         player_net_worth: float, 
         shelf_size: int = 6,
-        force_refresh: bool = False
+        force_refresh: bool = False,
+        now: datetime | str | None = None,
     ) -> Dict[str, Any]:
         """
         为特定玩家生成/获取黑市货架商品。
         返回 {"items": [(蓝图, 价格), ...], "expires_at": ISOString}
         """
-        now = datetime.now(timezone.utc)
+        now = _resolve_now(now)
         
         # 1. 尝试获取现有货架
         if not force_refresh:
@@ -275,8 +289,9 @@ class NewsService:
         success_criteria: Dict[str, Any] | None = None,
         failure_outcome: Dict[str, Any] | None = None,
         scenario_id: str | None = None,
+        now: datetime | str | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
-        now = datetime.now(timezone.utc)
+        now = _resolve_now(now)
         card_id = str(uuid4())
         bp = self._get_primary_blueprint(kind)
 
@@ -312,6 +327,7 @@ class NewsService:
             success_criteria=success_criteria,
             failure_outcome=failure_outcome,
             scenario_id=scenario_id,
+            published_at=now.isoformat(),
         )
 
         payload = NewsCardCreatedPayload(
@@ -328,6 +344,7 @@ class NewsService:
         # but db persistence is the priority for now.
         envelope = EventEnvelope[NewsCardCreatedPayload](
             event_type=EventType.NEWS_CARD_CREATED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=actor_id),
             payload=payload,
@@ -346,8 +363,9 @@ class NewsService:
         influence_cost: float = 0.0,
         risk_roll: Dict[str, Any] | None = None,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
-        now = datetime.now(timezone.utc)
+        now = _resolve_now(now)
         variant_id = str(uuid4())
 
         card = news_db.get_news(card_id=card_id, variant_id=None)
@@ -379,6 +397,7 @@ class NewsService:
         )
         envelope = EventEnvelope[NewsVariantEmittedPayload](
             event_type=EventType.NEWS_VARIANT_EMITTED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=author_id),
             payload=payload,
@@ -396,8 +415,9 @@ class NewsService:
         influence_cost: float = 0.0,
         risk_roll: Dict[str, Any] | None = None,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
-        now = datetime.now(timezone.utc)
+        now = _resolve_now(now)
         new_variant_id = str(uuid4())
 
         parent = news_db.get_variant(parent_variant_id)
@@ -435,6 +455,7 @@ class NewsService:
         )
         envelope = EventEnvelope[NewsVariantMutatedPayload](
             event_type=EventType.NEWS_VARIANT_MUTATED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=editor_id),
             payload=payload,
@@ -452,8 +473,9 @@ class NewsService:
         visibility_level: str,
         delivery_reason: str,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> tuple[str | None, EventEnvelopeJson | None]:
-        now = datetime.now(timezone.utc)
+        now = _resolve_now(now)
 
         variant = news_db.get_variant(variant_id)
         if variant is None or not variant.get("card_id"):
@@ -495,6 +517,7 @@ class NewsService:
         )
         envelope = EventEnvelope[NewsDeliveredPayload](
             event_type=EventType.NEWS_DELIVERED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=from_actor_id),
             payload=payload,
@@ -512,9 +535,11 @@ class NewsService:
         spend_influence: float = 0.0,
         limit: int = 50,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> List[EventEnvelopeJson]:
         # v0：只做一跳传播，从 from_actor_id 投递给其 followers
         followers = news_db.list_followers(followee_id=from_actor_id, limit=int(limit))
+        now_dt = _resolve_now(now)
 
         delivered_events: List[EventEnvelopeJson] = []
         for to_player_id in followers:
@@ -525,6 +550,7 @@ class NewsService:
                 visibility_level=visibility_level,
                 delivery_reason="SOCIAL_PROPAGATION",
                 correlation_id=correlation_id,
+                now=now_dt,
             )
             if event_json is not None:
                 delivered_events.append(event_json)
@@ -540,7 +566,9 @@ class NewsService:
         actor_id: str,
         limit_users: int = 5000,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> tuple[int, EventEnvelopeJson]:
+        now = _resolve_now(now)
         broadcast_id = str(uuid4())
         corr = correlation_id or uuid4()
         users = news_db.list_all_users(limit=int(limit_users))
@@ -554,6 +582,7 @@ class NewsService:
                 visibility_level=visibility_level,
                 delivery_reason="BROADCAST",
                 correlation_id=corr,
+                now=now,
             )
             if delivery_event is not None:
                 count += 1
@@ -567,10 +596,11 @@ class NewsService:
             variant_id=variant_id,
             channel=channel,
             delivered_count=count,
-            broadcasted_at=self._now_game_utc(),
+            broadcasted_at=now,
         )
         envelope = EventEnvelope[NewsBroadcastedPayload](
             event_type=EventType.NEWS_BROADCASTED,
+            occurred_at=now,
             correlation_id=corr,
             actor=EventActor(user_id=actor_id),
             payload=payload,
@@ -611,8 +641,9 @@ class NewsService:
         to_user_id: str,
         granter_id: str,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> EventEnvelopeJson:
-        now = self._now_game_utc()
+        now = _resolve_now(now)
         news_db.grant_ownership(card_id=card_id, user_id=to_user_id, granter_id=granter_id)
 
         payload = NewsOwnershipGrantedPayload(
@@ -623,6 +654,7 @@ class NewsService:
         )
         envelope = EventEnvelope[NewsOwnershipGrantedPayload](
             event_type=EventType.NEWS_OWNERSHIP_GRANTED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=granter_id),
             payload=payload,
@@ -639,11 +671,12 @@ class NewsService:
         to_user_id: str,
         transferred_by: str,
         correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
     ) -> EventEnvelopeJson:
         if from_user_id == to_user_id:
             raise ValueError("from_user_id and to_user_id must be different")
 
-        now = self._now_game_utc()
+        now = _resolve_now(now)
         news_db.transfer_ownership(
             card_id=card_id, from_user_id=from_user_id, to_user_id=to_user_id, transferred_by=transferred_by
         )
@@ -657,6 +690,7 @@ class NewsService:
         )
         envelope = EventEnvelope[NewsOwnershipTransferredPayload](
             event_type=EventType.NEWS_OWNERSHIP_TRANSFERRED,
+            occurred_at=now,
             correlation_id=correlation_id or uuid4(),
             actor=EventActor(user_id=transferred_by),
             payload=payload,
@@ -780,4 +814,3 @@ class NewsService:
         pool = templates.get(kind_key, templates["RUMOR"])
         symbol_str = ", ".join(symbols) if symbols else "某知名企业"
         return [str(t).format(symbol=symbol_str) for t in pool]
-

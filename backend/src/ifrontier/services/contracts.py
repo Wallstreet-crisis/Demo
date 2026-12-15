@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from contextvars import ContextVar
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List
 from uuid import uuid4
 
@@ -449,7 +448,7 @@ class ContractService:
         trigger_policy: Any | None = None,
         actor_id: str,
     ) -> str:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         contract_id = str(uuid4())
 
         rules_raw = terms.get("rules") if isinstance(terms, dict) else None
@@ -481,6 +480,7 @@ class ContractService:
             participation_mode=mode,
             has_rules=has_rules,
             trigger_policy=normalized_trigger_policy,
+            now=now,
         )
 
         payload = ContractCreatedPayload(
@@ -494,6 +494,7 @@ class ContractService:
         )
         env = EventEnvelope[ContractCreatedPayload](
             event_type=EventType.CONTRACT_CREATED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=actor_id),
             payload=payload,
@@ -507,7 +508,7 @@ class ContractService:
         actor_id: str,
         contracts: List[Dict[str, Any]],
     ) -> List[str]:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         self._assert_actor_may_initiate(actor_id, action="create a contract")
 
         specs: List[Dict[str, Any]] = []
@@ -562,6 +563,7 @@ class ContractService:
                 participation_mode=spec["participation_mode"],
                 has_rules=bool(spec["has_rules"]),
                 trigger_policy=spec["trigger_policy"],
+                now=now,
             )
 
         for spec in specs:
@@ -576,6 +578,7 @@ class ContractService:
             )
             env = EventEnvelope[ContractCreatedPayload](
                 event_type=EventType.CONTRACT_CREATED,
+                occurred_at=now,
                 correlation_id=uuid4(),
                 actor=EventActor(user_id=actor_id),
                 payload=payload,
@@ -585,7 +588,7 @@ class ContractService:
         return [spec["contract_id"] for spec in specs]
 
     def join_contract(self, *, contract_id: str, joiner: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
 
         joiner_norm = str(joiner or "").strip().lower()
         contract = sqlite_get_contract(contract_id)
@@ -608,6 +611,7 @@ class ContractService:
         payload = ContractJoinedPayload(contract_id=contract_id, joiner=joiner, joined_at=now)
         env = EventEnvelope[ContractJoinedPayload](
             event_type=EventType.CONTRACT_JOINED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=joiner),
             payload=payload,
@@ -622,7 +626,7 @@ class ContractService:
         proposer: str,
         details: Dict[str, Any],
     ) -> str:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
         proposal_id = str(uuid4())
 
         contract = sqlite_get_contract(contract_id)
@@ -638,6 +642,7 @@ class ContractService:
             proposal_type=proposal_type.upper(),
             proposer=str(proposer).strip().lower(),
             details=details,
+            now=now,
         )
 
         payload = ContractProposalCreatedPayload(
@@ -650,6 +655,7 @@ class ContractService:
         )
         env = EventEnvelope[ContractProposalCreatedPayload](
             event_type=EventType.CONTRACT_PROPOSAL_CREATED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=proposer),
             payload=payload,
@@ -664,7 +670,7 @@ class ContractService:
         proposal_id: str,
         approver: str,
     ) -> Dict[str, Any]:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
 
         proposal = sqlite_get_proposal(proposal_id)
         if proposal is None or proposal.contract_id != contract_id:
@@ -699,12 +705,12 @@ class ContractService:
                     new_terms = details.get("terms", {})
                     new_status = contract.status
                     if new_terms:
-                        sqlite_save_contract_terms(contract_id, new_terms)
+                        sqlite_save_contract_terms(contract_id, new_terms, now=now)
                 except Exception:
                     pass
 
             if new_status != contract.status:
-                sqlite_update_contract_status(contract_id, new_status)
+                sqlite_update_contract_status(contract_id, new_status, now=now)
 
         payload = ContractProposalApprovedPayload(
             contract_id=contract_id,
@@ -714,6 +720,7 @@ class ContractService:
         )
         env = EventEnvelope[ContractProposalApprovedPayload](
             event_type=EventType.CONTRACT_PROPOSAL_APPROVED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=approver),
             payload=payload,
@@ -723,7 +730,7 @@ class ContractService:
         return {"applied": all_approved, "contract_status": new_status, "proposal_type": proposal.proposal_type}
 
     def sign_contract(self, *, contract_id: str, signer: str) -> ContractStatus:
-        now = datetime.now(timezone.utc)
+        now = economic_now()
 
         contract_id = str(contract_id).strip()
         signer = str(signer).lower()
@@ -745,7 +752,7 @@ class ContractService:
             raise ValueError("signer is not a party or invited signer of this contract")
         self._assert_actor_may_initiate(signer, action="sign a contract")
 
-        ok = sqlite_sign_contract(contract_id, signer)
+        ok = sqlite_sign_contract(contract_id, signer, now=now)
         if not ok:
             raise ValueError("contract not found or not signable")
 
@@ -754,7 +761,7 @@ class ContractService:
         all_signed = required.issubset(signed_parties)
 
         if all_signed:
-            sqlite_update_contract_status(contract_id, ContractStatus.SIGNED.value)
+            sqlite_update_contract_status(contract_id, ContractStatus.SIGNED.value, now=now)
 
         contract = sqlite_get_contract(contract_id)
         status = contract.status if contract else "DRAFT"
@@ -762,6 +769,7 @@ class ContractService:
         payload = ContractSignedPayload(contract_id=contract_id, signer=signer, signed_at=now)
         env = EventEnvelope[ContractSignedPayload](
             event_type=EventType.CONTRACT_SIGNED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=signer),
             payload=payload,
@@ -783,6 +791,7 @@ class ContractService:
         payload = ContractActivatedPayload(contract_id=contract_id, activated_at=now)
         env = EventEnvelope[ContractActivatedPayload](
             event_type=EventType.CONTRACT_ACTIVATED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=actor_id),
             payload=payload,
@@ -873,6 +882,7 @@ class ContractService:
                 )
                 env = EventEnvelope[ContractDefaultedPayload](
                     event_type=EventType.CONTRACT_DEFAULTED,
+                    occurred_at=now,
                     correlation_id=uuid4(),
                     actor=EventActor(user_id=actor_id),
                     payload=payload,
@@ -886,6 +896,7 @@ class ContractService:
             )
             env = EventEnvelope[ContractSettledPayload](
                 event_type=EventType.CONTRACT_SETTLED,
+                occurred_at=now,
                 correlation_id=uuid4(),
                 actor=EventActor(user_id=actor_id),
                 payload=payload,
@@ -984,6 +995,7 @@ class ContractService:
                         )
                         env = EventEnvelope[ContractRuleExecutedPayload](
                             event_type=EventType.CONTRACT_RULE_EXECUTED,
+                            occurred_at=now,
                             correlation_id=uuid4(),
                             actor=EventActor(user_id=actor_id),
                             payload=payload,
@@ -1007,6 +1019,7 @@ class ContractService:
                         )
                         env = EventEnvelope[ContractRuleExecutedPayload](
                             event_type=EventType.CONTRACT_RULE_EXECUTED,
+                            occurred_at=now,
                             correlation_id=uuid4(),
                             actor=EventActor(user_id=actor_id),
                             payload=payload,
@@ -1053,6 +1066,7 @@ class ContractService:
                 )
                 env = EventEnvelope[ContractRuleExecutedPayload](
                     event_type=EventType.CONTRACT_RULE_EXECUTED,
+                    occurred_at=now,
                     correlation_id=uuid4(),
                     actor=EventActor(user_id=actor_id),
                     payload=payload,
@@ -1069,6 +1083,7 @@ class ContractService:
                     )
                     env = EventEnvelope[ContractDefaultedPayload](
                         event_type=EventType.CONTRACT_DEFAULTED,
+                        occurred_at=now,
                         correlation_id=uuid4(),
                         actor=EventActor(user_id=actor_id),
                         payload=payload,
@@ -1161,7 +1176,7 @@ class ContractService:
         if contract.status not in (ContractStatus.DRAFT.value, ContractStatus.SIGNED.value):
             raise ValueError("contract cannot be modified in current status")
 
-        sqlite_save_contract_terms(contract_id, terms)
+        sqlite_save_contract_terms(contract_id, terms, now=economic_now())
 
     def invite_to_contract(self, *, contract_id: str, invitee: str, actor_id: str) -> None:
         """邀请玩家加入合约"""
@@ -1172,11 +1187,11 @@ class ContractService:
             raise ValueError("contract not found")
 
         from ifrontier.infra.sqlite.contracts import invite_to_contract as sqlite_invite_to_contract
-        ok = sqlite_invite_to_contract(contract_id, str(invitee).lower())
+        now = economic_now()
+        ok = sqlite_invite_to_contract(contract_id, str(invitee).lower(), now=now)
         if not ok:
             raise ValueError("failed to invite to contract")
 
-        now = datetime.now(timezone.utc)
         payload = ContractInvitedPayload(
             contract_id=contract_id,
             invitee=invitee,
@@ -1185,6 +1200,7 @@ class ContractService:
         )
         env = EventEnvelope[ContractInvitedPayload](
             event_type=EventType.CONTRACT_INVITED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=actor_id),
             payload=payload,
@@ -1226,9 +1242,9 @@ class ContractService:
             raise ValueError("contract cannot be terminated in current status")
 
         new_status = ContractStatus.TERMINATED.value
-        sqlite_update_contract_status(contract_id, new_status)
+        now = economic_now()
+        sqlite_update_contract_status(contract_id, new_status, now=now)
 
-        now = datetime.now(timezone.utc)
         payload = ContractTerminatedPayload(
             contract_id=contract_id,
             terminated_by=actor_id,
@@ -1237,6 +1253,7 @@ class ContractService:
         )
         env = EventEnvelope[ContractTerminatedPayload](
             event_type=EventType.CONTRACT_TERMINATED,
+            occurred_at=now,
             correlation_id=uuid4(),
             actor=EventActor(user_id=actor_id),
             payload=payload,
