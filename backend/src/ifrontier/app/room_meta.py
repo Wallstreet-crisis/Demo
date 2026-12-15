@@ -50,8 +50,9 @@ class RoomGameSettings(BaseModel):
     holiday_every_days: Optional[int] = None
     holiday_length_days: Optional[int] = None
     game_time_paused: Optional[bool] = None
-    game_time_paused_at_utc: Optional[str] = None
-    game_time_paused_duration_seconds: Optional[float] = None
+    game_clock_anchor_real_utc: Optional[str] = None
+    game_clock_anchor_logical_utc: Optional[str] = None
+    game_clock_anchor_speed_multiplier: Optional[float] = None
     news_store_items: List[RoomNewsStoreItemConfig] = Field(default_factory=list)
 
 
@@ -135,7 +136,29 @@ def create_or_update_room_meta(
         meta.game_started_at = now
 
     if game_settings is not None:
-        meta.game_settings = _merge_room_game_settings(meta.game_settings, game_settings)
+        if isinstance(game_settings, RoomGameSettings):
+            updates_payload = game_settings.model_dump(exclude_none=True)
+        elif isinstance(game_settings, dict):
+            updates_payload = {k: v for k, v in game_settings.items() if v is not None}
+        else:
+            updates_payload = {}
+        old_speed = meta.game_settings.time_speed_multiplier
+        new_speed = updates_payload.get("time_speed_multiplier")
+        if (
+            new_speed is not None
+            and old_speed is not None
+            and float(new_speed) != float(old_speed)
+            and "game_clock_anchor_logical_utc" not in updates_payload
+        ):
+            try:
+                from ifrontier.services.game_time import compute_clock_rebase
+
+                rebase = compute_clock_rebase(room_id, new_speed=float(new_speed))
+                if rebase:
+                    updates_payload.update(rebase)
+            except Exception:
+                pass
+        meta.game_settings = _merge_room_game_settings(meta.game_settings, updates_payload)
     
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write(meta.model_dump_json())

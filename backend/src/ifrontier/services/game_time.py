@@ -27,10 +27,12 @@ class GameTimeConfig:
 
     # 时间加速倍率：游戏时钟相对真实时间流逝的倍数（1.0 = 实时）。
     time_speed_multiplier: float = 1.0
+    # 连续逻辑时钟锚点：切换倍率/暂停/恢复时保留当前逻辑时刻，避免重算历史。
+    anchor_real_utc: datetime | None = None
+    anchor_logical_utc: datetime | None = None
+    anchor_speed_multiplier: float | None = None
     # 房间暂停：暂停期间经济时钟与游戏日/秒保持冻结。
     paused: bool = False
-    paused_at_utc: datetime | None = None
-    paused_duration_seconds: float = 0.0
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -119,10 +121,14 @@ def _room_time_overrides() -> Dict[str, Any]:
                 overrides["holiday_length_days"] = int(gs.holiday_length_days)
             if gs.game_time_paused is not None:
                 overrides["paused"] = bool(gs.game_time_paused)
-            if gs.game_time_paused_at_utc:
-                overrides["paused_at_utc"] = str(gs.game_time_paused_at_utc)
-            if gs.game_time_paused_duration_seconds is not None:
-                overrides["paused_duration_seconds"] = float(gs.game_time_paused_duration_seconds)
+            if gs.game_clock_anchor_real_utc:
+                overrides["anchor_real_utc"] = str(gs.game_clock_anchor_real_utc)
+            if gs.game_clock_anchor_logical_utc:
+                overrides["anchor_logical_utc"] = str(gs.game_clock_anchor_logical_utc)
+            if gs.game_clock_anchor_speed_multiplier is not None:
+                overrides["anchor_speed_multiplier"] = float(
+                    gs.game_clock_anchor_speed_multiplier
+                )
         _ROOM_OVERRIDE_CACHE[room_id] = (now, overrides)
         return overrides
     except Exception:
@@ -188,16 +194,31 @@ def load_game_time_config_from_env() -> GameTimeConfig:
     paused = _parse_bool(os.getenv("IF_GAME_TIME_PAUSED"), default=False)
     if "paused" in overrides:
         paused = bool(overrides["paused"])
-    paused_at = _parse_epoch_utc(
-        str(overrides.get("paused_at_utc") or os.getenv("IF_GAME_PAUSED_AT_UTC") or "")
+    anchor_real = _parse_epoch_utc(
+        str(
+            overrides.get("anchor_real_utc")
+            or os.getenv("IF_GAME_CLOCK_ANCHOR_REAL_UTC")
+            or ""
+        )
     )
-    paused_duration_raw = overrides.get("paused_duration_seconds")
-    if paused_duration_raw is None:
-        paused_duration_raw = os.getenv("IF_GAME_PAUSED_DURATION_SECONDS") or "0"
+    anchor_logical = _parse_epoch_utc(
+        str(
+            overrides.get("anchor_logical_utc")
+            or os.getenv("IF_GAME_CLOCK_ANCHOR_LOGICAL_UTC")
+            or ""
+        )
+    )
+    anchor_speed_raw = overrides.get("anchor_speed_multiplier")
+    if anchor_speed_raw is None:
+        anchor_speed_raw = os.getenv("IF_GAME_CLOCK_ANCHOR_SPEED_MULTIPLIER")
     try:
-        paused_duration_seconds = max(0.0, float(paused_duration_raw))
+        anchor_speed_multiplier = (
+            float(anchor_speed_raw) if anchor_speed_raw not in (None, "") else None
+        )
     except (TypeError, ValueError):
-        paused_duration_seconds = 0.0
+        anchor_speed_multiplier = None
+    if anchor_speed_multiplier is not None and not (anchor_speed_multiplier > 0):
+        anchor_speed_multiplier = None
 
     return GameTimeConfig(
         enabled=enabled,
@@ -208,9 +229,10 @@ def load_game_time_config_from_env() -> GameTimeConfig:
         holiday_every_days=holiday_every_days,
         holiday_length_days=holiday_length_days,
         time_speed_multiplier=time_speed_multiplier,
+        anchor_real_utc=anchor_real,
+        anchor_logical_utc=anchor_logical,
+        anchor_speed_multiplier=anchor_speed_multiplier,
         paused=paused,
-        paused_at_utc=paused_at,
-        paused_duration_seconds=paused_duration_seconds,
     )
 
 
@@ -232,15 +254,21 @@ def _resolve_real_now_utc(real_now_utc: datetime | str | None = None) -> datetim
     return datetime.now(timezone.utc)
 
 
-def _active_elapsed_seconds(cfg: GameTimeConfig, real_now_utc: datetime) -> float:
-    """Real seconds counted by the room clock, excluding paused wall time."""
-    elapsed = (real_now_utc - cfg.epoch_utc).total_seconds()
-    if cfg.paused:
-        cutoff = cfg.paused_at_utc or cfg.epoch_utc
-        elapsed = min(elapsed, (cutoff - cfg.epoch_utc).total_seconds())
-    else:
-        elapsed -= float(cfg.paused_duration_seconds or 0.0)
-    return max(0.0, elapsed)
+def _logical_from_real(cfg: GameTimeConfig, real_now_utc: datetime) -> datetime:
+    """Continuous logical clock anchored at the last pause/resume/speed change."""
+    if cfg.paused and cfg.anchor_logical_utc is not None:
+        return cfg.anchor_logical_utc
+    anchor_real = cfg.anchor_real_utc or cfg.epoch_utc
+    anchor_logical = cfg.anchor_logical_utc or cfg.epoch_utc
+    if real_now_utc < anchor_real:
+        return anchor_logical
+    elapsed = (real_now_utc - anchor_real).total_seconds()
+    multiplier = float(
+        cfg.anchor_speed_multiplier
+        if cfg.anchor_speed_multiplier is not None
+        else (getattr(cfg, "time_speed_multiplier", None) or 1.0)
+    )
+    return anchor_logical + timedelta(seconds=elapsed * multiplier)
 
 
 def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) -> GameTimeSnapshot:
@@ -249,11 +277,15 @@ def game_time_now(*, cfg: GameTimeConfig, real_now_utc: datetime | None = None) 
         now = now.replace(tzinfo=timezone.utc)
     now = now.astimezone(timezone.utc)
 
-    real_seconds = _active_elapsed_seconds(cfg, now)
-
-    # 时间加速：游戏时钟 = 真实流逝时间 × 倍率
-    multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
-    total_seconds = int(real_seconds * multiplier)
+    if cfg.enabled:
+        logical = _logical_from_real(cfg, now)
+        total_seconds = int((logical - cfg.epoch_utc).total_seconds())
+    else:
+        real_seconds = max(0.0, (now - cfg.epoch_utc).total_seconds())
+        multiplier = float(getattr(cfg, "time_speed_multiplier", None) or 1.0)
+        total_seconds = int(real_seconds * multiplier)
+    if total_seconds < 0:
+        total_seconds = 0
 
     day = total_seconds // cfg.seconds_per_game_day
     sec = total_seconds % cfg.seconds_per_game_day
@@ -273,8 +305,7 @@ def game_time_logical_now(
     snapshot = game_time_now(cfg=cfg, real_now_utc=real_now_utc)
     if not cfg.enabled:
         return snapshot.real_now_utc
-    elapsed = _active_elapsed_seconds(cfg, snapshot.real_now_utc)
-    return cfg.epoch_utc + timedelta(seconds=elapsed * float(cfg.time_speed_multiplier))
+    return _logical_from_real(cfg, snapshot.real_now_utc)
 
 
 def economic_now(
@@ -320,12 +351,19 @@ def room_clock_state(
             "game_time_enabled": bool(cfg.enabled),
             "time_speed_multiplier": float(cfg.time_speed_multiplier),
             "paused": bool(cfg.paused),
-            "paused_at_utc": (
-                cfg.paused_at_utc.isoformat()
-                if cfg.paused and cfg.paused_at_utc is not None
+            "anchor_real_utc": (
+                cfg.anchor_real_utc.isoformat() if cfg.anchor_real_utc is not None else None
+            ),
+            "anchor_logical_utc": (
+                cfg.anchor_logical_utc.isoformat()
+                if cfg.anchor_logical_utc is not None
                 else None
             ),
-            "paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0),
+            "anchor_speed_multiplier": (
+                float(cfg.anchor_speed_multiplier)
+                if cfg.anchor_speed_multiplier is not None
+                else None
+            ),
             "real_now_utc": real.isoformat(),
             "logical_now_utc": logical.isoformat(),
             "game_day_index": int(snapshot.game_day_index),
@@ -350,13 +388,20 @@ def pause_room_clock(
         real = _resolve_real_now_utc(real_now_utc)
         if cfg.paused:
             return room_clock_state(room_id=room, real_now_utc=real)
+        logical = _logical_from_real(cfg, real)
+        effective_speed = float(
+            cfg.anchor_speed_multiplier
+            if cfg.anchor_speed_multiplier is not None
+            else cfg.time_speed_multiplier
+        )
         create_or_update_room_meta(
             room_id=room,
             player_id=meta.player_id or "UNKNOWN",
             game_settings={
                 "game_time_paused": True,
-                "game_time_paused_at_utc": real.isoformat(),
-                "game_time_paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0),
+                "game_clock_anchor_real_utc": real.isoformat(),
+                "game_clock_anchor_logical_utc": logical.isoformat(),
+                "game_clock_anchor_speed_multiplier": effective_speed,
             },
         )
         return room_clock_state(room_id=room, real_now_utc=real)
@@ -379,19 +424,82 @@ def resume_room_clock(
         real = _resolve_real_now_utc(real_now_utc)
         if not cfg.paused:
             return room_clock_state(room_id=room, real_now_utc=real)
-        paused_at = cfg.paused_at_utc or real
-        pause_delta = max(0.0, (real - paused_at).total_seconds())
+        logical = _logical_from_real(cfg, real)
+        effective_speed = float(
+            cfg.anchor_speed_multiplier
+            if cfg.anchor_speed_multiplier is not None
+            else cfg.time_speed_multiplier
+        )
         create_or_update_room_meta(
             room_id=room,
             player_id=meta.player_id or "UNKNOWN",
             game_settings={
                 "game_time_paused": False,
-                "game_time_paused_at_utc": "",
-                "game_time_paused_duration_seconds": float(cfg.paused_duration_seconds or 0.0)
-                + pause_delta,
+                "game_clock_anchor_real_utc": real.isoformat(),
+                "game_clock_anchor_logical_utc": logical.isoformat(),
+                "game_clock_anchor_speed_multiplier": effective_speed,
             },
         )
         return room_clock_state(room_id=room, real_now_utc=real)
+
+
+def set_room_clock_speed(
+    multiplier: float,
+    *,
+    room_id: str | None = None,
+    real_now_utc: datetime | str | None = None,
+) -> Dict[str, Any]:
+    """Change speed without rewriting history: anchor at the current logical instant."""
+    room = _current_room_id(room_id)
+    try:
+        speed = float(multiplier)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("multiplier must be a finite number > 0") from exc
+    if not (speed > 0) or speed != speed or speed in (float("inf"), float("-inf")):
+        raise ValueError("multiplier must be a finite number > 0")
+    with _room_scope(room):
+        from ifrontier.app.room_meta import create_or_update_room_meta, load_room_meta
+
+        meta = load_room_meta(room)
+        if meta is None:
+            raise ValueError("room metadata not found")
+        cfg = load_game_time_config_from_env()
+        if not cfg.enabled:
+            raise ValueError("game time must be enabled to change speed")
+        real = _resolve_real_now_utc(real_now_utc)
+        logical = _logical_from_real(cfg, real)
+        create_or_update_room_meta(
+            room_id=room,
+            player_id=meta.player_id or "UNKNOWN",
+            game_settings={
+                "time_speed_multiplier": speed,
+                "game_clock_anchor_real_utc": real.isoformat(),
+                "game_clock_anchor_logical_utc": logical.isoformat(),
+                "game_clock_anchor_speed_multiplier": speed,
+            },
+        )
+        return room_clock_state(room_id=room, real_now_utc=real)
+
+
+def compute_clock_rebase(
+    room_id: str,
+    *,
+    new_speed: float,
+    real_now_utc: datetime | str | None = None,
+) -> Dict[str, Any]:
+    """Compute anchor fields for a speed change coming from room settings."""
+    with _room_scope(_current_room_id(room_id)):
+        _refresh_room_override_cache(room_id)
+        cfg = load_game_time_config_from_env()
+        if not cfg.enabled:
+            return {}
+        real = _resolve_real_now_utc(real_now_utc)
+        logical = _logical_from_real(cfg, real)
+        return {
+            "game_clock_anchor_real_utc": real.isoformat(),
+            "game_clock_anchor_logical_utc": logical.isoformat(),
+            "game_clock_anchor_speed_multiplier": float(new_speed),
+        }
 
 
 def is_holiday(*, cfg: GameTimeConfig, day_index: int) -> bool:

@@ -23,6 +23,7 @@ from ifrontier.services.game_time import (
     pause_room_clock,
     resume_room_clock,
     room_clock_state,
+    set_room_clock_speed,
 )
 
 
@@ -110,7 +111,6 @@ def test_pause_freezes_logical_clock_and_resume_excludes_paused_wall_time(
     resumed = resume_room_clock(room_id=room, real_now_utc=later)
     assert resumed["paused"] is False
     assert resumed["logical_now_utc"] == t0.isoformat()
-    assert resumed["paused_duration_seconds"] == pytest.approx(600.0)
 
     after = room_clock_state(
         room_id=room, real_now_utc=later + timedelta(seconds=10)
@@ -195,3 +195,50 @@ def test_pause_requires_game_time_enabled(isolated_clock: str, monkeypatch) -> N
     monkeypatch.setenv("IF_GAME_TIME_ENABLED", "false")
     with pytest.raises(ValueError, match="game time must be enabled"):
         pause_room_clock(room_id=isolated_clock, real_now_utc=EPOCH)
+
+
+def test_speed_switch_is_continuous_and_persisted_across_reload(
+    isolated_clock: str,
+) -> None:
+    room = isolated_clock
+    t10 = EPOCH + timedelta(seconds=10)
+    before = room_clock_state(room_id=room, real_now_utc=t10)
+    assert before["logical_now_utc"] == t10.isoformat()
+
+    switched = set_room_clock_speed(3.0, room_id=room, real_now_utc=t10)
+    # The switch instant is unchanged; there is no historical recalculation.
+    assert switched["logical_now_utc"] == t10.isoformat()
+    assert switched["time_speed_multiplier"] == pytest.approx(3.0)
+    assert switched["anchor_speed_multiplier"] == pytest.approx(3.0)
+
+    t20 = EPOCH + timedelta(seconds=20)
+    after = room_clock_state(room_id=room, real_now_utc=t20)
+    assert after["logical_now_utc"] == (t10 + timedelta(seconds=30)).isoformat()
+
+    # A fresh config read (simulating restart) uses the persisted anchor.
+    from ifrontier.services.game_time import _refresh_room_override_cache
+
+    _refresh_room_override_cache(room)
+    reloaded = room_clock_state(room_id=room, real_now_utc=t20)
+    assert reloaded["logical_now_utc"] == after["logical_now_utc"]
+
+    # Pause, change speed while paused, then resume: the frozen instant wins.
+    t30 = EPOCH + timedelta(seconds=30)
+    paused = pause_room_clock(room_id=room, real_now_utc=t30)
+    assert paused["paused"] is True
+    frozen_logical = paused["logical_now_utc"]
+    t630 = EPOCH + timedelta(seconds=660)
+    still = room_clock_state(room_id=room, real_now_utc=t630)
+    assert still["logical_now_utc"] == frozen_logical
+    changed_while_paused = set_room_clock_speed(10.0, room_id=room, real_now_utc=t630)
+    assert changed_while_paused["paused"] is True
+    assert changed_while_paused["logical_now_utc"] == frozen_logical
+    resumed = resume_room_clock(room_id=room, real_now_utc=t630)
+    assert resumed["paused"] is False
+    assert resumed["logical_now_utc"] == frozen_logical
+    after_resume = room_clock_state(
+        room_id=room, real_now_utc=t630 + timedelta(seconds=1)
+    )
+    assert after_resume["logical_now_utc"] == (
+        datetime.fromisoformat(frozen_logical) + timedelta(seconds=10)
+    ).isoformat()

@@ -12,6 +12,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from ifrontier.app import room_meta
 from ifrontier.infra.sqlite import db as sqlite_db
 from ifrontier.infra.sqlite.contracts import get_contract, init_contracts_schema
 from ifrontier.infra.sqlite.db import close_connection, get_connection, room_id_var
@@ -20,7 +21,11 @@ from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.services import contracts as contracts_module
 from ifrontier.services.contract_rules import should_run
 from ifrontier.services.contracts import ContractService
-from ifrontier.services.game_time import GameTimeConfig, game_time_logical_now
+from ifrontier.services.game_time import (
+    GameTimeConfig,
+    game_time_logical_now,
+    set_room_clock_speed,
+)
 
 
 EPOCH = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -31,6 +36,8 @@ def isolated_db(tmp_path, monkeypatch):
     room = f"rule-time-{uuid4().hex}"
     token = room_id_var.set(room)
     monkeypatch.setattr(sqlite_db, "_get_db_path", lambda rid: tmp_path / f"{rid}.db")
+    monkeypatch.setattr(room_meta, "get_room_meta_path", lambda rid: tmp_path / f"{rid}-meta.json")
+    room_meta.create_or_update_room_meta(room_id=room, player_id="user:alice", name="rule time")
     conn = get_connection()
     conn.executescript(
         """
@@ -258,8 +265,18 @@ def test_speed_switch_restart_and_clock_rollback_do_not_double_pay(
     service.run_rules(contract_id=contract_id, actor_id="user:alice")
     assert get_snapshot("user:bob").cash == pytest.approx(10_100.0)
 
-    # Real T+30 at 2x speed => logical T+60: second run is due.
-    _set_room_clock(monkeypatch, now=EPOCH + timedelta(seconds=30), speed=2.0)
+    # At real T+30 switch from 1x to 2x: the switch instant stays logical T+30.
+    t30 = EPOCH + timedelta(seconds=30)
+    monkeypatch.setenv("IF_GAME_NOW_UTC", t30.isoformat())
+    set_room_clock_speed(2.0, room_id=isolated_db, real_now_utc=t30)
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+    assert get_snapshot("user:bob").cash == pytest.approx(10_100.0)
+    assert get_contract(contract_id).rule_state["r1"]["runs"] == 1
+
+    # Real T+60 at 2x => logical T+90: the second run is due.
+    monkeypatch.setenv(
+        "IF_GAME_NOW_UTC", (EPOCH + timedelta(seconds=60)).isoformat()
+    )
     service.run_rules(contract_id=contract_id, actor_id="user:alice")
     assert get_snapshot("user:bob").cash == pytest.approx(10_200.0)
     assert get_contract(contract_id).rule_state["r1"]["runs"] == 2
@@ -270,15 +287,18 @@ def test_speed_switch_restart_and_clock_rollback_do_not_double_pay(
     assert get_snapshot("user:bob").cash == pytest.approx(10_200.0)
     assert get_contract(contract_id).rule_state["r1"]["runs"] == 2
 
-    # Roll the wall clock back: logical T+40 is before last_run_at T+60.
-    monkeypatch.setenv("IF_GAME_TIME_SPEED_MULTIPLIER", "1")
-    monkeypatch.setenv("IF_GAME_NOW_UTC", (EPOCH + timedelta(seconds=40)).isoformat())
+    # Roll the wall clock back to T+50 => logical T+70, before last_run_at T+90.
+    monkeypatch.setenv(
+        "IF_GAME_NOW_UTC", (EPOCH + timedelta(seconds=50)).isoformat()
+    )
     service.run_rules(contract_id=contract_id, actor_id="user:alice")
     assert get_snapshot("user:bob").cash == pytest.approx(10_200.0)
     assert get_contract(contract_id).rule_state["r1"]["runs"] == 2
 
     # Another full interval after the last logical run makes the third due.
-    monkeypatch.setenv("IF_GAME_NOW_UTC", (EPOCH + timedelta(seconds=120)).isoformat())
+    monkeypatch.setenv(
+        "IF_GAME_NOW_UTC", (EPOCH + timedelta(seconds=120)).isoformat()
+    )
     service.run_rules(contract_id=contract_id, actor_id="user:alice")
     assert get_snapshot("user:bob").cash == pytest.approx(10_300.0)
     assert get_contract(contract_id).rule_state["r1"]["runs"] == 3
