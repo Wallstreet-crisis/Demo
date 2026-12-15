@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Awaitable, Callable, List, Optional
+import time
+from typing import Any, Awaitable, Callable, List, Optional
 
 from ifrontier.core.logger import get_logger
-from ifrontier.infra.sqlite.contracts import list_contracts_with_rules
+from ifrontier.infra.sqlite.contracts import (
+    list_contracts_with_rules,
+    mark_contracts_scheduled,
+)
 from ifrontier.services.contracts import ContractService, trusted_system_execution
 
 _log = get_logger(__name__)
@@ -33,6 +37,7 @@ class ContractRuleScheduler:
         self._stop = asyncio.Event()
         self._task: Optional[asyncio.Task[None]] = None
         self._bypass_human_gate = bool(bypass_human_gate)
+        self.last_tick_stats: dict[str, Any] = {}
 
     def start(self) -> None:
         if self._task is not None:
@@ -49,7 +54,12 @@ class ContractRuleScheduler:
             self._task = None
 
     async def _run_loop(self) -> None:
-        sem = asyncio.Semaphore(self._max_concurrency)
+        # Contract rules can compete for the same cash/positions.  Process a
+        # batch in the stable order returned by the SQL cursor so the same
+        # inputs always produce the same payer; never let thread scheduling
+        # decide who is paid first.  The legacy max_concurrency option is kept
+        # for API compatibility, but obligation execution is serialized.
+        sem = asyncio.Semaphore(1)
 
         while not self._stop.is_set():
             if not self._bypass_human_gate and self._get_channel_size and self._channel_for_online_stats:
@@ -68,19 +78,38 @@ class ContractRuleScheduler:
             except Exception:
                 contract_ids = []
 
-            tasks: List[asyncio.Task[None]] = []
-            for contract_id in contract_ids:
-                tasks.append(asyncio.create_task(self._run_one(contract_id, sem)))
-
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await self._run_batch(contract_ids, sem)
 
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self._tick_interval_seconds)
             except asyncio.TimeoutError:
                 pass
 
-    async def _run_one(self, contract_id: str, sem: asyncio.Semaphore) -> None:
+    async def _run_batch(
+        self, contract_ids: List[str], sem: asyncio.Semaphore
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        completed = 0
+        failed = 0
+        for contract_id in contract_ids:
+            if await self._run_one(contract_id, sem):
+                completed += 1
+            else:
+                failed += 1
+        if contract_ids:
+            try:
+                await asyncio.to_thread(mark_contracts_scheduled, contract_ids)
+            except Exception as exc:
+                _log.warning("failed to rotate contract scheduler cursor: %s", exc)
+        self.last_tick_stats = {
+            "candidates": len(contract_ids),
+            "completed": completed,
+            "failed": failed,
+            "duration_seconds": time.monotonic() - started,
+        }
+        return self.last_tick_stats
+
+    async def _run_one(self, contract_id: str, sem: asyncio.Semaphore) -> bool:
         async with sem:
             try:
                 with trusted_system_execution():
@@ -89,9 +118,10 @@ class ContractRuleScheduler:
                         contract_id=contract_id,
                         actor_id="system:tick",
                     )
+                return True
             except Exception as exc:
                 _log.warning("run_rules failed: %s: %s", contract_id, exc)
-                return
+                return False
 
     def _fetch_active_contracts_with_rules(self, *, limit: int) -> List[str]:
         contracts = list_contracts_with_rules(limit=int(limit))

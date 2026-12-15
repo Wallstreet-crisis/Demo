@@ -131,7 +131,8 @@ def init_contracts_schema() -> None:
             invited_by TEXT,
             invited_at TEXT,
             status_changed_at TEXT,
-            activated_at TEXT
+            activated_at TEXT,
+            scheduler_order INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_contracts_status ON contracts(status);
@@ -165,6 +166,12 @@ def init_contracts_schema() -> None:
     if "activated_at" not in columns:
         try:
             cur.execute("ALTER TABLE contracts ADD COLUMN activated_at TEXT")
+            conn.commit()
+        except Exception:
+            pass
+    if "scheduler_order" not in columns:
+        try:
+            cur.execute("ALTER TABLE contracts ADD COLUMN scheduler_order INTEGER")
             conn.commit()
         except Exception:
             pass
@@ -505,9 +512,22 @@ def list_contracts_with_rules(limit: int = 50) -> List[ContractRecord]:
     conn = get_connection()
     rows = conn.execute(
         """
-        SELECT * FROM contracts 
+        SELECT * FROM contracts
         WHERE status = 'ACTIVE' AND has_rules = 1
-        ORDER BY updated_at DESC 
+          AND (
+              CASE
+                  WHEN json_valid(trigger_policy_json)
+                  THEN COALESCE(
+                      json_extract(trigger_policy_json, '$.run_rules.execution_mode'),
+                      'MANUAL_OR_SCHEDULED'
+                  )
+                  ELSE 'MANUAL_OR_SCHEDULED'
+              END
+          ) IN ('SCHEDULED', 'MANUAL_OR_SCHEDULED')
+        ORDER BY
+            CASE WHEN scheduler_order IS NULL THEN 0 ELSE 1 END,
+            scheduler_order ASC,
+            contract_id ASC
         LIMIT ?
         """,
         (limit,),
@@ -539,6 +559,29 @@ def list_contracts_with_rules(limit: int = 50) -> List[ContractRecord]:
         )
         for r in rows
     ]
+
+
+def mark_contracts_scheduled(contract_ids: List[str]) -> None:
+    """Rotate the scheduler cursor after a batch, independent of run outcome.
+
+    Even a contract whose rules consistently fail must move to the back of the
+    queue so it cannot starve other scheduled contracts in the room.
+    """
+    ids = [str(cid) for cid in contract_ids if str(cid or "").strip()]
+    if not ids:
+        return
+    conn = get_connection()
+    with conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(scheduler_order), 0) AS max_order FROM contracts"
+        ).fetchone()
+        base = int(row["max_order"] or 0)
+        for offset, contract_id in enumerate(ids, start=1):
+            conn.execute(
+                "UPDATE contracts SET scheduler_order = ? "
+                "WHERE contract_id = ? AND status = 'ACTIVE' AND has_rules = 1",
+                (base + offset, contract_id),
+            )
 
 
 # Proposal related functions - also imported in services/contracts.py

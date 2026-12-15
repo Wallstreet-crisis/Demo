@@ -944,6 +944,7 @@ class ContractService:
 
             state_changed = False
             defaulted = False
+            scheduled_actor = self._is_system_actor(actor_id)
             for rule in rules_raw:
 
                 if not isinstance(rule, dict):
@@ -968,44 +969,49 @@ class ContractService:
                     or contract.status_changed_at
                     or contract.created_at,
                 ):
-                    payload = ContractRuleExecutedPayload(
-                        contract_id=contract_id,
-                        rule_id=rule_id,
-                        evaluated=False,
-                        executed=False,
-                        reason="schedule blocked",
-                        settlement_event_id=None,
-                        executed_at=now,
-                    )
-                    env = EventEnvelope[ContractRuleExecutedPayload](
-                        event_type=EventType.CONTRACT_RULE_EXECUTED,
-                        correlation_id=uuid4(),
-                        actor=EventActor(user_id=actor_id),
-                        payload=payload,
-                    )
-                    self._event_store.append(EventEnvelopeJson.from_envelope(env))
+                    # Scheduler ticks evaluate every active rule each round;
+                    # not-yet-due rules must not grow the event log.  A player
+                    # manually triggering the rule still gets a readable reason.
+                    if not scheduled_actor:
+                        payload = ContractRuleExecutedPayload(
+                            contract_id=contract_id,
+                            rule_id=rule_id,
+                            evaluated=False,
+                            executed=False,
+                            reason="schedule blocked",
+                            settlement_event_id=None,
+                            executed_at=now,
+                        )
+                        env = EventEnvelope[ContractRuleExecutedPayload](
+                            event_type=EventType.CONTRACT_RULE_EXECUTED,
+                            correlation_id=uuid4(),
+                            actor=EventActor(user_id=actor_id),
+                            payload=payload,
+                        )
+                        self._event_store.append(EventEnvelopeJson.from_envelope(env))
                     continue
 
                 condition = rule.get("condition", True)
                 condition_norm = self._normalize_condition_expr(condition, contract_id=contract_id)
                 cond_ok = bool(eval_condition(condition_norm))
                 if not cond_ok:
-                    payload = ContractRuleExecutedPayload(
-                        contract_id=contract_id,
-                        rule_id=rule_id,
-                        evaluated=True,
-                        executed=False,
-                        reason="condition false",
-                        settlement_event_id=None,
-                        executed_at=now,
-                    )
-                    env = EventEnvelope[ContractRuleExecutedPayload](
-                        event_type=EventType.CONTRACT_RULE_EXECUTED,
-                        correlation_id=uuid4(),
-                        actor=EventActor(user_id=actor_id),
-                        payload=payload,
-                    )
-                    self._event_store.append(EventEnvelopeJson.from_envelope(env))
+                    if not scheduled_actor:
+                        payload = ContractRuleExecutedPayload(
+                            contract_id=contract_id,
+                            rule_id=rule_id,
+                            evaluated=True,
+                            executed=False,
+                            reason="condition false",
+                            settlement_event_id=None,
+                            executed_at=now,
+                        )
+                        env = EventEnvelope[ContractRuleExecutedPayload](
+                            event_type=EventType.CONTRACT_RULE_EXECUTED,
+                            correlation_id=uuid4(),
+                            actor=EventActor(user_id=actor_id),
+                            payload=payload,
+                        )
+                        self._event_store.append(EventEnvelopeJson.from_envelope(env))
                     continue
 
                 actions = rule.get("actions") or {}
