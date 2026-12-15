@@ -33,8 +33,8 @@ def _reset_sqlite() -> None:
 def test_contract_rule_transfer_quantity_expr_can_use_price_var() -> None:
     _reset_sqlite()
 
-    create_account("user:alice", owner_type="user", initial_cash=1000.0)
-    create_account("user:bob", owner_type="user", initial_cash=0.0)
+    create_account("user:alice", owner_type="user", initial_cash=3000.0)
+    create_account("user:bob", owner_type="user", initial_cash=3000.0)
 
     symbol = f"BLUEGOLD_{uuid4()}"
     record_trade(symbol=symbol, price=10.0, quantity=1.0, occurred_at=datetime.now(timezone.utc), event_id=str(uuid4()))
@@ -79,5 +79,5 @@ def test_contract_rule_transfer_quantity_expr_can_use_price_var() -> None:
     resp = client.post(f"/contracts/{contract_id}/run_rules", json={"actor_id": "user:alice"})
     assert resp.status_code == 200
 
-    assert get_snapshot("user:alice").cash == 980.0
-    assert get_snapshot("user:bob").cash == 20.0
+    assert get_snapshot("user:alice").cash == 2980.0
+    assert get_snapshot("user:bob").cash == 3020.0

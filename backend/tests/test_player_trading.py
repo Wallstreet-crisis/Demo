@@ -30,10 +30,10 @@ def _reset_db() -> None:
 def test_player_limit_order_against_existing_sell() -> None:
     _reset_db()
 
-    # 创建玩家 alice，初始现金 1000
+    # 创建玩家 alice，初始现金 3000（高于现行 2720 破产线）
     resp = client.post(
         "/debug/create_player",
-        json={"player_id": "alice", "initial_cash": 1000.0},
+        json={"player_id": "alice", "initial_cash": 3000.0},
     )
     assert resp.status_code == 200
 
@@ -77,7 +77,7 @@ def test_player_limit_order_against_existing_sell() -> None:
     alice = get_snapshot("user:alice")
     mm = get_snapshot("market_maker")
 
-    assert alice.cash == 1000.0 - 500.0
+    assert alice.cash == 3000.0 - 500.0
     assert alice.positions.get("BLUEGOLD", 0.0) == 50.0
 
     assert mm.cash == 500.0

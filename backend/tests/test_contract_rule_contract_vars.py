@@ -30,8 +30,8 @@ def test_rule_condition_can_see_other_contract_status() -> None:
     _reset_sqlite()
 
     # prepare accounts
-    create_account("user:alice", owner_type="user", initial_cash=100.0)
-    create_account("user:bob", owner_type="user", initial_cash=0.0)
+    create_account("user:alice", owner_type="user", initial_cash=3000.0)
+    create_account("user:bob", owner_type="user", initial_cash=3000.0)
 
     # create & activate main contract A (no rules, just for status)
     resp = client.post(
@@ -110,8 +110,8 @@ def test_rule_condition_can_see_other_contract_status() -> None:
 def test_rule_condition_can_use_contract_runs_of_other_contract() -> None:
     _reset_sqlite()
 
-    create_account("user:alice", owner_type="user", initial_cash=100.0)
-    create_account("user:bob", owner_type="user", initial_cash=0.0)
+    create_account("user:alice", owner_type="user", initial_cash=3000.0)
+    create_account("user:bob", owner_type="user", initial_cash=3000.0)
 
     # contract C: simple rule r1 that always transfers 5 from alice to bob
     resp = client.post(

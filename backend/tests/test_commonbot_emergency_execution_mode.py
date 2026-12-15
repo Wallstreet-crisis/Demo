@@ -32,22 +32,20 @@ def test_submit_trade_prefers_market_when_urgent_and_low_conflict(monkeypatch) -
         called["limit"] += 1
         return "oid", _fake_match_list()
 
-    async def _fake_broadcast(channel, payload):
+    async def _fake_broadcast(self, payload):
         return None
 
     monkeypatch.setattr(emergency_module, "submit_market_order", _fake_market_order)
     monkeypatch.setattr(emergency_module, "submit_limit_order", _fake_limit_order)
-    monkeypatch.setattr(emergency_module.hub, "broadcast_json", _fake_broadcast)
+    monkeypatch.setattr(CommonBotEmergencyRunner, "_broadcast_event", _fake_broadcast)
 
-    asyncio.run(
-        runner._submit_trade_from_intent(
-            account_id="bot:ret:1",
-            symbol="BLUEGOLD",
-            trade_payload={"side": "BUY", "size": 10.0, "price_hint": 10.0, "confidence": 0.8},
-            urgency=0.92,
-            conflict=0.18,
-            log_prefix="test",
-        )
+    runner._submit_trade_from_intent(
+        account_id="bot:ret:1",
+        symbol="BLUEGOLD",
+        trade_payload={"side": "BUY", "size": 10.0, "price_hint": 10.0, "confidence": 0.8},
+        urgency=0.92,
+        conflict=0.18,
+        log_prefix="test",
     )
 
     assert called["market"] == 1
@@ -67,22 +65,20 @@ def test_submit_trade_prefers_limit_when_conflicted(monkeypatch) -> None:
         called["limit"] += 1
         return "oid", _fake_match_list()
 
-    async def _fake_broadcast(channel, payload):
+    async def _fake_broadcast(self, payload):
         return None
 
     monkeypatch.setattr(emergency_module, "submit_market_order", _fake_market_order)
     monkeypatch.setattr(emergency_module, "submit_limit_order", _fake_limit_order)
-    monkeypatch.setattr(emergency_module.hub, "broadcast_json", _fake_broadcast)
+    monkeypatch.setattr(CommonBotEmergencyRunner, "_broadcast_event", _fake_broadcast)
 
-    asyncio.run(
-        runner._submit_trade_from_intent(
-            account_id="bot:inst:1",
-            symbol="CIVILBANK",
-            trade_payload={"side": "SELL", "size": 15.0, "price_hint": 20.0, "confidence": 0.7},
-            urgency=0.84,
-            conflict=0.91,
-            log_prefix="test",
-        )
+    runner._submit_trade_from_intent(
+        account_id="bot:inst:1",
+        symbol="CIVILBANK",
+        trade_payload={"side": "SELL", "size": 15.0, "price_hint": 20.0, "confidence": 0.7},
+        urgency=0.84,
+        conflict=0.91,
+        log_prefix="test",
     )
 
     assert called["market"] == 0
