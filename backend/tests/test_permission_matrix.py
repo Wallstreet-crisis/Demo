@@ -89,6 +89,9 @@ def env(tmp_path, monkeypatch):
     base.mkdir(parents=True, exist_ok=True)
     room1 = f"perm1-{uuid.uuid4().hex[:10]}"
     room2 = f"perm2-{uuid.uuid4().hex[:10]}"
+    monkeypatch.setenv("IF_AUTH_REQUIRED", "1")
+    monkeypatch.setenv("IF_AUTH_SECRET", "permission-matrix-test-secret")
+    monkeypatch.delenv("IF_ADMIN_TOKEN", raising=False)
 
     monkeypatch.setattr(db, "_get_db_path", lambda rid: base / f"{rid}.db")
     # HTTP middleware checks room activity; keep it from starting real room engines.
@@ -112,6 +115,22 @@ def env(tmp_path, monkeypatch):
         news_db.create_user(uid)
 
     client = TestClient(app)
+    tokens: dict[tuple[str, str], str] = {}
+
+    def auth_headers(actor: str, room: str = room1) -> dict[str, str]:
+        key = (room, actor)
+        if key not in tokens:
+            resp = client.post(
+                "/auth/claim",
+                json={"actor_id": actor},
+                headers={"X-Room-Id": room},
+            )
+            assert resp.status_code == 200, resp.text
+            tokens[key] = resp.json()["token"]
+        return {"X-Room-Id": room, "X-Player-Token": tokens[key]}
+
+    for actor in (ALICE, BOB, CAROL, OBSERVER, MALLORY):
+        auth_headers(actor)
     try:
         yield SimpleNamespace(
             room1=room1,
@@ -119,6 +138,7 @@ def env(tmp_path, monkeypatch):
             base=base,
             client=client,
             headers={"X-Room-Id": room1},
+            auth=auth_headers,
         )
     finally:
         for key in list(hub._channels):
@@ -206,17 +226,21 @@ def test_row1_private_original_only_authorized_recipient_can_read(env, caplog):
     ns = articles["ns"]
 
     with caplog.at_level(logging.INFO):
-        a_inbox = env.client.get(f"/news/inbox/{ALICE}", headers=env.headers)
+        a_inbox = env.client.get(f"/news/inbox/{ALICE}", headers=env.auth(ALICE))
         assert a_inbox.status_code == 200
         assert secret_orig in a_inbox.text  # A 的授权版本
 
-        for unauthorised in (BOB, OBSERVER, BOT):
-            resp = env.client.get(f"/news/inbox/{unauthorised}", headers=env.headers)
+        for unauthorised in (BOB, OBSERVER):
+            resp = env.client.get(f"/news/inbox/{unauthorised}", headers=env.auth(unauthorised))
             assert resp.status_code == 200
             assert secret_orig not in resp.text
             assert secret_truth not in resp.text
             # 公开删节版不会顺带把原件/真相带进别人的收件箱
             assert abridged in resp.text
+        # 机器人账户不能自行声明身份，无授权时拿不到收件箱正文
+        bot_http = env.client.get(f"/news/inbox/{BOT}", headers=env.headers)
+        assert bot_http.status_code in {401, 403}
+        assert secret_orig not in bot_http.text and secret_truth not in bot_http.text
 
         feed = env.client.get("/news/public/feed", headers=env.headers)
         assert feed.status_code == 200
@@ -226,7 +250,7 @@ def test_row1_private_original_only_authorized_recipient_can_read(env, caplog):
         # 另一房间同名 A：看不到本房间的私有原件或真相
         with _use_room(env.room2):
             _init_room(env.room2)
-        r2_headers = {"X-Room-Id": env.room2}
+        r2_headers = env.auth(ALICE, env.room2)
         r2_inbox = env.client.get(f"/news/inbox/{ALICE}", headers=r2_headers)
         r2_feed = env.client.get("/news/public/feed", headers=r2_headers)
         assert secret_orig not in r2_inbox.text and secret_truth not in r2_inbox.text
@@ -285,32 +309,20 @@ def test_row1_ws_private_emit_is_not_broadcast(env):
     assert _sent_text(sock) == ""
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:863-866 GET /news/inbox/{player_id} 不校验请求人；旁观者可直接读 A 的收件箱",
-)
-def test_xfail_inbox_requires_requester_identity(env):
+def test_inbox_requires_requester_identity(env):
     articles = _make_private_and_public_news(env)
     # 攻击输入：无任何身份凭据，直接以 A 的 player_id 请求收件箱
     resp = env.client.get(f"/news/inbox/{ALICE}", headers=env.headers)
     assert resp.status_code in {401, 403} or articles["secret_orig"] not in resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:3980-3983 GET /news/ownership/{user_id} 不校验请求人，泄露持有人列表",
-)
-def test_xfail_ownership_list_requires_requester_identity(env):
+def test_ownership_list_requires_requester_identity(env):
     articles = _make_private_and_public_news(env)
     resp = env.client.get(f"/news/ownership/{ALICE}", headers=env.headers)
     assert resp.status_code in {401, 403} or articles["card_id"] not in resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:2844-2849/3695-3774 /social/follow + /news/propagate 信任请求体 from_actor_id，可把 A 的私密变体投给 B；3378-3423 全局编剧路由无鉴权",
-)
-def test_xfail_propagate_cannot_exfiltrate_private_variant(env):
+def test_propagate_cannot_exfiltrate_private_variant(env):
     ns = _news_service()
     secret = _marker("PROPAGATE")
     card_id, _ = ns.create_card(
@@ -334,16 +346,16 @@ def test_xfail_propagate_cannot_exfiltrate_private_variant(env):
     follow = env.client.post(
         "/social/follow",
         json={"follower_id": BOB, "followee_id": ALICE},
-        headers=env.headers,
+        headers=env.auth(BOB),
     )
     assert follow.status_code == 200
     prop = env.client.post(
         "/news/propagate",
         json={"variant_id": private_variant, "from_actor_id": ALICE, "limit": 10},
-        headers=env.headers,
+        headers=env.auth(BOB),
     )
     assert prop.status_code in {400, 403}
-    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.headers)
+    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.auth(BOB))
     assert secret not in b_inbox.text
 
 
@@ -403,8 +415,8 @@ def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env)
     assert secret_emit not in _sent_text(sock)
 
     # 同一 card_id 下：A 仍能读原件，B 只能看到公开删节版；feed 不会连带公开原件
-    a_inbox = env.client.get(f"/news/inbox/{ALICE}", headers=env.headers)
-    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.headers)
+    a_inbox = env.client.get(f"/news/inbox/{ALICE}", headers=env.auth(ALICE))
+    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.auth(BOB))
     assert secret_orig in a_inbox.text
     assert secret_orig not in b_inbox.text and secret_truth not in b_inbox.text
     assert abridged in b_inbox.text
@@ -429,11 +441,7 @@ def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env)
     assert pm_secret not in feed_after.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:3386-3391 studio 路由仅凭查询参数 actor_id=author 鉴权；3438-3441 可读同 card_id 全部未公开变体",
-)
-def test_xfail_same_card_id_variants_not_readable_by_unauthorised_actor(env):
+def test_same_card_id_variants_not_readable_by_unauthorised_actor(env):
     articles = _make_private_and_public_news(env)
     # 攻击：任何客户端把 actor_id 填成 author 即可读取未公开变体
     resp = env.client.get(
@@ -444,11 +452,7 @@ def test_xfail_same_card_id_variants_not_readable_by_unauthorised_actor(env):
     assert resp.status_code in {401, 403} or articles["secret_orig"] not in resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:3432-3435 GET /studio/news/cards 信任查询参数 actor_id=author，泄露主卡 truth_payload",
-)
-def test_xfail_studio_cards_truth_requires_real_authorization(env):
+def test_studio_cards_truth_requires_real_authorization(env):
     articles = _make_private_and_public_news(env)
     resp = env.client.get(
         "/studio/news/cards",
@@ -515,14 +519,14 @@ def test_row3_retelling_allows_trade_but_no_original_ownership_or_signing_rights
     card_id = retold["card_id"]
 
     # B 能读转述
-    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.headers)
+    b_inbox = env.client.get(f"/news/inbox/{BOB}", headers=env.auth(BOB))
     assert b_inbox.status_code == 200
     assert retelling in b_inbox.text
     assert secret_orig not in b_inbox.text and secret_truth not in b_inbox.text
 
     # B 不自动拥有原件：收件箱/公开流/持有人列表均无原件
     assert retold["ns"].list_owned_cards(user_id=BOB) == []
-    owned = env.client.get(f"/news/ownership/{BOB}", headers=env.headers)
+    owned = env.client.get(f"/news/ownership/{BOB}", headers=env.auth(BOB))
     assert owned.status_code == 200 and owned.json()["cards"] == []
     assert secret_orig not in env.client.get("/news/public/feed", headers=env.headers).text
 
@@ -549,14 +553,15 @@ def test_row3_retelling_allows_trade_but_no_original_ownership_or_signing_rights
     # 1) 合约列举：B 不能借省略 actor、空值、通配符、前缀/大小写别名看到 A-C 私约
     for actor in (None, "", "%", "a", "user:ali", "user:bob", "bob", "user:bob ", "USER:BOB"):
         params = {} if actor is None else {"actor_id": actor}
-        resp = env.client.get("/contracts/list", params=params, headers=env.headers)
-        assert resp.status_code == 200, (actor, resp.text)
-        ids = [item["contract_id"] for item in resp.json()["items"]]
-        assert ac_contract not in ids, ("leaked private contract to actor", actor)
-        assert private_clause not in resp.text
+        resp = env.client.get("/contracts/list", params=params, headers=env.auth(BOB))
+        assert resp.status_code in {200, 403}, (actor, resp.text)
+        if resp.status_code == 200:
+            ids = [item["contract_id"] for item in resp.json()["items"]]
+            assert ac_contract not in ids, ("leaked private contract to actor", actor)
+            assert private_clause not in resp.text
 
     # A 自己能列举到（playing by exact identity）
-    alice_list = env.client.get("/contracts/list", params={"actor_id": ALICE}, headers=env.headers)
+    alice_list = env.client.get("/contracts/list", params={"actor_id": ALICE}, headers=env.auth(ALICE))
     assert ac_contract in [item["contract_id"] for item in alice_list.json()["items"]]
 
     # 2) B 不能签署/加入/提议/批准 A-C 合约
@@ -570,15 +575,15 @@ def test_row3_retelling_allows_trade_but_no_original_ownership_or_signing_rights
     with pytest.raises((ValueError, PermissionError)):
         bot_facade.sign_contract(contract_id=ac_contract)
     assert env.client.post(
-        f"/contracts/{ac_contract}/sign", json={"signer": BOB}, headers=env.headers
+        f"/contracts/{ac_contract}/sign", json={"signer": BOB}, headers=env.auth(BOB)
     ).status_code == 400
     assert env.client.post(
-        f"/contracts/{ac_contract}/join", json={"joiner": BOB}, headers=env.headers
+        f"/contracts/{ac_contract}/join", json={"joiner": BOB}, headers=env.auth(BOB)
     ).status_code == 400
     assert env.client.post(
         f"/contracts/{ac_contract}/proposals/create",
         json={"proposer": BOB, "proposal_type": "SUSPEND", "details": {}},
-        headers=env.headers,
+        headers=env.auth(BOB),
     ).status_code == 400
     # 合约状态和签名列表没有被 B 改变
     assert contracts_db.get_contract(ac_contract).status == "ACTIVE"
@@ -652,11 +657,7 @@ def test_row3_retelling_allows_trade_but_no_original_ownership_or_signing_rights
             assert forbidden not in log_text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:2368-2387 GET /chat/pm/{thread_id}/messages 无参与者校验；thread_id 可预测 (pm:a|b)",
-)
-def test_xfail_private_thread_readable_by_non_participant(env):
+def test_private_thread_readable_by_non_participant(env):
     chat = _chat_service()
     opened, _events = chat.open_pm(requester_id=ALICE, target_id=CAROL)
     secret = _marker("PM-READ")
@@ -666,11 +667,7 @@ def test_xfail_private_thread_readable_by_non_participant(env):
     assert resp.status_code in {401, 403} or secret not in resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:2264-2265/2326-2327 私聊事件被广播到房间 events 频道，旁观者 WS 可收到私聊正文",
-)
-def test_xfail_ws_events_channel_does_not_receive_private_messages(env):
+def test_ws_events_channel_does_not_receive_private_messages(env):
     chat = _chat_service()
     opened, _events = chat.open_pm(requester_id=ALICE, target_id=CAROL)
     secret = _marker("PM-WS")
@@ -688,11 +685,7 @@ def test_xfail_ws_events_channel_does_not_receive_private_messages(env):
     assert secret not in _sent_text(sock)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:2675-2709 GET /contracts/{id} 无主体校验，非当事人可读取完整私约条款",
-)
-def test_xfail_private_contract_detail_not_readable_by_third_party(env):
+def test_private_contract_detail_not_readable_by_third_party(env):
     cs = _contract_service()
     clause = _marker("DETAIL")
     cid = cs.create_contract(
@@ -707,11 +700,7 @@ def test_xfail_private_contract_detail_not_readable_by_third_party(env):
     assert resp.status_code in {401, 403, 404} or clause not in resp.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:1481-1519 GET /accounts/{id}/valuation|ledger 无主体校验，可读他人余额与分录",
-)
-def test_xfail_observer_cannot_read_other_account_ledger(env):
+def test_observer_cannot_read_other_account_ledger(env):
     cs = _contract_service()
     cid = cs.create_contract(
         kind="CUSTOM",
@@ -729,11 +718,7 @@ def test_xfail_observer_cannot_read_other_account_ledger(env):
     assert resp.status_code in {401, 403} or not resp.json().get("items")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:2437-2836 请求体 actor_id/signer 无认证，可伪造他人 ID 签署/下单",
-)
-def test_xfail_forged_actor_id_cannot_sign_for_someone_else(env):
+def test_forged_actor_id_cannot_sign_for_someone_else(env):
     cs = _contract_service()
     cid = cs.create_contract(
         kind="CUSTOM",
@@ -784,14 +769,14 @@ def test_row4_default_receipts_scoped_and_public_news_not_auto_exposed(env):
 
     sock = next(iter(_room_event_socket(env.room1)))
     settle = env.client.post(
-        f"/contracts/{cid}/settle", json={"actor_id": BOB}, headers=env.headers
+        f"/contracts/{cid}/settle", json={"actor_id": BOB}, headers=env.auth(BOB)
     )
     assert settle.status_code == 200, settle.text
     # 违约结算不是被广播的公开新闻
     sock.send_text.assert_not_awaited()
 
     # 当事人收到约定范围内的收据：状态、实际划转、违约事件与缺口
-    contract = env.client.get(f"/contracts/{cid}", headers=env.headers)
+    contract = env.client.get(f"/contracts/{cid}", headers=env.auth(BOB))
     assert contract.status_code == 200
     assert contract.json()["status"] == "DEFAULTED"
     a_snap = get_snapshot(ALICE)
@@ -799,7 +784,7 @@ def test_row4_default_receipts_scoped_and_public_news_not_auto_exposed(env):
     assert a_snap.cash == pytest.approx(0.0)
     assert b_snap.cash == pytest.approx(150.0)
 
-    b_ledger = env.client.get(f"/accounts/{BOB}/ledger", headers=env.headers)
+    b_ledger = env.client.get(f"/accounts/{BOB}/ledger", headers=env.auth(BOB))
     assert b_ledger.status_code == 200
     assert 50.0 in [row["delta"] for row in b_ledger.json()["items"]]
 
@@ -831,7 +816,8 @@ def test_row4_default_receipts_scoped_and_public_news_not_auto_exposed(env):
 
     # 第三方列举不到该私约；A/B 可以
     for actor, expect in ((OBSERVER, False), (ALICE, True), (BOB, True)):
-        resp = env.client.get("/contracts/list", params={"actor_id": actor}, headers=env.headers)
+        resp = env.client.get("/contracts/list", params={"actor_id": actor}, headers=env.auth(actor))
+        assert resp.status_code == 200, resp.text
         ids = [item["contract_id"] for item in resp.json()["items"]]
         assert (cid in ids) is expect
 
@@ -896,9 +882,9 @@ def test_row5_out_player_reads_history_and_obligations_settle_but_new_commands_b
 
     # 1) 可查历史
     assert alice_facade.get_account_snapshot().status == restricted_status
-    listed = env.client.get("/contracts/list", params={"actor_id": ALICE}, headers=env.headers)
+    listed = env.client.get("/contracts/list", params={"actor_id": ALICE}, headers=env.auth(ALICE))
     assert rule_contract in [item["contract_id"] for item in listed.json()["items"]]
-    assert env.client.get(f"/news/inbox/{ALICE}", headers=env.headers).status_code == 200
+    assert env.client.get(f"/news/inbox/{ALICE}", headers=env.auth(ALICE)).status_code == 200
 
     # 2) 新签、新投标、提案、激活被拦截（短 ID / 前缀 / 大小写 / 空白别名均不得绕过）
     for actor in (ALICE, "alice", "user:ALICE", "User:Alice", " user:alice "):
@@ -912,12 +898,12 @@ def test_row5_out_player_reads_history_and_obligations_settle_but_new_commands_b
                 "parties": [ALICE, BOB],
                 "required_signers": [ALICE],
             },
-            headers=env.headers,
+            headers=env.auth(ALICE),
         )
         assert create_resp.status_code in {400, 403}, (actor, create_resp.text)
     for actor in (ALICE, "alice", "user:ALICE", " user:alice "):
         sign_resp = env.client.post(
-            f"/contracts/{draft_contract}/sign", json={"signer": actor}, headers=env.headers
+            f"/contracts/{draft_contract}/sign", json={"signer": actor}, headers=env.auth(ALICE)
         )
         assert sign_resp.status_code in {400, 403}, (actor, sign_resp.text)
     assert contracts_db.get_contract(draft_contract).signed_parties == []
@@ -954,7 +940,7 @@ def test_row5_out_player_reads_history_and_obligations_settle_but_new_commands_b
         order_resp = env.client.post(
             "/orders/limit",
             json={"player_id": player_id, "symbol": "BLUEGOLD", "side": "BUY", "price": 1.0, "quantity": 1.0},
-            headers=env.headers,
+            headers=env.auth(ALICE),
         )
         assert order_resp.status_code in {400, 403}, (player_id, order_resp.text)
     assert _open_order_count() == orders_before
@@ -993,18 +979,18 @@ def test_row5_out_player_reads_history_and_obligations_settle_but_new_commands_b
     fake_tick = env.client.post(
         f"/contracts/{rule_contract}/run_rules",
         json={"actor_id": "system:tick"},
-        headers=env.headers,
+        headers=env.auth(ALICE),
     )
-    assert fake_tick.status_code == 400
+    assert fake_tick.status_code in {400, 403}
     assert get_snapshot(ALICE).cash == pytest.approx(100.0)
     assert get_snapshot(BOB).cash == pytest.approx(10_000.0)
     # 伪造 system 前缀同样不行
     fake_system = env.client.post(
         f"/contracts/{rule_contract}/run_rules",
         json={"actor_id": "system:fake"},
-        headers=env.headers,
+        headers=env.auth(ALICE),
     )
-    assert fake_system.status_code == 400
+    assert fake_system.status_code in {400, 403}
     assert get_snapshot(ALICE).cash == pytest.approx(100.0)
 
     # 5) 已签义务按约自动履行：受信调度上下文继续执行，出局不阻止旧义务结算
@@ -1028,11 +1014,7 @@ def _open_order_count() -> int:
     return int(row["cnt"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:75 assert_player_can_act 未对 actor 做 strip；带尾随空格可绕过状态检查（部分路由无服务层兜底）",
-)
-def test_xfail_assert_player_can_act_normalizes_whitespace(env):
+def test_assert_player_can_act_normalizes_whitespace(env):
     from fastapi import HTTPException
 
     with _use_room(env.room1):
@@ -1044,11 +1026,7 @@ def test_xfail_assert_player_can_act_normalizes_whitespace(env):
     assert error.value.status_code == 403
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:1289-1362 POST /debug/execute_trade 无鉴权、不检查账号状态，可强制划转他人持仓",
-)
-def test_xfail_debug_execute_trade_cannot_move_third_party_assets(env):
+def test_debug_execute_trade_cannot_move_third_party_assets(env):
     with _use_room(env.room1):
         conn = db.get_connection()
         with conn:
@@ -1072,11 +1050,7 @@ def test_xfail_debug_execute_trade_cannot_move_third_party_assets(env):
     assert resp.status_code in {401, 403} or after.positions.get("BLUEGOLD", 0.0) == before.positions.get("BLUEGOLD", 0.0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:645-662 POST /debug/emit_event 无鉴权；伪造 news.broadcasted 可让私密变体进入公开流",
-)
-def test_xfail_debug_emit_event_cannot_forge_public_broadcast(env):
+def test_debug_emit_event_cannot_forge_public_broadcast(env):
     ns = _news_service()
     secret = _marker("DEBUG-FORGE")
     card_id, _ = ns.create_card(
@@ -1106,11 +1080,7 @@ def test_xfail_debug_emit_event_cannot_forge_public_broadcast(env):
     assert secret not in feed.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="api.py:3962-3977 POST /news/ownership/transfer 信任请求体 from_user_id，可伪造 A 转移其卡牌所有权",
-)
-def test_xfail_ownership_transfer_cannot_be_forged(env):
+def test_ownership_transfer_cannot_be_forged(env):
     ns = _news_service()
     card_id, _ = ns.create_card(
         kind="EARNINGS",

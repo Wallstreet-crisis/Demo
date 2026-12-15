@@ -74,6 +74,9 @@ _victory_service = VictoryService()
 
 def assert_player_can_act(player_id: str):
     """检查玩家是否可以进行操作（未破产且未出局）。"""
+    player_id = str(player_id or "").strip()
+    if not player_id:
+        raise HTTPException(status_code=403, detail="PLAYER_UNKNOWN: identity missing")
     if ":" not in player_id:
         try:
             player_id = get_snapshot(f"user:{player_id}").account_id
@@ -2202,10 +2205,6 @@ async def chat_open_pm(req: ChatOpenPmRequest) -> ChatOpenPmResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    for ev in events:
-        dumped = ev.model_dump()
-        await hub.broadcast_many(["events", str(ev.event_type), f"chat.pm.{result.thread_id}"], dumped)
-
     return ChatOpenPmResponse(
         thread_id=result.thread_id,
         paid_intro_fee=bool(result.paid_intro_fee),
@@ -2265,8 +2264,6 @@ async def chat_pm_send(req: ChatSendPmMessageRequest) -> ChatSendMessageResponse
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    dumped = event_json.model_dump()
-    await hub.broadcast_many(["events", str(event_json.event_type), f"chat.pm.{req.thread_id}"], dumped)
     return ChatSendMessageResponse(event_id=event_json.event_id, correlation_id=event_json.correlation_id)
 
 

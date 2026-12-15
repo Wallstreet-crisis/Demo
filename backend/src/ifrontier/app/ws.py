@@ -26,10 +26,21 @@ def _private_news(payload: dict) -> bool:
     # Room channels have no per-recipient authorization. Private versions
     # and their delivery/ownership history belong in the recipient inbox.
     kind = str(payload.get("event_type", ""))
-    return kind.startswith(("news.", "EventType.NEWS_")) and kind not in {
+    if kind.startswith(("news.", "EventType.NEWS_")) and kind not in {
         "news.broadcasted", "EventType.NEWS_BROADCASTED",
         "news.truth_revealed", "EventType.NEWS_TRUTH_REVEALED",
-    }
+    }:
+        return True
+    # Private messages are delivered through the authenticated HTTP read path;
+    # never fan them out to the shared room events channel.
+    if kind.startswith(("chat.", "EventType.CHAT_")):
+        body = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+        thread_id = str(body.get("thread_id") or payload.get("thread_id") or "")
+        if kind in {
+            "chat.thread.opened", "EventType.CHAT_THREAD_OPENED",
+        } or thread_id.startswith("pm:"):
+            return True
+    return False
 
 
 class WsHub:
