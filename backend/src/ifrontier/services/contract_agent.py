@@ -13,6 +13,11 @@ from ifrontier.infra.sqlite.contract_agent import (
 )
 from ifrontier.core.logger import get_logger
 from ifrontier.infra.llm.client import LlmClient, extract_first_message_text
+from ifrontier.services.contract_funding import (
+    ContractFundingAssessment,
+    assess_contract_funding,
+    funding_fingerprint,
+)
 
 _log = get_logger(__name__)
 
@@ -371,7 +376,19 @@ class ContractAgent:
             audits = {}
 
         cached = audits.get(contract_id)
-        if (not force) and isinstance(cached, dict):
+        # The funding verdict depends on the actor's confirmed cash, so a
+        # cached audit is reused only while the cheap funding fingerprint is
+        # unchanged.  A changed balance/contract state forces a recompute
+        # instead of returning a stale "sufficient" verdict.
+        fingerprint = funding_fingerprint(
+            actor_id=actor_id, contract_snapshot=contract_snapshot
+        )
+        if (
+            (not force)
+            and isinstance(cached, dict)
+            and fingerprint != "unavailable"
+            and cached.get("funding_fingerprint") == fingerprint
+        ):
             return ContractAuditResult(
                 audit_id=str(cached.get("audit_id") or ""),
                 contract_id=str(cached.get("contract_id") or contract_id),
@@ -381,15 +398,25 @@ class ContractAgent:
                 risk_rating=str(cached.get("risk_rating") or "LOW"),
             )
 
+        # Read-only: the report never pays, reserves or settles anything.  The
+        # compact funding verdict is merged into the audit output for the
+        # actor only; the full report is never returned to the counterparty.
+        funding = assess_contract_funding(
+            actor_id=actor_id, contract_snapshot=contract_snapshot
+        )
+
         llm = LlmClient.for_task(task="contract_audit")
         if llm is None:
             res = ContractAuditResult(
                 audit_id=str(uuid4()),
                 contract_id=contract_id,
-                summary="LLM not configured",
-                issues=[],
-                questions=[],
-                risk_rating="LOW",
+                summary=(
+                    funding.summary
+                    + "（未配置审计模型：以上为确定性资金核验，不是模型结论。）"
+                ),
+                issues=list(funding.issues),
+                questions=list(funding.questions),
+                risk_rating=funding.risk_floor,
             )
             audits[contract_id] = {
                 "audit_id": res.audit_id,
@@ -398,26 +425,97 @@ class ContractAgent:
                 "issues": res.issues,
                 "questions": res.questions,
                 "risk_rating": res.risk_rating,
+                "funding_fingerprint": fingerprint,
             }
             ctx["contract_audits"] = audits
             save_contract_agent_context(actor_id=actor_id, context=ctx)
             return res
 
-        llm_res = self._audit_with_llm(actor_id=actor_id, contract_id=contract_id, contract_snapshot=contract_snapshot, llm=llm)
+        llm_res = self._audit_with_llm(
+            actor_id=actor_id,
+            contract_id=contract_id,
+            contract_snapshot=contract_snapshot,
+            llm=llm,
+            funding=funding,
+        )
         if llm_res is None:
-            raise ValueError("audit failed")
+            # A model outage must not hide a deterministic cash gap.  Return
+            # the funding-only audit and do not cache it, so the next audit
+            # can retry the model.
+            return ContractAuditResult(
+                audit_id=str(uuid4()),
+                contract_id=contract_id,
+                summary=(
+                    funding.summary
+                    + "（审计模型调用/解析失败：以上为确定性资金核验，不是模型结论。）"
+                ),
+                issues=list(funding.issues),
+                questions=list(funding.questions),
+                risk_rating=funding.risk_floor,
+            )
 
+        res = self._merge_funding_audit(
+            llm_res, funding, contract_id=contract_id
+        )
         audits[contract_id] = {
-            "audit_id": llm_res.audit_id,
-            "contract_id": llm_res.contract_id,
-            "summary": llm_res.summary,
-            "issues": llm_res.issues,
-            "questions": llm_res.questions,
-            "risk_rating": llm_res.risk_rating,
+            "audit_id": res.audit_id,
+            "contract_id": res.contract_id,
+            "summary": res.summary,
+            "issues": res.issues,
+            "questions": res.questions,
+            "risk_rating": res.risk_rating,
+            "funding_fingerprint": fingerprint,
         }
         ctx["contract_audits"] = audits
         save_contract_agent_context(actor_id=actor_id, context=ctx)
-        return llm_res
+        return res
+
+    @staticmethod
+    def _merge_funding_audit(
+        llm_res: ContractAuditResult,
+        funding: ContractFundingAssessment,
+        *,
+        contract_id: str,
+    ) -> ContractAuditResult:
+        """Keep the deterministic funding warnings even when a model answers.
+
+        The model cannot downgrade a known cash shortfall or hide unmodeled
+        obligations; its summary is appended after the deterministic headline.
+        """
+
+        risk_order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+        llm_risk = str(llm_res.risk_rating or "LOW").upper()
+        if llm_risk not in risk_order:
+            llm_risk = "LOW"
+        floor = str(funding.risk_floor or "LOW").upper()
+        if floor not in risk_order:
+            floor = "LOW"
+        risk = llm_risk if risk_order[llm_risk] >= risk_order[floor] else floor
+
+        issues: List[str] = []
+        for raw in list(funding.issues) + list(llm_res.issues):
+            text = str(raw).strip()
+            if text and text not in issues:
+                issues.append(text)
+        questions: List[str] = []
+        for raw in list(funding.questions) + list(llm_res.questions):
+            text = str(raw).strip()
+            if text and text not in questions:
+                questions.append(text)
+
+        summary_parts = [funding.summary]
+        llm_summary = str(llm_res.summary or "").strip()
+        if llm_summary and llm_summary.lower() != "llm not configured":
+            summary_parts.append(llm_summary)
+
+        return ContractAuditResult(
+            audit_id=str(llm_res.audit_id or uuid4()),
+            contract_id=str(contract_id),
+            summary="\n".join(summary_parts),
+            issues=issues,
+            questions=questions,
+            risk_rating=risk,
+        )
 
     def _audit_with_llm(
         self,
@@ -426,6 +524,7 @@ class ContractAgent:
         contract_id: str,
         contract_snapshot: Dict[str, Any],
         llm: LlmClient,
+        funding: ContractFundingAssessment | None = None,
     ) -> ContractAuditResult | None:
         system = (
             "你是财务审计官(Financial Auditor)，仅输出合规JSON，禁止输出任何额外文字、注释、符号。",
@@ -433,6 +532,8 @@ class ContractAgent:
             "输出结构固定：{\"audit_id\":\"...\",\"contract_id\":\"...\",\"summary\":\"...\",\"issues\":[...],\"questions\":[...],\"risk_rating\":\"LOW|MEDIUM|HIGH\"}",
             "issues/questions 必须是字符串数组，可以为空数组。",
             "summary 必须是简明中文段落，优先解释 transfers/触发条件/对我方资金与仓位影响。",
+            "9. funding_evidence 是账户系统的只读资金核验（可用现金、已知支出、缺口、未知义务、无锁资模型）。若存在资金缺口、现金需求 unknown、未知债务/担保或报告不可用，必须在 summary、issues、questions 中明确说明；不得把未知义务或未知支出当作 0，也不得把挂单意向当作已冻结资金。",
+            "10. 存在 shortfall 时 risk_rating 必须为 HIGH；存在 unknown、已知支出但未建模义务或无锁资模型时，不得低于 funding_evidence.risk_floor。",
             "禁止输出非JSON内容。",
         )
         system_str = "\n".join(system)
@@ -443,6 +544,7 @@ class ContractAgent:
             f"actor_id: {actor_id}\n"
             f"contract_id: {contract_id}\n"
             f"contract_snapshot_json: {json.dumps(contract_snapshot or {}, ensure_ascii=False)}\n"
+            f"funding_evidence_json: {json.dumps(funding.to_evidence() if funding is not None else {}, ensure_ascii=False)}\n"
         )
 
         try:
