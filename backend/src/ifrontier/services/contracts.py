@@ -98,6 +98,8 @@ class ContractService:
             if not nid or nid in seen:
                 continue
             seen.add(nid)
+            if self._is_system_actor(nid):
+                continue
             try:
                 self._get_victory_service().update_player_settlement(nid)
             except Exception as exc:

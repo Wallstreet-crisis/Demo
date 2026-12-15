@@ -86,6 +86,13 @@ class ContractRecord:
         except json.JSONDecodeError:
             return {}
 
+    @property
+    def settled_at(self) -> Optional[str]:
+        """Settlement time is the last status transition while SETTLED."""
+        if str(self.status or "").upper() == "SETTLED":
+            return self.status_changed_at
+        return None
+
 
 @dataclass
 class ProposalRecord:
@@ -110,7 +117,6 @@ class ProposalRecord:
             return json.loads(self.approvals_json) if self.approvals_json else []
         except json.JSONDecodeError:
             return []
-
 
 def init_contracts_schema() -> None:
     conn = get_connection()
