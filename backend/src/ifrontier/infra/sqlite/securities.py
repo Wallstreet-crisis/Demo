@@ -146,6 +146,12 @@ def set_status(*, symbol: str, status: str) -> None:
     if st not in {"TRADABLE", "HALTED"}:
         raise ValueError("invalid status")
 
+    # An exited issuer is permanently halted.  Raise before UPDATE so API
+    # callers cannot observe a silent trigger correction as success.
+    from ifrontier.infra.sqlite.companies import assert_issuer_not_exited
+
+    assert_issuer_not_exited(sym)
+
     conn = get_connection()
     with conn:
         cur = conn.execute("UPDATE securities SET status = ? WHERE symbol = ?", (st, sym))

@@ -15,7 +15,7 @@ if str(SRC) not in sys.path:
 
 from ifrontier.infra.sqlite import companies, db
 from ifrontier.infra.sqlite.companies import current_company, init_company_schema, record_state
-from ifrontier.infra.sqlite.securities import get_security, upsert_security
+from ifrontier.infra.sqlite.securities import get_security, set_status, upsert_security
 from ifrontier.services.scenario_rules import evaluate_scenario_card
 
 NOW = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
@@ -144,6 +144,16 @@ def test_retry_is_idempotent(isolated_db):
     assert company["state"] == "RESTRUCTURING"
     assert company["seq"] == seq_before
     assert _count_history() == 2
+
+
+def test_exited_issuer_status_update_raises_instead_of_silent_correction(isolated_db):
+    assert _call("AAA", "EXITED", "evt-exit-status") is True
+
+    with pytest.raises(ValueError):
+        set_status(symbol="AAA", status="TRADABLE")
+
+    assert get_security("AAA").status == "HALTED"
+    assert current_company("AAA")["state"] == "EXITED"
 
 
 def test_conflicting_events_are_rejected(isolated_db):
