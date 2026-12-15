@@ -243,21 +243,63 @@ def get_contract_as_dict(contract_id: str) -> Optional[Dict[str, Any]]:
     return dict(row)
 
 
+def _identity_variants(identity: Optional[str]) -> set[str]:
+    """Return the canonical exact identities for a player reference.
+
+    Player accounts are stored as ``user:<name>`` while some legacy writers use
+    the raw short name.  Map between the two conventions *exactly*; never use
+    substring matching (``'user:ali'`` must not match ``'user:alice'``).
+    """
+    ident = str(identity or "").strip().lower()
+    if not ident:
+        return set()
+    variants = {ident}
+    if ident.startswith("user:"):
+        plain = ident[len("user:") :]
+        if plain:
+            variants.add(plain)
+    else:
+        variants.add(f"user:{ident}")
+    return variants
+
+
+def _exact_actor_clause(identities: set[str]) -> tuple[str, List[str]]:
+    """Build an SQL predicate for contracts related to one exact identity set."""
+    ordered = sorted(identities)
+    placeholders = ",".join("?" for _ in ordered)
+    clause = (
+        f"(creator_id IN ({placeholders})"
+        f" OR (json_valid(parties_json) AND EXISTS ("
+        f"SELECT 1 FROM json_each(contracts.parties_json) "
+        f"WHERE lower(CAST(value AS TEXT)) IN ({placeholders})))"
+        f" OR (json_valid(required_signers_json) AND EXISTS ("
+        f"SELECT 1 FROM json_each(contracts.required_signers_json) "
+        f"WHERE lower(CAST(value AS TEXT)) IN ({placeholders})))"
+        f" OR (json_valid(invited_parties_json) AND EXISTS ("
+        f"SELECT 1 FROM json_each(contracts.invited_parties_json) "
+        f"WHERE lower(CAST(value AS TEXT)) IN ({placeholders})))"
+        f" OR (json_valid(signed_parties_json) AND EXISTS ("
+        f"SELECT 1 FROM json_each(contracts.signed_parties_json) "
+        f"WHERE lower(CAST(value AS TEXT)) IN ({placeholders}))))"
+    )
+    return clause, ordered * 5
+
+
 def list_contracts_for_player(player_id: str, limit: int = 50) -> List[ContractRecord]:
     conn = get_connection()
-    # 同时检索参与者、被邀请者和创建者，使用更稳健的模糊匹配
-    pid = str(player_id).lower()
-    pattern = f'%{pid}%'
+    identities = _identity_variants(player_id)
+    if not identities:
+        return []
+    clause, params = _exact_actor_clause(identities)
     rows = conn.execute(
-        """
+        f"""
         SELECT * FROM contracts
-        WHERE parties_json LIKE ? OR invited_parties_json LIKE ? OR creator_id = ? OR creator_id LIKE ?
+        WHERE {clause}
         ORDER BY created_at DESC
         LIMIT ?
         """,
-        (pattern, pattern, pid, pattern, limit),
+        (*params, int(limit)),
     ).fetchall()
-    # ... 后续转换代码保持不变
 
     return [
         ContractRecord(
@@ -531,37 +573,22 @@ def list_contracts_by_actor(
 ) -> List[Dict[str, Any]]:
     """根据 actor_id 查询合约列表，用于 API 端点"""
     conn = get_connection()
-    
-    # 构建查询条件
-    conditions = []
-    params = []
-    
-    if actor_id is not None:
-        aid = str(actor_id).lower()
-        pattern = f'%{aid}%'
-        conditions.append("(parties_json LIKE ? OR invited_parties_json LIKE ? OR creator_id = ? OR creator_id LIKE ?)")
-        params.extend([pattern, pattern, aid, pattern])
-    
-    if actor_id_plain is not None:
-        aidp = str(actor_id_plain).lower()
-        pattern = f'%{aidp}%'
-        conditions.append("(parties_json LIKE ? OR invited_parties_json LIKE ? OR creator_id = ? OR creator_id LIKE ?)")
-        params.extend([pattern, pattern, aidp, pattern])
 
-    if creator_id is not None:
-        cid = str(creator_id).lower()
-        pattern = f'%{cid}%'
-        conditions.append("(creator_id = ? OR creator_id LIKE ?)")
-        params.extend([cid, pattern])
-    
-    where_clause = " OR ".join(conditions) if conditions else "1=1"
-    
+    # 只接受明确的精确主体；缺省/空值不能退化成“列出全部合约”。
+    identities: set[str] = set()
+    for value in (actor_id, actor_id_plain, creator_id):
+        identities |= _identity_variants(value)
+    if not identities:
+        return []
+
+    where_clause, params = _exact_actor_clause(identities)
+
     if status is not None:
         where_clause = f"({where_clause}) AND status = ?"
         params.append(status.upper())
-    
+
     params.append(limit)
-    
+
     rows = conn.execute(
         f"""
         SELECT contract_id, title, kind, status, created_at, creator_id,

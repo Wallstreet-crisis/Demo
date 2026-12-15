@@ -197,6 +197,42 @@ class ContractService:
         actor_norm = self._normalize_account_id(actor_id)
         return actor_norm in self._SYSTEM_ACTORS or actor_norm.startswith("system:")
 
+    @classmethod
+    def _restricted_account_status(cls, actor_id: str) -> str | None:
+        """Resolve the real account behind an actor reference and report a read-only status.
+
+        Short ids (``alice``), prefixed ids (``user:alice``), upper case and
+        surrounding whitespace all map to the same account.  Missing accounts
+        are not restricted here so legacy tests/callers that only use actor
+        strings keep working; the HTTP and facade layers already reject
+        unknown requesters when they need an account.
+        """
+        ident = cls._normalize_account_id(actor_id)
+        if not ident:
+            return None
+        candidates = [ident]
+        if ident.startswith("user:"):
+            candidates.append(ident[len("user:") :])
+        else:
+            candidates.insert(0, f"user:{ident}")
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                snap = get_snapshot(candidate)
+            except ValueError:
+                continue
+            status = str(getattr(snap, "status", "ACTIVE") or "ACTIVE").upper()
+            return status if status in {"BANKRUPT", "SPECTATOR"} else None
+        return None
+
+    def _assert_actor_may_initiate(self, actor_id: str, *, action: str) -> None:
+        status = self._restricted_account_status(actor_id)
+        if status:
+            raise ValueError(
+                f"PLAYER_{status}: read-only account cannot {action}; existing obligations still settle"
+            )
+
     def _assert_trigger_authorized(self, contract: ContractRecord, *, actor_id: str, action: str) -> None:
         policy = self._normalize_trigger_policy_from_record(contract)
         action_key = str(action or "").strip().lower()
@@ -430,6 +466,7 @@ class ContractService:
         required_signers = [str(s).lower() for s in (required_signers or [])]
         invited = [str(i).lower() for i in (invited_parties or [])]
         aid = str(actor_id).lower()
+        self._assert_actor_may_initiate(actor_id, action="create a contract")
 
         sqlite_create_contract(
             contract_id=contract_id,
@@ -470,6 +507,7 @@ class ContractService:
         contracts: List[Dict[str, Any]],
     ) -> List[str]:
         now = datetime.now(timezone.utc)
+        self._assert_actor_may_initiate(actor_id, action="create a contract")
 
         specs: List[Dict[str, Any]] = []
         for c in contracts:
@@ -548,7 +586,21 @@ class ContractService:
     def join_contract(self, *, contract_id: str, joiner: str) -> None:
         now = datetime.now(timezone.utc)
 
-        ok = sqlite_join_contract(contract_id, str(joiner).lower())
+        joiner_norm = str(joiner or "").strip().lower()
+        contract = sqlite_get_contract(contract_id)
+        if contract is None:
+            raise ValueError("contract not found or not joinable")
+        if contract.status in {"SETTLED", "DEFAULTED", "TERMINATED", "FAILED", "SUSPENDED"}:
+            raise ValueError("contract is no longer joinable")
+        already_party = joiner_norm in {str(p).strip().lower() for p in (contract.parties or [])}
+        invited = {str(p).strip().lower() for p in (contract.invited_parties or [])}
+        mode = str(contract.participation_mode or "ALL_SIGNERS").upper()
+        if not already_party:
+            if joiner_norm not in invited and not (mode == "OPT_IN" and not invited):
+                raise ValueError("joiner is not invited to this contract")
+            self._assert_actor_may_initiate(joiner, action="join a contract")
+
+        ok = sqlite_join_contract(contract_id, joiner_norm)
         if not ok:
             raise ValueError("contract not found or not joinable")
 
@@ -575,12 +627,15 @@ class ContractService:
         contract = sqlite_get_contract(contract_id)
         if contract is None:
             raise ValueError("contract not found")
+        if str(proposer).strip().lower() not in {str(p).strip().lower() for p in (contract.parties or [])}:
+            raise ValueError("only contract parties can create proposals")
+        self._assert_actor_may_initiate(proposer, action="create a proposal")
 
         sqlite_create_proposal(
             proposal_id=proposal_id,
             contract_id=contract_id,
             proposal_type=proposal_type.upper(),
-            proposer=str(proposer).lower(),
+            proposer=str(proposer).strip().lower(),
             details=details,
         )
 
@@ -617,8 +672,12 @@ class ContractService:
         contract = sqlite_get_contract(contract_id)
         if contract is None:
             raise ValueError("contract not found")
+        approver_norm = str(approver or "").strip().lower()
+        if approver_norm not in {str(p).strip().lower() for p in (contract.parties or [])}:
+            raise ValueError("only contract parties can approve proposals")
+        self._assert_actor_may_initiate(approver, action="approve a proposal")
 
-        updated_proposal = sqlite_add_proposal_approval(proposal_id, str(approver).lower())
+        updated_proposal = sqlite_add_proposal_approval(proposal_id, approver_norm)
         if updated_proposal is None:
             raise ValueError("proposal not found")
 
@@ -675,6 +734,16 @@ class ContractService:
         if contract.status not in ("DRAFT", "SIGNED"):
             raise ValueError("contract not in signable state")
 
+        eligible = {
+            str(p).strip().lower()
+            for p in list(contract.parties or [])
+            + list(contract.required_signers or [])
+            + list(contract.invited_parties or [])
+        }
+        if signer not in eligible:
+            raise ValueError("signer is not a party or invited signer of this contract")
+        self._assert_actor_may_initiate(signer, action="sign a contract")
+
         ok = sqlite_sign_contract(contract_id, signer)
         if not ok:
             raise ValueError("contract not found or not signable")
@@ -706,6 +775,7 @@ class ContractService:
         if contract is None or contract.status != "SIGNED":
             raise ValueError("contract not found or not signed")
         self._assert_trigger_authorized(contract, actor_id=actor_id, action="activate")
+        self._assert_actor_may_initiate(actor_id, action="activate a contract")
 
         sqlite_update_contract_status(contract_id, "ACTIVE")
 

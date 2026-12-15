@@ -21,7 +21,7 @@ from ifrontier.domain.events.types import EventType
 _log = get_logger(__name__)
 from ifrontier.infra.sqlite.db import transaction
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
-from ifrontier.infra.sqlite.ledger import apply_trade_executed
+from ifrontier.infra.sqlite.ledger import apply_trade_executed, get_snapshot
 from ifrontier.infra.sqlite.market import record_trade
 from ifrontier.infra.sqlite.orders import (
     fetch_best_opposite_orders,
@@ -34,6 +34,32 @@ from ifrontier.services.market_session import assert_market_accepts_orders
 
 
 _event_store = SqliteEventStore()
+
+
+def _resolve_trading_account(account_id: str) -> str:
+    """Resolve the real account (short id / ``user:`` prefix) and reject read-only status.
+
+    A new order is a new instruction.  Players who are BANKRUPT or SPECTATOR may
+    keep reading history and their already-signed obligations still settle, but
+    they must not place new bids or market orders through any entry point.
+    """
+    raw = str(account_id or "").strip().lower()
+    if not raw:
+        raise ValueError("account_id is required")
+    candidates = [raw] if raw.startswith("user:") else [f"user:{raw}", raw]
+    snap = None
+    for candidate in candidates:
+        try:
+            snap = get_snapshot(candidate)
+            break
+        except ValueError:
+            continue
+    if snap is None:
+        raise ValueError(f"account {raw} does not exist")
+    status = str(getattr(snap, "status", "ACTIVE") or "ACTIVE").upper()
+    if status in {"BANKRUPT", "SPECTATOR"}:
+        raise ValueError(f"PLAYER_{status}: read-only account cannot submit new orders")
+    return str(snap.account_id)
 
 
 @dataclass
@@ -53,6 +79,8 @@ def submit_limit_order(
 
     返回值：order_id 与产生的成交事件列表。
     """
+    account_id = _resolve_trading_account(account_id)
+
     cfg = load_game_time_config_from_env()
     assert_market_accepts_orders(cfg=cfg)
 
@@ -163,6 +191,7 @@ def submit_market_order(
     市价单不进入订单簿，仅按价格优先/时间优先吃对手盘。
     成交价采用对手单价格。
     """
+    account_id = _resolve_trading_account(account_id)
 
     cfg = load_game_time_config_from_env()
     assert_market_accepts_orders(cfg=cfg)
