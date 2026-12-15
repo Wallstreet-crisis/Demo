@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 from uuid import uuid4
 
 from ifrontier.domain.contracts.models import ContractStatus, ParticipationMode
@@ -38,6 +39,7 @@ from ifrontier.infra.sqlite.contracts import (
 )
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite.ledger import ContractTransfer, apply_contract_transfers, get_snapshot
+from ifrontier.infra.sqlite.db import get_connection, is_transaction_active, savepoint, transaction
 from ifrontier.core.logger import get_logger
 from ifrontier.services.victory import VictoryService
 from ifrontier.services.contract_rules import eval_condition, parse_transfers, should_run
@@ -698,77 +700,110 @@ class ContractService:
         )
         self._event_store.append(EventEnvelopeJson.from_envelope(env))
 
-    def settle_contract(self, *, contract_id: str, actor_id: str) -> None:
-        now = datetime.now(timezone.utc)
+    @contextmanager
+    def _atomic_contract_mutation(self) -> Iterator[Any]:
+        """在独立事务或现有外层事务的 savepoint 中执行合约变更。"""
+        if is_transaction_active():
+            conn = get_connection()
+            with savepoint(conn):
+                yield conn
+        else:
+            with transaction() as conn:
+                yield conn
 
-        contract = sqlite_get_contract(contract_id)
-        if contract is None:
-            raise ValueError("contract not found")
-        self._assert_trigger_authorized(contract, actor_id=actor_id, action="settle")
-
-        status = contract.status
-        if status == ContractStatus.SETTLED.value:
-            return
-        if status == ContractStatus.DEFAULTED.value:
-            raise ValueError("contract defaulted")
-        if status != ContractStatus.ACTIVE.value:
-            raise ValueError("contract not active")
-
-        terms_json = contract.terms_json
-        try:
-            terms = json.loads(terms_json)
-        except json.JSONDecodeError as exc:
-            raise ValueError("invalid contract terms") from exc
-
-        transfers_raw = terms.get("transfers")
-        if not isinstance(transfers_raw, list) or not transfers_raw:
-            raise ValueError("contract transfers missing")
-
-        transfers = parse_transfers(transfers_raw)
-
-        default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
-        scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
-            transfers=transfers,
-            default_policy=default_policy if isinstance(default_policy, dict) else None,
+    @staticmethod
+    def _acquire_contract_write_lock(contract_id: str) -> None:
+        """事务内第一条语句先争取写锁，确保后续读取到最新已提交状态。"""
+        conn = get_connection()
+        conn.execute(
+            "UPDATE contracts SET updated_at = updated_at WHERE contract_id = ? AND status = ?",
+            (contract_id, ContractStatus.ACTIVE.value),
         )
 
-        settlement_event_id = str(uuid4())
-        if scaled:
-            apply_contract_transfers(transfers=scaled, event_id=settlement_event_id)
+    def settle_contract(self, *, contract_id: str, actor_id: str) -> None:
+        now = datetime.now(timezone.utc)
+        affected_accounts: List[str] = [actor_id]
 
-        affected_accounts = [actor_id]
-        for t in scaled:
-            affected_accounts.append(t.from_account_id)
-            affected_accounts.append(t.to_account_id)
-        self._refresh_settlement_for_accounts(affected_accounts)
+        with self._atomic_contract_mutation():
+            # 先拿写锁再读取，避免并发事务基于旧快照重复执行资金划转。
+            self._acquire_contract_write_lock(contract_id)
 
-        new_status = ContractStatus.SETTLED.value if fill_ratio >= 1.0 - 1e-9 else ContractStatus.DEFAULTED.value
-        sqlite_update_contract_status(contract_id, new_status)
+            contract = sqlite_get_contract(contract_id)
+            if contract is None:
+                raise ValueError("contract not found")
+            self._assert_trigger_authorized(contract, actor_id=actor_id, action="settle")
 
-        if new_status == ContractStatus.DEFAULTED.value:
-            payload = ContractDefaultedPayload(
+            status = contract.status
+            if status == ContractStatus.SETTLED.value:
+                return
+            if status == ContractStatus.DEFAULTED.value:
+                raise ValueError("contract defaulted")
+            if status != ContractStatus.ACTIVE.value:
+                raise ValueError("contract not active")
+
+            terms_json = contract.terms_json
+            try:
+                terms = json.loads(terms_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid contract terms") from exc
+
+            transfers_raw = terms.get("transfers")
+            if not isinstance(transfers_raw, list) or not transfers_raw:
+                raise ValueError("contract transfers missing")
+
+            transfers = parse_transfers(transfers_raw)
+
+            default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
+            scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
+                transfers=transfers,
+                default_policy=default_policy if isinstance(default_policy, dict) else None,
+            )
+
+            settlement_event_id = str(uuid4())
+            if scaled:
+                apply_contract_transfers(transfers=scaled, event_id=settlement_event_id)
+
+            for t in scaled:
+                affected_accounts.append(t.from_account_id)
+                affected_accounts.append(t.to_account_id)
+
+            new_status = (
+                ContractStatus.SETTLED.value
+                if fill_ratio >= 1.0 - 1e-9
+                else ContractStatus.DEFAULTED.value
+            )
+            sqlite_update_contract_status(contract_id, new_status)
+
+            if new_status == ContractStatus.DEFAULTED.value:
+                payload = ContractDefaultedPayload(
+                    contract_id=contract_id,
+                    settlement_event_id=settlement_event_id,
+                    fill_ratio=float(fill_ratio),
+                    shortfall_by_from=shortfall_by_from,
+                    defaulted_at=now,
+                )
+                env = EventEnvelope[ContractDefaultedPayload](
+                    event_type=EventType.CONTRACT_DEFAULTED,
+                    correlation_id=uuid4(),
+                    actor=EventActor(user_id=actor_id),
+                    payload=payload,
+                )
+                self._event_store.append(EventEnvelopeJson.from_envelope(env))
+
+            payload = ContractSettledPayload(
                 contract_id=contract_id,
                 settlement_event_id=settlement_event_id,
-                fill_ratio=float(fill_ratio),
-                shortfall_by_from=shortfall_by_from,
-                defaulted_at=now,
+                settled_at=now,
             )
-            env = EventEnvelope[ContractDefaultedPayload](
-                event_type=EventType.CONTRACT_DEFAULTED,
+            env = EventEnvelope[ContractSettledPayload](
+                event_type=EventType.CONTRACT_SETTLED,
                 correlation_id=uuid4(),
                 actor=EventActor(user_id=actor_id),
                 payload=payload,
             )
             self._event_store.append(EventEnvelopeJson.from_envelope(env))
 
-        payload = ContractSettledPayload(contract_id=contract_id, settlement_event_id=settlement_event_id, settled_at=now)
-        env = EventEnvelope[ContractSettledPayload](
-            event_type=EventType.CONTRACT_SETTLED,
-            correlation_id=uuid4(),
-            actor=EventActor(user_id=actor_id),
-            payload=payload,
-        )
-        self._event_store.append(EventEnvelopeJson.from_envelope(env))
+        self._refresh_settlement_for_accounts(affected_accounts)
 
     def run_rules(self, *, contract_id: str, actor_id: str) -> None:
         now = datetime.now(timezone.utc)
