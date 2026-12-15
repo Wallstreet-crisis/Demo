@@ -285,7 +285,10 @@ export const Api = {
   newsPropagateQuote: (req: NewsPropagateQuoteRequest) =>
     api.post<NewsPropagateQuoteResponse>('/news/propagate/quote', req, roomRequest),
   newsInbox: (player_id: string, limit = 50) => getWithBootstrapCache<NewsInboxResponse>(`newsInbox:${String(player_id).toLowerCase()}:${limit}`, 5000, () => api.get<NewsInboxResponse>(`/news/inbox/${encodeURIComponent(player_id)}`, { limit }, roomRequest)),
-  newsPublicFeed: (limit = 20) => getWithBootstrapCache<NewsFeedResponse>(`newsPublicFeed:${limit}`, 5000, () => api.get<NewsFeedResponse>('/news/public/feed', { limit }, roomRequest)),
+  newsPublicFeed: (limit = 20, fresh = false) => {
+    const load = () => api.get<NewsFeedResponse>('/news/public/feed', { limit }, roomRequest)
+    return fresh ? load() : getWithBootstrapCache(`newsPublicFeed:${limit}`, 5000, load)
+  },
   newsBroadcast: (req: NewsBroadcastRequest) => api.post<NewsBroadcastResponse>('/news/broadcast', req, roomRequest),
   newsChainStart: (req: NewsChainStartRequest) => api.post<NewsChainStartResponse>('/news/chains/start', req, roomRequest),
   newsTick: (req: NewsTickRequest) => api.post<NewsTickResponse>('/news/tick', req, roomRequest),

@@ -8,7 +8,7 @@ import ChatWidget from '../components/ChatWidget'
 import AccountWidget from '../components/AccountWidget'
 import ContractsWidget from '../components/ContractsWidget'
 import NewsBroadcastWidget from '../components/NewsBroadcastWidget'
-import { Api, WsClient, type NewsFeedItem } from '../api'
+import { Api, type NewsFeedItem } from '../api'
 import { useAppSession } from '../app/context'
 
 export default function DashboardPage() {
@@ -104,21 +104,7 @@ export default function DashboardPage() {
     return () => window.removeEventListener('resize', handleResize)
   }, [])
 
-  // Subscribe to news for auto-popup
-  useEffect(() => {
-    const ws = new WsClient()
-    ws.connect('events', (data: unknown) => {
-      const ev = data as { event_type: string; payload: NewsFeedItem };
-      if (ev?.event_type === 'news.variant_emitted' || ev?.event_type === 'news.broadcasted') {
-        const item = ev.payload;
-        // If it's a major event or has an image, show popup
-        if (item && (item.kind === 'MAJOR_EVENT' || item.kind === 'WORLD_EVENT' || item.image_uri)) {
-          setActivePopupNews(item)
-        }
-      }
-    })
-    return () => ws.close()
-  }, [roomId])
+  useEffect(() => { setActivePopupNews(null) }, [roomId])
 
   const renderWidget = <P extends { isFocused?: boolean }>(
     id: string, 

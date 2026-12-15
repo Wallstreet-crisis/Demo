@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Api, type NewsFeedItem, WsClient } from '../api'
+import { useAppSession } from '../app/context'
 import CyberWidget from './CyberWidget'
 import { 
   Building2, 
@@ -50,40 +51,58 @@ export default function NewsBroadcastWidget({ isFocused, onShowNews }: { isFocus
   const [feed, setFeed] = useState<NewsFeedItem[]>([])
   const [currentIndex, setCurrentItemIndex] = useState(0)
   const [isGlitching, setIsGlitching] = useState(false)
-  const ws = useMemo(() => new WsClient({ baseUrl: import.meta.env.VITE_API_BASE_URL }), [])
+  const { roomId } = useAppSession()
 
   const getNewsItemKey = (item: NewsFeedItem, index: number) => {
     return item.variant_id || item.card_id || `${item.kind}-${item.created_at}-${index}`
   }
 
-  const refreshFeed = async () => {
-    try {
-      const r = await Api.newsPublicFeed(10)
-      setFeed(r.items)
-    } catch (e) {
-      console.error('Failed to fetch public news feed', e)
-    }
-  }
-
   useEffect(() => {
+    const ws = new WsClient({ baseUrl: import.meta.env.VITE_API_BASE_URL })
     let mounted = true
-    const init = async () => {
-      if (mounted) await refreshFeed()
+    let revision = 0
+    let lastPopup = ''
+    let reconnecting = false
+    setFeed([])
+    setCurrentItemIndex(0)
+
+    const refresh = async (variantId?: string, fresh = true) => {
+      const request = ++revision
+      try {
+        const { items } = await Api.newsPublicFeed(10, fresh)
+        if (!mounted || request !== revision) return
+        setFeed(items)
+        setCurrentItemIndex(0)
+        // Socket messages are notifications only. Resolve content from the public feed.
+        const item = variantId && items.find(row => row.variant_id === variantId)
+        if (item && variantId !== lastPopup &&
+            (item.kind === 'MAJOR_EVENT' || item.kind === 'WORLD_EVENT' || item.image_uri)) {
+          lastPopup = variantId
+          onShowNews?.(item)
+        }
+      } catch (error) {
+        console.error('Failed to fetch public news feed', error)
+      }
     }
-    init()
-    
-    ws.connect('events', (payload: unknown) => {
-      const ev = payload as { event_type?: string }
-      if (ev?.event_type?.startsWith('news.')) {
-        refreshFeed()
+
+    void refresh(undefined, false)
+    ws.connect('events', (data: unknown) => {
+      const event = data as { event_type?: string; payload?: { variant_id?: string } }
+      if (event?.event_type === 'news.broadcasted' || event?.event_type === 'EventType.NEWS_BROADCASTED') {
+        void refresh(event.payload?.variant_id)
+      }
+    }, status => {
+      if (status === 'disconnected') reconnecting = true
+      if (status === 'connected' && reconnecting) {
+        reconnecting = false
+        void refresh()
       }
     })
     return () => {
       mounted = false
       ws.close()
     }
-  }, [ws])
-
+  }, [roomId, onShowNews])
   // Simple auto-cycling for the broadcast effect
   useEffect(() => {
     if (feed.length === 0) return
