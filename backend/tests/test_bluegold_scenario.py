@@ -1,9 +1,13 @@
 """Blue-gold fixed-seed scenario at the service layer (branch B: backup slot survives).
 
 All amounts are credits, 1 unit in the paper scenario = 10,000 credits.
-The fixture keeps project funds in dedicated accounts so the global bankruptcy
-threshold is never involved. Shipping-slot credentials are not modelled yet;
-this test only covers the money and contract path that exists today.
+The fixture keeps project funds in dedicated accounts and gives each role a
+separate, small personal account that signs contracts but is never part of the
+project money flow.  The current model cannot represent a project account
+separately from a player account: after closing the project accounts fall below
+the global bankruptcy threshold, so treating them as the signer identity would
+freeze the project.  Shipping-slot credentials are not modelled yet; this test
+only covers the money and contract path that exists today.
 """
 from __future__ import annotations
 
@@ -44,6 +48,23 @@ INITIAL = {
 }
 PROJECT_ACCOUNTS = (BLUEGOLD, BANK, LOGISTICS, BROKER)
 
+# Contract signer identities (personal accounts, outside the project budget).
+BLUEGOLD_ACTOR = "user:bluegold"
+BANK_ACTOR = "user:bank"
+LOGISTICS_ACTOR = "user:logistics"
+BROKER_ACTOR = "user:broker"
+SELLER_ACTOR = "user:seller"
+REPAYMENT_ACTOR = "user:repay"
+ACTOR_INITIAL = 10_000.0
+ACTORS = (
+    BLUEGOLD_ACTOR,
+    BANK_ACTOR,
+    LOGISTICS_ACTOR,
+    BROKER_ACTOR,
+    SELLER_ACTOR,
+    REPAYMENT_ACTOR,
+)
+
 
 @pytest.fixture
 def isolated_db(tmp_path, monkeypatch):
@@ -83,6 +104,8 @@ def isolated_db(tmp_path, monkeypatch):
     init_event_store_schema()
     for account_id, cash in INITIAL.items():
         create_account(account_id, owner_type="user", initial_cash=cash)
+    for actor_id in ACTORS:
+        create_account(actor_id, owner_type="user", initial_cash=ACTOR_INITIAL)
     try:
         yield room
     finally:
@@ -181,13 +204,19 @@ def _closing_contract(service: ContractService, *, title: str = "bluegold closin
         kind="RULES",
         title=title,
         terms=terms,
-        parties=[BLUEGOLD, BANK, LOGISTICS, BROKER, SELLER],
-        required_signers=[BLUEGOLD, BANK, LOGISTICS, BROKER, SELLER],
-        actor_id=BANK,
+        parties=[BLUEGOLD_ACTOR, BANK_ACTOR, LOGISTICS_ACTOR, BROKER_ACTOR, SELLER_ACTOR],
+        required_signers=[
+            BLUEGOLD_ACTOR,
+            BANK_ACTOR,
+            LOGISTICS_ACTOR,
+            BROKER_ACTOR,
+            SELLER_ACTOR,
+        ],
+        actor_id=BANK_ACTOR,
     )
-    for signer in (BLUEGOLD, BANK, LOGISTICS, BROKER, SELLER):
+    for signer in (BLUEGOLD_ACTOR, BANK_ACTOR, LOGISTICS_ACTOR, BROKER_ACTOR, SELLER_ACTOR):
         service.sign_contract(contract_id=contract_id, signer=signer)
-    service.activate_contract(contract_id=contract_id, actor_id=BANK)
+    service.activate_contract(contract_id=contract_id, actor_id=BANK_ACTOR)
     return contract_id
 
 
@@ -236,13 +265,13 @@ def _repayment_contract(service: ContractService) -> str:
         kind="RULES",
         title="bluegold next-day repayment",
         terms=terms,
-        parties=[REPAYMENT, BLUEGOLD, BANK],
-        required_signers=[REPAYMENT, BLUEGOLD, BANK],
-        actor_id=BANK,
+        parties=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR],
+        required_signers=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR],
+        actor_id=BANK_ACTOR,
     )
-    for signer in (REPAYMENT, BLUEGOLD, BANK):
+    for signer in (REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR):
         service.sign_contract(contract_id=contract_id, signer=signer)
-    service.activate_contract(contract_id=contract_id, actor_id=BANK)
+    service.activate_contract(contract_id=contract_id, actor_id=BANK_ACTOR)
     return contract_id
 
 
@@ -250,7 +279,7 @@ def test_bluegold_branch_b_fixed_seed_money_flow(isolated_db: str) -> None:
     service = _service()
     closing = _closing_contract(service)
 
-    service.run_rules(contract_id=closing, actor_id=BANK)
+    service.run_rules(contract_id=closing, actor_id=BANK_ACTOR)
 
     assert _cash(BLUEGOLD) == pytest.approx(0.0)
     assert _cash(BANK) == pytest.approx(10_000.0)
@@ -263,12 +292,12 @@ def test_bluegold_branch_b_fixed_seed_money_flow(isolated_db: str) -> None:
     assert get_contract(closing).rule_state["r_settle"]["runs"] == 1
 
     # A retried / concurrent trigger cannot deliver or pay twice.
-    service.run_rules(contract_id=closing, actor_id=BANK)
+    service.run_rules(contract_id=closing, actor_id=BANK_ACTOR)
     assert _project_sum() == pytest.approx(140_000.0)
     assert _cash(SELLER) == pytest.approx(800_000.0)
 
     repayment = _repayment_contract(service)
-    service.run_rules(contract_id=repayment, actor_id=BANK)
+    service.run_rules(contract_id=repayment, actor_id=BANK_ACTOR)
 
     assert _cash(BLUEGOLD) == pytest.approx(680_000.0)
     assert _cash(BANK) == pytest.approx(210_000.0)
@@ -306,7 +335,7 @@ def test_bluegold_insufficient_funds_leave_no_ghost_loan(isolated_db: str) -> No
     service = _service()
     closing = _closing_contract(service)
 
-    service.run_rules(contract_id=closing, actor_id=BANK)
+    service.run_rules(contract_id=closing, actor_id=BANK_ACTOR)
 
     assert _cash(BLUEGOLD) == pytest.approx(500_000.0)
     assert _cash(BANK) == pytest.approx(220_000.0)
@@ -345,14 +374,14 @@ def test_bluegold_half_signed_contract_cannot_execute(isolated_db: str) -> None:
         kind="RULES",
         title="half signed",
         terms=terms,
-        parties=[BANK, BLUEGOLD],
-        required_signers=[BANK, BLUEGOLD],
-        actor_id=BANK,
+        parties=[BANK_ACTOR, BLUEGOLD_ACTOR],
+        required_signers=[BANK_ACTOR, BLUEGOLD_ACTOR],
+        actor_id=BANK_ACTOR,
     )
-    service.sign_contract(contract_id=contract_id, signer=BANK)
+    service.sign_contract(contract_id=contract_id, signer=BANK_ACTOR)
 
     with pytest.raises(ValueError, match="not active"):
-        service.run_rules(contract_id=contract_id, actor_id=BANK)
+        service.run_rules(contract_id=contract_id, actor_id=BANK_ACTOR)
 
     assert _cash(BANK) == pytest.approx(220_000.0)
     assert _cash(BLUEGOLD) == pytest.approx(620_000.0)
