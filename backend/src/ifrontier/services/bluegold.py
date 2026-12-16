@@ -31,6 +31,7 @@ already exited) are not implemented by this service.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -254,6 +255,13 @@ def slot_credential_id(seed: int) -> str:
 
 def slot_subject_id(seed: int) -> str:
     return f"voyage:bg:{int(seed)}:backup"
+
+
+def scenario_contract_id(seed: int, key: str) -> str:
+    """Stable business identity for a scenario step (survives crash/retry)."""
+    return str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"ifrontier:bluegold:{int(seed)}:{str(key)}")
+    )
 
 
 def _iso(value: datetime) -> str:
@@ -576,17 +584,31 @@ def info_contract_terms(*, seed: int) -> Dict[str, Any]:
     }
 
 
-def repayment_contract_terms() -> Dict[str, Any]:
+def repayment_contract_terms(*, funding_contract_id: str) -> Dict[str, Any]:
+    """Repay only after the loan/financing contract actually settled."""
     return {
-        "memo": "蓝金项目账户在收到次日经营回款后，向公民银行偿还 20 万；条件未成就时不产生付款。",
+        "memo": (
+            "蓝金项目账户在融资实际成立（融资合约 SETTLED）且收到次日经营回款后，"
+            "向公民银行偿还 20 万；融资未成立或回款未到时不产生付款。"
+        ),
         "rules": [
             {
                 "rule_id": "r_repay",
                 "schedule": {"type": "once"},
                 "condition": {
-                    "op": ">=",
-                    "left": {"var": f"cash:{PROJECT_ACCOUNTS['bluegold']}"},
-                    "right": NEXT_DAY_INFLOW,
+                    "op": "and",
+                    "args": [
+                        {
+                            "op": "==",
+                            "left": {"var": f"contract.status:{funding_contract_id}"},
+                            "right": "SETTLED",
+                        },
+                        {
+                            "op": ">=",
+                            "left": {"var": f"cash:{PROJECT_ACCOUNTS['bluegold']}"},
+                            "right": NEXT_DAY_INFLOW,
+                        },
+                    ],
                 },
                 "actions": {
                     "transfers": [
@@ -605,13 +627,112 @@ def repayment_contract_terms() -> Dict[str, Any]:
     }
 
 
-def closing_contract_terms(*, repayment_contract_id: str, credential_id: str) -> Dict[str, Any]:
+def independent_loan_terms() -> Dict[str, Any]:
+    """Ordinary independent loan: once disbursed, later purchase is unrelated."""
     return {
-        "memo": (
-            "一揽子交割：银行放款 18 万并代付运力费 2 万，物流让渡备用船期凭证，蓝金向卖方支付 80 万。"
-            "银行/物流/卖方已预签；蓝金须先使借款偿还合约生效并签署本合约。"
-            "权利失效或资金不足时本条规则整体违约，不发生半笔支付。"
-        ),
+        "memo": "公民银行向蓝金项目账户独立放款 18 万；放款后购买是否发生不影响借款本金义务。",
+        "rules": [
+            {
+                "rule_id": "r_loan",
+                "schedule": {"type": "once"},
+                "condition": True,
+                "actions": {
+                    "transfers": [
+                        {
+                            "from": PROJECT_ACCOUNTS["bank"],
+                            "to": PROJECT_ACCOUNTS["bluegold"],
+                            "asset_type": "CASH",
+                            "symbol": "CASH",
+                            "quantity": LOAN_PRINCIPAL,
+                        }
+                    ]
+                },
+            }
+        ],
+        "default_policy": _all_or_nothing(),
+    }
+
+
+def closing_contract_terms(
+    *,
+    repayment_contract_id: str,
+    credential_id: str,
+    financing_mode: str = "entrusted",
+) -> Dict[str, Any]:
+    mode = str(financing_mode or "entrusted").strip().lower()
+    if mode == "entrusted":
+        # Bank pays its 18 directly to the seller; the buyer pays the remaining
+        # 62 and transfers the right in the same all-or-nothing rule.  The
+        # financing obligation only exists if this complete closing settles.
+        closing_transfers = [
+            {
+                "from": PROJECT_ACCOUNTS["bank"],
+                "to": SELLER_ACCOUNT,
+                "asset_type": "CASH",
+                "symbol": "CASH",
+                "quantity": LOAN_PRINCIPAL,
+            },
+            {
+                "from": PROJECT_ACCOUNTS["bluegold"],
+                "to": SELLER_ACCOUNT,
+                "asset_type": "CASH",
+                "symbol": "CASH",
+                "quantity": SELLER_PRICE - LOAN_PRINCIPAL,
+            },
+            {
+                "from": PROJECT_ACCOUNTS["bank"],
+                "to": PROJECT_ACCOUNTS["logistics"],
+                "asset_type": "CASH",
+                "symbol": "CASH",
+                "quantity": SHIPPING_FEE,
+            },
+            {
+                "from": PROJECT_ACCOUNTS["logistics"],
+                "to": PROJECT_ACCOUNTS["bluegold"],
+                "asset_type": "RIGHT",
+                "symbol": credential_id,
+                "quantity": 1.0,
+            },
+        ]
+        memo = (
+            "受托支付一揽子交割：银行代付卖方 18 万并代付运力费 2 万，蓝金向卖方支付 62 万，"
+            "物流让渡备用船期凭证；同一规则原子执行，任一付款或权利不可用则整条不执行。"
+            "蓝金须先使借款偿还合约生效并签署本合约。"
+        )
+    elif mode == "independent":
+        # Independent loan was disbursed separately.  This purchase uses the
+        # buyer's own account and must not pretend the bank paid the seller.
+        closing_transfers = [
+            {
+                "from": PROJECT_ACCOUNTS["bluegold"],
+                "to": SELLER_ACCOUNT,
+                "asset_type": "CASH",
+                "symbol": "CASH",
+                "quantity": SELLER_PRICE,
+            },
+            {
+                "from": PROJECT_ACCOUNTS["bank"],
+                "to": PROJECT_ACCOUNTS["logistics"],
+                "asset_type": "CASH",
+                "symbol": "CASH",
+                "quantity": SHIPPING_FEE,
+            },
+            {
+                "from": PROJECT_ACCOUNTS["logistics"],
+                "to": PROJECT_ACCOUNTS["bluegold"],
+                "asset_type": "RIGHT",
+                "symbol": credential_id,
+                "quantity": 1.0,
+            },
+        ]
+        memo = (
+            "独立借款下的购买合约：蓝金以项目账户现金向卖方支付 80 万，银行代付运力费 2 万，"
+            "物流让渡备用船期凭证；借款已另行独立发放，购买失败不消除借款义务。"
+        )
+    else:
+        raise ValueError("financing_mode must be 'entrusted' or 'independent'")
+    return {
+        "memo": memo,
         "rules": [
             {
                 "rule_id": "r_close",
@@ -622,49 +743,7 @@ def closing_contract_terms(*, repayment_contract_id: str, credential_id: str) ->
                     "right": "ACTIVE",
                 },
                 "actions": {
-                    "transfers": [
-                        {
-                            "from": PROJECT_ACCOUNTS["bank"],
-                            "to": PROJECT_ACCOUNTS["bluegold"],
-                            "asset_type": "CASH",
-                            "symbol": "CASH",
-                            "quantity": LOAN_PRINCIPAL,
-                        },
-                        {
-                            "from": PROJECT_ACCOUNTS["bank"],
-                            "to": PROJECT_ACCOUNTS["logistics"],
-                            "asset_type": "CASH",
-                            "symbol": "CASH",
-                            "quantity": SHIPPING_FEE,
-                        },
-                        {
-                            "from": PROJECT_ACCOUNTS["logistics"],
-                            "to": PROJECT_ACCOUNTS["bluegold"],
-                            "asset_type": "RIGHT",
-                            "symbol": credential_id,
-                            "quantity": 1.0,
-                        },
-                    ]
-                },
-            },
-            {
-                "rule_id": "r_seller",
-                "schedule": {"type": "once"},
-                "condition": {
-                    "op": ">=",
-                    "left": {"var": f"cash:{PROJECT_ACCOUNTS['bluegold']}"},
-                    "right": SELLER_PRICE,
-                },
-                "actions": {
-                    "transfers": [
-                        {
-                            "from": PROJECT_ACCOUNTS["bluegold"],
-                            "to": SELLER_ACCOUNT,
-                            "asset_type": "CASH",
-                            "symbol": "CASH",
-                            "quantity": SELLER_PRICE,
-                        }
-                    ]
+                    "transfers": closing_transfers
                 },
             },
         ],
@@ -806,7 +885,13 @@ class BlueGoldScenarioService:
         state = self._load_state()
         if state is None:
             return {"scenario_id": None, "entries": []}
-        entries = [dict(entry) for entry in state.get("chronicle", []) if entry.get("public", True)]
+        # Public output is strict: legacy/unmarked entries are not silently
+        # promoted to public history.  Old records require explicit audit.
+        entries = [
+            dict(entry)
+            for entry in state.get("chronicle", [])
+            if entry.get("public") is True
+        ]
         return {"scenario_id": state.get("scenario_id"), "entries": entries}
 
     # -- setup helpers -----------------------------------------------------
@@ -845,18 +930,29 @@ class BlueGoldScenarioService:
         required_signers: List[str],
         creator: str,
         signers: Iterable[str],
+        contract_id: Optional[str] = None,
     ) -> str:
-        cid = self._contracts.create_contract(
-            kind="RULES",
-            title=title,
-            terms=terms,
-            parties=parties,
-            required_signers=required_signers,
-            actor_id=creator,
-            trigger_policy=_policy(),
-        )
+        cid = str(contract_id) if contract_id else str(uuid.uuid4())
+        existing = get_contract_record(cid)
+        if existing is None:
+            cid = self._contracts.create_contract(
+                kind="RULES",
+                title=title,
+                terms=terms,
+                parties=parties,
+                required_signers=required_signers,
+                actor_id=creator,
+                trigger_policy=_policy(),
+                contract_id=cid,
+            )
         for signer in signers:
-            self._contracts.sign_contract(contract_id=cid, signer=signer)
+            current = get_contract_record(cid)
+            if current is None:
+                raise ValueError(f"contract {cid} disappeared during creation")
+            if current.status not in {"DRAFT", "SIGNED"}:
+                break
+            if signer not in current.signed_parties:
+                self._contracts.sign_contract(contract_id=cid, signer=signer)
         return cid
 
     def _create_and_run_external(
@@ -869,6 +965,7 @@ class BlueGoldScenarioService:
         creator: str,
         signers: Iterable[str],
         runner: str,
+        contract_id: Optional[str] = None,
     ) -> str:
         cid = self._create_contract(
             title=title,
@@ -877,9 +974,18 @@ class BlueGoldScenarioService:
             required_signers=required_signers,
             creator=creator,
             signers=signers,
+            contract_id=contract_id,
         )
-        self._contracts.activate_contract(contract_id=cid, actor_id=runner)
-        self._contracts.run_rules(contract_id=cid, actor_id=runner)
+        record = get_contract_record(cid)
+        if record is None:
+            raise ValueError(f"external contract {cid} is missing")
+        if record.status in {"SETTLED", "DEFAULTED", "TERMINATED"}:
+            return cid
+        if record.status in {"DRAFT", "SIGNED"}:
+            self._contracts.activate_contract(contract_id=cid, actor_id=runner)
+            record = get_contract_record(cid)
+        if record is not None and record.status == "ACTIVE":
+            self._contracts.run_rules(contract_id=cid, actor_id=runner)
         return cid
 
     def _public_news(self, *, kind: str, text: str, actor_id: str, at: datetime, card_key: str, state: Dict[str, Any]) -> tuple[str, str]:
@@ -961,13 +1067,21 @@ class BlueGoldScenarioService:
         return variants
 
     @staticmethod
-    def _chronicle(entry_list: List[Dict[str, Any]], *, at: datetime, kind: str, text: str, **extra: Any) -> None:
+    def _chronicle(
+        entry_list: List[Dict[str, Any]],
+        *,
+        at: datetime,
+        kind: str,
+        text: str,
+        public: bool = False,
+        **extra: Any,
+    ) -> None:
         entry = {
             "seq": len(entry_list) + 1,
             "at": _iso(at),
             "kind": kind,
             "text": text,
-            "public": True,
+            "public": bool(public),
         }
         entry.update({k: v for k, v in extra.items() if v is not None})
         entry_list.append(entry)
@@ -990,6 +1104,39 @@ class BlueGoldScenarioService:
         except ValueError:
             return fallback
 
+    @staticmethod
+    def _contract_cash_received(contract_id: Optional[str], account_id: str) -> float:
+        """Cash actually credited by rules of one contract (not current balance)."""
+        if not contract_id:
+            return 0.0
+        try:
+            conn = get_connection()
+            rows = conn.execute(
+                "SELECT payload_json FROM events WHERE contract_id = ? "
+                "AND lower(event_type) LIKE '%rule_executed%'",
+                (str(contract_id),),
+            ).fetchall()
+            settlement_ids = set()
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    continue
+                sid = payload.get("settlement_event_id")
+                if sid:
+                    settlement_ids.add(str(sid))
+            if not settlement_ids:
+                return 0.0
+            marks = ",".join("?" for _ in settlement_ids)
+            total = conn.execute(
+                f"SELECT COALESCE(SUM(delta), 0) AS total FROM ledger_entries "
+                f"WHERE account_id = ? AND asset_type = 'CASH' AND event_id IN ({marks})",
+                (str(account_id), *sorted(settlement_ids)),
+            ).fetchone()
+            return float(total["total"] or 0.0)
+        except Exception:
+            return 0.0
+
     # -- start -------------------------------------------------------------
 
     def start(
@@ -998,12 +1145,16 @@ class BlueGoldScenarioService:
         seed: int = SCENARIO_SEED,
         external_outcome: str = "B",
         customer_offer: float = DEFAULT_CUSTOMER_OFFER,
+        financing_mode: str = "entrusted",
         now: datetime | str | None = None,
     ) -> Dict[str, Any]:
         seed_i = int(seed)
         outcome = str(external_outcome or "").strip().upper()
         if outcome not in {"B", "C"}:
             raise ValueError("external_outcome must be 'B' or 'C'")
+        mode = str(financing_mode or "entrusted").strip().lower()
+        if mode not in {"entrusted", "independent"}:
+            raise ValueError("financing_mode must be 'entrusted' or 'independent'")
         offer = round(float(customer_offer), int(CURRENCY["precision"]))
         if offer < 0:
             raise ValueError("customer_offer must be >= 0")
@@ -1013,6 +1164,7 @@ class BlueGoldScenarioService:
                 int(existing.get("seed", -1)) != seed_i
                 or existing.get("inputs", {}).get("external_outcome") != outcome
                 or abs(float(existing.get("inputs", {}).get("customer_offer", -1)) - offer) > 0.005
+                or str(existing.get("financing_mode") or "entrusted") != mode
             ):
                 raise ValueError(
                     "blue-gold scenario already started with different inputs; use a fresh room to replay"
@@ -1052,6 +1204,7 @@ class BlueGoldScenarioService:
             "version": SCENARIO_VERSION,
             "seed": seed_i,
             "currency": dict(CURRENCY),
+            "financing_mode": mode,
             "inputs": {
                 "external_outcome": outcome,
                 "customer_offer": float(offer),
@@ -1157,6 +1310,7 @@ class BlueGoldScenarioService:
             required_signers=[ACTORS["broker"], ACTORS["bluegold"], ACTORS["bank"]],
             creator=ACTORS["broker"],
             signers=[ACTORS["broker"], ACTORS["bank"]],
+            contract_id=scenario_contract_id(seed_i, "info"),
         )
         broker_dec["contract_id"] = info_contract_id
         broker_dec["visible_evidence"]["own_project_cash"] = broker_cash
@@ -1198,6 +1352,7 @@ class BlueGoldScenarioService:
             text="蓝金矿业公开征集矿权竞购的融资与运力方案，截止第二天 16 时。",
             news_card_id=tender_card,
             news_variant_id=tender_variant,
+            public=True,
         )
 
         self._save_state(state)
@@ -1249,6 +1404,7 @@ class BlueGoldScenarioService:
             text=receipts["public"],
             news_card_id=notice_card,
             news_variant_id=notice_variant,
+            public=True,
         )
 
         right_before = rights_service.get_credential(
@@ -1367,19 +1523,38 @@ class BlueGoldScenarioService:
         if logistics_dec["decision"] == "ACCEPT_TRANSFER" and bank_dec["decision"] == "ACCEPT_LEND_AND_BEAR_FEES":
             # Bank-created repayment contract + logistics-created closing
             # contract.  NPCs pre-sign; the player signs with their own session.
+            mode = str(state.get("financing_mode") or "entrusted")
+            repayment_id = scenario_contract_id(seed, "repayment")
+            closing_id = scenario_contract_id(seed, "closing")
+            loan_id: Optional[str] = None
+            funding_contract_id = closing_id
+            if mode == "independent":
+                loan_id = scenario_contract_id(seed, "loan")
+                funding_contract_id = loan_id
+                self._create_contract(
+                    title="独立借款放款（公民银行 / 蓝金）",
+                    terms=independent_loan_terms(),
+                    parties=[ACTORS["bank"], ACTORS["bluegold"]],
+                    required_signers=[ACTORS["bank"], ACTORS["bluegold"]],
+                    creator=ACTORS["bank"],
+                    signers=[ACTORS["bank"]],
+                    contract_id=loan_id,
+                )
             repayment_id = self._create_contract(
                 title="项目借款次日偿还（公民银行 / 蓝金）",
-                terms=repayment_contract_terms(),
+                terms=repayment_contract_terms(funding_contract_id=funding_contract_id),
                 parties=[ACTORS["bank"], ACTORS["bluegold"]],
                 required_signers=[ACTORS["bank"], ACTORS["bluegold"]],
                 creator=ACTORS["bank"],
                 signers=[ACTORS["bank"]],
+                contract_id=repayment_id,
             )
             closing_id = self._create_contract(
                 title="蓝金矿权一揽子交割（备用船期、运力费、借款与卖方价款）",
                 terms=closing_contract_terms(
                     repayment_contract_id=repayment_id,
                     credential_id=credential_id,
+                    financing_mode=mode,
                 ),
                 parties=[
                     ACTORS["logistics"],
@@ -1395,19 +1570,32 @@ class BlueGoldScenarioService:
                 ],
                 creator=ACTORS["logistics"],
                 signers=[ACTORS["logistics"], ACTORS["bank"], SELLER_ACCOUNT],
+                contract_id=closing_id,
             )
             state["contracts"]["repayment"] = repayment_id
             state["contracts"]["closing"] = closing_id
+            if loan_id:
+                state["contracts"]["loan"] = loan_id
+            if mode == "independent":
+                quote_text = (
+                    f"【报价结果·仅蓝金】{offer_marker(seed)}：物流同意以 2 万运力费让渡备用时段；"
+                    "银行核验后同意独立放款 18 万并承担运力费。"
+                    f"待签合约：独立借款合约 {loan_id}（请先签署、激活并提取）、"
+                    f"借款偿还合约 {repayment_id}（请签署并激活）、"
+                    f"购买/交割合约 {closing_id}（请签署并激活后触发）。"
+                )
+            else:
+                quote_text = (
+                    f"【报价结果·仅蓝金】{offer_marker(seed)}：物流同意以 2 万运力费让渡备用时段；"
+                    "银行核验后同意受托代付卖方 18 万并承担运力费。"
+                    f"待签合约：借款偿还合约 {repayment_id}（请先签署并激活）、"
+                    f"一揽子交割合约 {closing_id}（请随后签署并激活）。"
+                )
             self._private_news(
                 kind="ANALYST_REPORT",
                 card_key="quote_result",
                 texts={
-                    "bluegold": (
-                        f"【报价结果·仅蓝金】{offer_marker(seed)}：物流同意以 2 万运力费让渡备用时段；"
-                        "银行核验后同意放款 18 万并承担标的费用。"
-                        f"待签合约：借款偿还合约 {repayment_id}（请先签署并激活）、"
-                        f"一揽子交割合约 {closing_id}（请随后签署并激活）。"
-                    )
+                    "bluegold": quote_text
                 },
                 actor_id="system",
                 at=now_dt,
@@ -1431,6 +1619,7 @@ class BlueGoldScenarioService:
                     creator=ACTORS["logistics"],
                     signers=[ACTORS["logistics"], CUSTOMER_ACCOUNT],
                     runner=CUSTOMER_ACCOUNT,
+                    contract_id=scenario_contract_id(seed, "ordinary_sale"),
                 )
                 state["contracts"]["ordinary_sale"] = sale_id
                 state["external"]["ordinary_sale"] = {
@@ -1489,43 +1678,53 @@ class BlueGoldScenarioService:
             raise ValueError("resolve the external state before settling the next day")
         now_dt = _now(now)
         times = {key: parse_time_utc(value) for key, value in state["times"].items()}
-        if now_dt < times["deadline"]:
-            raise ValueError("the settlement deadline has not passed yet: " + _iso(times["deadline"]))
+        if now_dt < times["next_day_at"]:
+            raise ValueError(
+                "the next-day settlement time has not arrived yet: "
+                + _iso(times["next_day_at"])
+            )
 
         contracts = state.get("contracts", {})
+        steps = state.setdefault("steps", {})
         closing_id = contracts.get("closing")
         repayment_id = contracts.get("repayment")
         closing_status = self._contract_status(closing_id)
-        seller_cash = float(get_snapshot(SELLER_ACCOUNT).cash)
+        seller_received = self._contract_cash_received(closing_id, SELLER_ACCOUNT)
         succeeded = bool(
             closing_id
             and closing_status == "SETTLED"
-            and seller_cash + 1e-6 >= SELLER_PRICE
+            and seller_received + 1e-6 >= SELLER_PRICE
         )
 
         outcome: Dict[str, Any] = {
             "project_succeeded": succeeded,
             "branch": state["inputs"]["external_outcome"],
             "customer_offer": float(state["inputs"]["customer_offer"]),
-            "seller_received": seller_cash,
+            "seller_received": seller_received,
         }
 
         if succeeded:
             # 1) External next-day operating inflow (real contract + ledger).
-            inflow_id = contracts.get("next_day_inflow")
+            inflow_id = contracts.get("next_day_inflow") or steps.get("next_day_inflow")
             if not inflow_id:
-                inflow_id = self._create_and_run_external(
-                    title="次日经营回款（外部结算）",
-                    terms=next_day_inflow_terms(),
-                    parties=[REPAYMENT_ACCOUNT, ACTORS["bluegold"]],
-                    required_signers=[REPAYMENT_ACCOUNT],
-                    creator=REPAYMENT_ACCOUNT,
-                    signers=[REPAYMENT_ACCOUNT],
-                    runner=REPAYMENT_ACCOUNT,
-                )
-                contracts["next_day_inflow"] = inflow_id
-                state["contracts"] = contracts
+                inflow_id = scenario_contract_id(state["seed"], "next_day_inflow")
+                steps["next_day_inflow"] = inflow_id
                 self._save_state(state)
+            # Stable step identity is persisted before any external transfer;
+            # retries resume the same contract/receipt instead of paying twice.
+            inflow_id = self._create_and_run_external(
+                title="次日经营回款（外部结算）",
+                terms=next_day_inflow_terms(),
+                parties=[REPAYMENT_ACCOUNT, ACTORS["bluegold"]],
+                required_signers=[REPAYMENT_ACCOUNT],
+                creator=REPAYMENT_ACCOUNT,
+                signers=[REPAYMENT_ACCOUNT],
+                runner=REPAYMENT_ACCOUNT,
+                contract_id=inflow_id,
+            )
+            contracts["next_day_inflow"] = inflow_id
+            state["contracts"] = contracts
+            self._save_state(state)
 
             # 2) The conditional repayment obligation becomes due now.  The
             #    contract was signed by the player before closing; the host
@@ -1562,31 +1761,37 @@ class BlueGoldScenarioService:
                 text=PUBLIC_RESULT_SUCCESS,
                 news_card_id=result_card,
                 news_variant_id=result_variant,
+                public=True,
             )
             self._chronicle(
                 state["chronicle"],
                 at=now_dt,
                 kind="next_day",
                 text=PUBLIC_NEXT_DAY_SUCCESS,
+                public=True,
             )
         else:
             # Project failed: settle the bank's old-business loss externally
             # (never as bluegold's debt), and terminate active but unexecuted
             # conditional obligations.  Unsigned intents stay as history.
-            old_loss_id = contracts.get("old_project_loss")
+            old_loss_id = contracts.get("old_project_loss") or steps.get("old_project_loss")
             if not old_loss_id:
-                old_loss_id = self._create_and_run_external(
-                    title="旧项目外部损失结算（公民银行）",
-                    terms=old_project_loss_terms(),
-                    parties=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
-                    required_signers=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
-                    creator=OLD_PROJECT_ACCOUNT,
-                    signers=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
-                    runner=OLD_PROJECT_ACCOUNT,
-                )
-                contracts["old_project_loss"] = old_loss_id
-                state["contracts"] = contracts
+                old_loss_id = scenario_contract_id(state["seed"], "old_project_loss")
+                steps["old_project_loss"] = old_loss_id
                 self._save_state(state)
+            old_loss_id = self._create_and_run_external(
+                title="旧项目外部损失结算（公民银行）",
+                terms=old_project_loss_terms(),
+                parties=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
+                required_signers=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
+                creator=OLD_PROJECT_ACCOUNT,
+                signers=[ACTORS["bank"], OLD_PROJECT_ACCOUNT],
+                runner=OLD_PROJECT_ACCOUNT,
+                contract_id=old_loss_id,
+            )
+            contracts["old_project_loss"] = old_loss_id
+            state["contracts"] = contracts
+            self._save_state(state)
             old_loss_status = self._contract_status(old_loss_id)
             terminated: List[str] = []
             for key in ("closing", "repayment"):
@@ -1635,12 +1840,14 @@ class BlueGoldScenarioService:
                 text=failure_text,
                 news_card_id=result_card,
                 news_variant_id=result_variant,
+                public=True,
             )
             self._chronicle(
                 state["chronicle"],
                 at=now_dt,
                 kind="next_day",
                 text=PUBLIC_NEXT_DAY_FAILURE,
+                public=True,
             )
 
         outcome["finalized_at"] = _iso(now_dt)

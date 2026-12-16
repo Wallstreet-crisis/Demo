@@ -78,7 +78,9 @@ from ifrontier.services.bluegold import (
     PUBLIC_RESULT_FAILURE_B,
     PUBLIC_RESULT_FAILURE_C,
     PUBLIC_RESULT_SUCCESS,
+    REPAYMENT_ACCOUNT,
     SCENARIO_SEED,
+    SELLER_ACCOUNT,
     SELLER_PRICE,
     SHIPPING_FEE,
     SLOT_HOLDER,
@@ -737,7 +739,6 @@ def test_b1_playthrough_matches_paper_table_and_settles_atomically(env):
     closing_rec = _contract(env, room, closing["contract_id"])
     assert closing_rec["status"] == "SETTLED"
     assert closing_rec["rule_state"]["r_close"]["runs"] == 1
-    assert closing_rec["rule_state"]["r_seller"]["runs"] == 1
 
     _assert_balances(
         env,
@@ -775,11 +776,11 @@ def test_b1_playthrough_matches_paper_table_and_settles_atomically(env):
             ("project:bank", -10000.0),
             ("project:broker", 10000.0),
             ("project:bank", -180000.0),
-            ("project:bluegold", 180000.0),
+            ("external:seller", 180000.0),
             ("project:bank", -20000.0),
             ("project:logistics", 20000.0),
-            ("project:bluegold", -800000.0),
-            ("external:seller", 800000.0),
+            ("project:bluegold", -620000.0),
+            ("external:seller", 620000.0),
         ]
     )
     right_rows = [(r["account_id"], r["delta"]) for r in _ledger(env, room) if r["asset_type"] == "RIGHT"]
@@ -1808,3 +1809,432 @@ def test_bank_policy_only_reads_visible_evidence():
     d4 = bank_decision(logistics_decision_view=accept_view, **poor)
     assert d4["decision"] == "REFUSE_LOAN"
     assert d4["visible_evidence"]["cash_covers_loan_and_shipping_fee"] is False
+
+
+# ---------------------------------------------------------------------------
+# 设计13 复核反例 / 次日时点 / 跨步骤恢复 / 两种融资安排
+# ---------------------------------------------------------------------------
+
+
+def _legal_transfer(
+    env,
+    room,
+    *,
+    from_account: str,
+    to_account: str,
+    amount: float,
+    actor: str = "user:bluegold",
+    title: str = "independent payment",
+):
+    """A real contract settlement used to move funds for a counterexample."""
+    with env.use_room(room):
+        service = ContractService(SqliteEventStore())
+        cid = service.create_contract(
+            kind="CUSTOM",
+            title=title,
+            terms={
+                "transfers": [
+                    {
+                        "from": from_account,
+                        "to": to_account,
+                        "asset_type": "CASH",
+                        "symbol": "CASH",
+                        "quantity": amount,
+                    }
+                ]
+            },
+            parties=[actor],
+            required_signers=[actor],
+            actor_id=actor,
+        )
+        service.sign_contract(contract_id=cid, signer=actor)
+        service.activate_contract(contract_id=cid, actor_id=actor)
+        service.settle_contract(contract_id=cid, actor_id=actor)
+    return cid
+
+
+def _prepare_resolved(env, room, *, pay_info: bool = False, **start_kwargs):
+    env.set_time(D1)
+    env.start(room, **start_kwargs)
+    _claim_all(env, room)
+    if pay_info:
+        info = _find_contract(env.player_contracts("user:bluegold", room), "预警情报交易")
+        _sign_activate_run(env, room, info["contract_id"])
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+    contracts = env.player_contracts("user:bluegold", room)
+    return {
+        "repayment": _find_contract(contracts, "次日偿还"),
+        "closing": _find_contract(contracts, "一揽子交割"),
+        "loan": (
+            _find_contract(contracts, "独立借款")
+            if str(start_kwargs.get("financing_mode") or "entrusted") == "independent"
+            else None
+        ),
+    }
+
+
+def _complete_b1_closing(env, room) -> None:
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    info = _find_contract(env.player_contracts("user:bluegold", room), "预警情报交易")
+    _sign_activate_run(env, room, info["contract_id"])
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+    contracts = env.player_contracts("user:bluegold", room)
+    repayment = _find_contract(contracts, "次日偿还")
+    closing = _find_contract(contracts, "一揽子交割")
+    _sign_activate(env, room, repayment["contract_id"])
+    _sign_activate(env, room, closing["contract_id"])
+    _run(env, room, closing["contract_id"])
+
+
+def test_closing_does_not_advance_loan_when_buyer_is_short(env):
+    """设计13 反例：蓝金只有 61 万时不得先放款再让卖方收款失败。"""
+    room = env.room
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    _legal_transfer(
+        env,
+        room,
+        from_account=PROJECT_ACCOUNTS["bluegold"],
+        to_account="external:customer",
+        amount=credits(1),
+        actor="user:bluegold",
+    )
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+    contracts = env.player_contracts("user:bluegold", room)
+    repayment = _find_contract(contracts, "次日偿还")
+    closing = _find_contract(contracts, "一揽子交割")
+    _sign_activate(env, room, repayment["contract_id"])
+    _sign_activate(env, room, closing["contract_id"])
+    _run(env, room, closing["contract_id"])
+
+    assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(61))
+    assert _cash(PROJECT_ACCOUNTS["bank"]) == pytest.approx(credits(22))
+    assert _cash(SELLER_ACCOUNT) == pytest.approx(0.0)
+    assert _cash(PROJECT_ACCOUNTS["logistics"]) == pytest.approx(0.0)
+    right = _right(env, room, D2_15)
+    assert right["holder_id"] == SLOT_HOLDER and right["version"] == 1
+    closing_rec = _contract(env, room, closing["contract_id"])
+    assert closing_rec["status"] == "DEFAULTED"
+    assert closing_rec["rule_state"]["r_close"]["runs"] == 1
+
+
+def test_unrelated_cash_cannot_trigger_repayment_without_settled_funding(env):
+    """设计13 反例：交割/放款未成立时，另一个账户的 88 万不能触发还款。"""
+    room = env.room
+    contracts = _prepare_resolved(env, room)
+    _legal_transfer(
+        env,
+        room,
+        from_account=REPAYMENT_ACCOUNT,
+        to_account=PROJECT_ACCOUNTS["bluegold"],
+        amount=credits(26),
+        actor="user:bank",
+    )
+    assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(88))
+    _sign_activate(env, room, contracts["repayment"]["contract_id"])
+    _run(env, room, contracts["repayment"]["contract_id"])
+
+    assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(88))
+    assert _cash(PROJECT_ACCOUNTS["bank"]) == pytest.approx(credits(22))
+    assert _contract(env, room, contracts["repayment"]["contract_id"])["rule_state"] == {}
+
+
+def test_closing_cannot_pay_seller_when_repayment_promise_is_still_draft(env):
+    """设计13 反例：蓝金已有 80 万但还款合约仍 DRAFT 时，不能只让卖方收款。"""
+    room = env.room
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    _legal_transfer(
+        env,
+        room,
+        from_account=REPAYMENT_ACCOUNT,
+        to_account=PROJECT_ACCOUNTS["bluegold"],
+        amount=credits(18),
+        actor="user:bank",
+    )
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+    contracts = env.player_contracts("user:bluegold", room)
+    repayment = _find_contract(contracts, "次日偿还")
+    closing = _find_contract(contracts, "一揽子交割")
+    _sign_activate(env, room, closing["contract_id"])
+    _run(env, room, closing["contract_id"])
+
+    assert _contract(env, room, repayment["contract_id"])["status"] == "DRAFT"
+    assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(80))
+    assert _cash(SELLER_ACCOUNT) == pytest.approx(0.0)
+    assert _cash(PROJECT_ACCOUNTS["bank"]) == pytest.approx(credits(22))
+    assert _contract(env, room, closing["contract_id"])["rule_state"] == {}
+
+
+def test_seller_prefunding_is_not_mistaken_for_closing_success(env):
+    """设计13 反例：卖方原本已有余额不能被当作本次交割已收款。"""
+    room = env.room
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    _legal_transfer(
+        env,
+        room,
+        from_account=REPAYMENT_ACCOUNT,
+        to_account=SELLER_ACCOUNT,
+        amount=credits(80),
+        actor="user:bank",
+    )
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D3_12)
+    final = env.next_day(room)
+
+    assert _cash(SELLER_ACCOUNT) == pytest.approx(credits(80))
+    assert final["outcome"]["project_succeeded"] is False
+    assert final["outcome"]["seller_received"] == 0.0
+    assert final["outcome"]["seller_paid"] == 0.0
+
+
+def test_amend_and_update_terms_rejected_after_contract_is_active(env):
+    """设计13 反例：签后改价不能把已生效条款改成新付款路径。"""
+    room = env.room
+    with env.use_room(room):
+        service = ContractService(SqliteEventStore())
+        cid = service.create_contract(
+            kind="CUSTOM",
+            title="signed price",
+            terms={"clauses": ["price=10"], "v": 1},
+            parties=["user:bluegold", "user:bank"],
+            required_signers=["user:bluegold", "user:bank"],
+            actor_id="user:bluegold",
+        )
+        service.sign_contract(contract_id=cid, signer="user:bluegold")
+        service.sign_contract(contract_id=cid, signer="user:bank")
+        service.activate_contract(contract_id=cid, actor_id="user:bluegold")
+        with pytest.raises(ValueError, match="amendments require"):
+            service.create_proposal(
+                contract_id=cid,
+                proposal_type="AMEND",
+                proposer="user:bluegold",
+                details={"terms": {"v": 2}},
+            )
+        with pytest.raises(ValueError, match="cannot be modified"):
+            service.update_contract_terms(
+                contract_id=cid,
+                terms={"v": 999},
+                actor_id="user:bluegold",
+            )
+    with env.use_room(room):
+        assert "price=10" in get_contract_record(cid).terms_json
+
+
+def test_next_day_waits_for_next_day_at_not_deadline(env):
+    """设计13：不得在第二天 16 时提前取得第三天 12 时的外部回款。"""
+    room = env.room
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(DEADLINE)
+    resp = env.admin_post("/admin/bluegold/next-day", room)
+    assert resp.status_code == 400
+    env.set_time("2026-12-18T11:59:59+00:00")
+    resp = env.admin_post("/admin/bluegold/next-day", room)
+    assert resp.status_code == 400
+    env.set_time(D3_12)
+    resp = env.admin_post("/admin/bluegold/next-day", room)
+    assert resp.status_code == 200
+
+    room2 = env.new_room()
+    env.set_time(D1)
+    env.start(room2)
+    _claim_all(env, room2)
+    env.set_time(D2_12)
+    env.resolve(room2)
+    env.set_time("2026-12-18T12:00:01+00:00")
+    resp = env.admin_post("/admin/bluegold/next-day", room2)
+    assert resp.status_code == 200
+
+
+def test_paused_clock_blocks_next_day_even_when_real_time_passes(env, monkeypatch):
+    """设计13：暂停时现实时间越过 next_day_at，经济时钟未到仍不得结算。"""
+    from datetime import datetime, timedelta, timezone
+
+    from ifrontier.app import room_meta as room_meta_module
+    from ifrontier.services.game_time import pause_room_clock, resume_room_clock
+
+    room = env.room
+    monkeypatch.setenv("IF_GAME_TIME_ENABLED", "true")
+    monkeypatch.setenv("IF_GAME_EPOCH_UTC", D1)
+    monkeypatch.setenv("IF_GAME_TIME_SPEED_MULTIPLIER", "1")
+    monkeypatch.setenv("IF_SECONDS_PER_GAME_DAY", "86400")
+    monkeypatch.setenv("IF_HOLIDAY_EVERY_DAYS", "0")
+    monkeypatch.setenv("IF_HOLIDAY_LENGTH_DAYS", "0")
+    env.set_time(D1)
+    room_meta_module.create_or_update_room_meta(
+        room_id=room, player_id="user:bluegold", name="paused bluegold"
+    )
+    env.start(room)
+    _claim_all(env, room)
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+
+    from datetime import datetime as _dt
+
+    pause_room_clock(
+        room_id=room, real_now_utc=_dt.fromisoformat(D2_15)
+    )
+    monkeypatch.setenv("IF_GAME_NOW_UTC", "2026-12-18T13:00:00+00:00")
+    resp = env.admin_post("/admin/bluegold/next-day", room)
+    assert resp.status_code == 400
+
+    resume_room_clock(
+        room_id=room, real_now_utc=_dt.fromisoformat("2026-12-18T13:00:00+00:00")
+    )
+    # Logical time stays at D2 15:00; advance real time by the active remainder
+    # (21 hours) so logical time reaches D3 12:00 exactly.
+    monkeypatch.setenv("IF_GAME_NOW_UTC", "2026-12-19T10:00:00+00:00")
+    resp = env.admin_post("/admin/bluegold/next-day", room)
+    assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("fail_on_call", [1, 2])
+def test_next_day_recovers_from_crash_before_or_after_inflow(env, monkeypatch, fail_on_call):
+    """设计13：外部 88 万到账前后中断，重试不得二次创建经济义务。"""
+    room = env.room
+    _complete_b1_closing(env, room)
+    env.set_time(D3_12)
+    with env.use_room(room):
+        service = BlueGoldScenarioService()
+        original_save = service._save_state
+        calls = {"n": 0}
+
+        def flaky_save(state):
+            calls["n"] += 1
+            if calls["n"] == fail_on_call:
+                raise RuntimeError("simulated state-save crash")
+            return original_save(state)
+
+        service._save_state = flaky_save
+        with pytest.raises(RuntimeError, match="simulated state-save crash"):
+            service.next_day()
+        if fail_on_call == 1:
+            assert _cash(REPAYMENT_ACCOUNT) == pytest.approx(NEXT_DAY_INFLOW)
+            assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(0.0)
+        else:
+            assert _cash(REPAYMENT_ACCOUNT) == pytest.approx(0.0)
+            assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(NEXT_DAY_INFLOW)
+
+    final = env.next_day(room)
+    assert final["phase"] == "finalized"
+    assert final["outcome"]["project_succeeded"] is True
+    _assert_balances(env, room, _b1_expected_final(), "retry after crash")
+    with env.use_room(room):
+        rows = get_connection().execute(
+            "SELECT delta FROM ledger_entries WHERE account_id = ? AND asset_type = 'CASH'",
+            (REPAYMENT_ACCOUNT,),
+        ).fetchall()
+        assert sum(float(r["delta"]) for r in rows) == pytest.approx(-NEXT_DAY_INFLOW)
+
+
+def test_independent_loan_and_entrusted_payment_have_same_success_balance(env):
+    room = env.new_room()
+    contracts = _prepare_resolved(env, room, pay_info=True, financing_mode="independent")
+    loan = contracts["loan"]
+    assert loan is not None
+    _sign_activate_run(env, room, loan["contract_id"])
+    with env.use_room(room):
+        assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(80))
+    _sign_activate(env, room, contracts["repayment"]["contract_id"])
+    _sign_activate(env, room, contracts["closing"]["contract_id"])
+    _run(env, room, contracts["closing"]["contract_id"])
+    env.set_time(D3_12)
+    final = env.next_day(room)
+
+    assert final["outcome"]["project_succeeded"] is True
+    _assert_balances(env, room, _b1_expected_final(), "independent loan B1 final")
+    assert _contract(env, room, loan["contract_id"])["status"] == "SETTLED"
+    assert _contract(env, room, contracts["closing"]["contract_id"])["status"] == "SETTLED"
+    # Loan was disbursed before the purchase, not as a side effect of it.
+    with env.use_room(room):
+        assert _cash_ledger_rows(env, room).count(("project:bluegold", 180000.0)) == 1
+
+
+def test_same_slot_failure_differs_between_entrusted_and_independent_financing(env):
+    """设计13 §5.4：同一初态、同一船期失效事实对照两种融资方式。"""
+    entrusted_room = env.new_room()
+    entrusted = _prepare_resolved(env, entrusted_room, pay_info=True)
+    env.set_time(DEADLINE)
+    _sign_activate(env, entrusted_room, entrusted["repayment"]["contract_id"])
+    _sign_activate(env, entrusted_room, entrusted["closing"]["contract_id"])
+    _run(env, entrusted_room, entrusted["closing"]["contract_id"])
+    with env.use_room(entrusted_room):
+        entrusted_balances = {
+            "bluegold": _cash(PROJECT_ACCOUNTS["bluegold"]),
+            "bank": _cash(PROJECT_ACCOUNTS["bank"]),
+            "seller": _cash(SELLER_ACCOUNT),
+            "logistics": _cash(PROJECT_ACCOUNTS["logistics"]),
+        }
+    assert _contract(env, entrusted_room, entrusted["closing"]["contract_id"])["status"] == "DEFAULTED"
+    assert entrusted["loan"] is None
+    with env.use_room(entrusted_room):
+        assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(62))
+        assert _cash(PROJECT_ACCOUNTS["bank"]) == pytest.approx(credits(21))
+        assert _cash(SELLER_ACCOUNT) == pytest.approx(0.0)
+
+    independent_room = env.new_room()
+    independent = _prepare_resolved(
+        env, independent_room, pay_info=True, financing_mode="independent"
+    )
+    loan = independent["loan"]
+    assert loan is not None
+    env.set_time(DEADLINE)
+    _sign_activate_run(env, independent_room, loan["contract_id"])
+    _sign_activate(env, independent_room, independent["repayment"]["contract_id"])
+    _sign_activate(env, independent_room, independent["closing"]["contract_id"])
+    _run(env, independent_room, independent["closing"]["contract_id"])
+
+    assert _contract(env, independent_room, independent["closing"]["contract_id"])["status"] == "DEFAULTED"
+    assert _contract(env, independent_room, loan["contract_id"])["status"] == "SETTLED"
+    with env.use_room(independent_room):
+        assert _cash(PROJECT_ACCOUNTS["bluegold"]) == pytest.approx(credits(80))
+        assert _cash(PROJECT_ACCOUNTS["bank"]) == pytest.approx(credits(3))
+        assert _cash(SELLER_ACCOUNT) == pytest.approx(0.0)
+        assert _cash(PROJECT_ACCOUNTS["logistics"]) == pytest.approx(0.0)
+    assert _contract(env, independent_room, independent["repayment"]["contract_id"])["status"] == "ACTIVE"
+    assert entrusted_balances == {
+        "bluegold": credits(62),
+        "bank": credits(21),
+        "seller": 0.0,
+        "logistics": 0.0,
+    }
+
+
+def test_public_chronicle_requires_explicit_public_flag(env):
+    room = env.new_room()
+    env.set_time(D1)
+    env.start(room)
+    with env.use_room(room):
+        service = BlueGoldScenarioService()
+        state = service._load_state()
+        assert state is not None
+        state["chronicle"].append({"seq": 99, "at": D1, "kind": "legacy", "text": "UNMARKED-LEAK"})
+        state["chronicle"].append(
+            {"seq": 100, "at": D1, "kind": "private", "text": "PRIVATE-NOTE", "public": False}
+        )
+        service._save_state(state)
+    chronicle = env.chronicle(room)
+    texts = [entry["text"] for entry in chronicle["entries"]]
+    assert "UNMARKED-LEAK" not in texts
+    assert "PRIVATE-NOTE" not in texts
+    assert any("蓝金矿业公开征集" in text for text in texts)

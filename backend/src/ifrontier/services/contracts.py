@@ -472,9 +472,12 @@ class ContractService:
         invited_parties: List[str] | None = None,
         trigger_policy: Any | None = None,
         actor_id: str,
+        contract_id: str | None = None,
     ) -> str:
         now = economic_now()
-        contract_id = str(uuid4())
+        contract_id = str(contract_id).strip() if contract_id else str(uuid4())
+        if not contract_id:
+            raise ValueError("contract_id is required")
 
         rules_raw = terms.get("rules") if isinstance(terms, dict) else None
         has_rules = isinstance(rules_raw, list) and any(isinstance(x, dict) for x in rules_raw)
@@ -659,12 +662,19 @@ class ContractService:
             raise ValueError("contract not found")
         if str(proposer).strip().lower() not in {str(p).strip().lower() for p in (contract.parties or [])}:
             raise ValueError("only contract parties can create proposals")
+        ptype = str(proposal_type or "").strip().upper()
+        if ptype == "AMEND" and contract.status not in {"DRAFT", "SIGNED"}:
+            raise ValueError("amendments require a draft or signed contract")
+        if ptype in {"TERMINATE", "FAIL", "SUSPEND"} and contract.status in {
+            "SETTLED", "DEFAULTED", "TERMINATED", "FAILED",
+        }:
+            raise ValueError("contract is already final")
         self._assert_actor_may_initiate(proposer, action="create a proposal")
 
         sqlite_create_proposal(
             proposal_id=proposal_id,
             contract_id=contract_id,
-            proposal_type=proposal_type.upper(),
+            proposal_type=ptype,
             proposer=str(proposer).strip().lower(),
             details=details,
             now=now,
@@ -673,7 +683,7 @@ class ContractService:
         payload = ContractProposalCreatedPayload(
             contract_id=contract_id,
             proposal_id=proposal_id,
-            proposal_type=proposal_type.upper(),
+            proposal_type=ptype,
             proposer=proposer,
             details=details,
             created_at=now,
@@ -704,6 +714,13 @@ class ContractService:
         contract = sqlite_get_contract(contract_id)
         if contract is None:
             raise ValueError("contract not found")
+        ptype = str(proposal.proposal_type or "").strip().upper()
+        if ptype == "AMEND" and contract.status not in {"DRAFT", "SIGNED"}:
+            raise ValueError("contract terms are immutable in the current status")
+        if ptype in {"TERMINATE", "FAIL", "SUSPEND"} and contract.status in {
+            "SETTLED", "DEFAULTED", "TERMINATED", "FAILED",
+        }:
+            raise ValueError("contract is already final")
         approver_norm = str(approver or "").strip().lower()
         if approver_norm not in {str(p).strip().lower() for p in (contract.parties or [])}:
             raise ValueError("only contract parties can approve proposals")
@@ -717,7 +734,7 @@ class ContractService:
 
         new_status = contract.status
         if all_approved:
-            proposal_type = proposal.proposal_type.upper()
+            proposal_type = ptype
             if proposal_type == "SUSPEND":
                 new_status = "SUSPENDED"
             elif proposal_type == "TERMINATE":
@@ -1199,6 +1216,11 @@ class ContractService:
         contract = sqlite_get_contract(contract_id)
         if contract is None:
             raise ValueError("contract not found")
+        if str(actor_id or "").strip().lower() not in {
+            str(p).strip().lower() for p in (contract.parties or [])
+        }:
+            raise ValueError("only contract parties can update terms")
+        self._assert_actor_may_initiate(actor_id, action="update contract terms")
 
         if contract.status not in (ContractStatus.DRAFT.value, ContractStatus.SIGNED.value):
             raise ValueError("contract cannot be modified in current status")

@@ -40,6 +40,7 @@ class BlueGoldStartRequest(BaseModel):
     seed: int = SCENARIO_SEED
     external_outcome: str = "B"
     customer_offer: float = DEFAULT_CUSTOMER_OFFER
+    financing_mode: str = "entrusted"
 
 
 def _service() -> BlueGoldScenarioService:
@@ -61,6 +62,7 @@ async def bluegold_start(req: Optional[BlueGoldStartRequest] = None) -> Dict[str
         seed=payload.seed,
         external_outcome=payload.external_outcome,
         customer_offer=payload.customer_offer,
+        financing_mode=payload.financing_mode,
     )
 
 
