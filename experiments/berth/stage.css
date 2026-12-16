@@ -1,0 +1,85 @@
+*{box-sizing:border-box} :root{--ink:#182434;--red:#ce371c;--paper:#faf1da;--gold:#ffc24f}
+body{margin:0;color:var(--ink);background:var(--paper);font:16px "Microsoft YaHei",sans-serif;height:100dvh;display:flex;flex-direction:column}
+header,footer,nav,header b,.row,.dock,.bar{display:flex;align-items:center}
+header,footer{padding:0 3vw;flex:none}header{height:68px;border-bottom:3px solid}header b{font-size:24px;gap:9px;letter-spacing:1px}header small{font:bold 10px/1 Arial;margin-left:10px}
+nav{margin-left:auto;gap:6px}button{font:inherit;font-weight:800;color:inherit;background:transparent;border:none;cursor:pointer;padding:.6em 1em;transition:background .14s,color .14s}nav button{font-size:14px;border-left:1px solid #16233245}button:hover,button:focus-visible{background:var(--gold);color:var(--ink)}button:active{translate:0 2px}
+footer,.bar,.row{justify-content:space-between}footer{height:36px;font: bold 12px monospace;letter-spacing:1px;border-top:2px solid}
+main{isolation:isolate;flex:1;position:relative;overflow:hidden;min-height:530px}
+.home{background:url(harbor.svg) center /cover}
+.title{position:absolute;left:7%;top:12%;transform:rotate(-4deg) skew(-5deg);animation:arrive .45s both}
+.tag,.name{font:bold 14px monospace;letter-spacing:2px;color:var(--paper);background:var(--ink);display:inline-block;padding:7px 14px}
+h1{font-size:min(8.2vw,13.8vh);letter-spacing:-.09em;line-height:1.03;margin:12px 0 20px;font-family:"Microsoft YaHei",sans-serif;-webkit-text-stroke:.045em;filter:drop-shadow(.035em .045em var(--paper))}
+h1 span{color:var(--red);font-size:1.23em} h1 i{font:900 .18em Arial;letter-spacing:.02em;-webkit-text-stroke:0;display:inline-block;line-height:1;margin-left:1em}
+.actor{position:absolute;pointer-events:none;filter:drop-shadow(3px 5px 0 #17243655);z-index:2}
+.home .actor{height:65%;bottom:12%;left:71%;transform:translateX(-50%);animation:float 4s ease-in-out infinite}
+.home .actor.b{height:45%;bottom:24%}
+.dock{position:absolute;z-index:4;bottom:5%;left:6%;right:6%;min-height:102px;padding:20px 22px 16px 36px;background:var(--paper);border:3px solid var(--ink);box-shadow:7px 7px var(--ink);gap:16px}
+.dock:before{content:"";position:absolute;left:6px;top:0;bottom:0;border-left:5px solid var(--ink)}
+.name{position:absolute;top:-19px;left:24px;background:var(--gold);color:var(--ink);border:2px solid;transform:skew(-9deg)}
+.speech{font-size:clamp(16px,1.45vw,23px);font-weight:bold;flex:1;line-height:1.55}
+.primary,.alt{background:var(--red);color:white;font-size:18px;padding:16px 24px;white-space:nowrap}
+.alt{color:var(--ink);background:none;border:2px solid;padding:14px}
+.ship{position:absolute;width:17%;top:53%;left:21%;animation:sail 65s linear infinite}
+.birds{position:absolute;left:34%;top:16%;width:11%;animation:drift 10s infinite alternate ease-in-out}
+@keyframes drift{to{translate:55px -20px}}
+@keyframes sail{to{translate:110% 0}}
+@keyframes float{50%{translate:0 -5px}}
+@keyframes arrive{from{translate:-80px 0;opacity:0}}
+.terminal{background:#f4eedf;padding:0 4%;display:flex;flex-direction:column}
+.bar{background:var(--ink);color:var(--paper);padding:10px 4%;margin:0 -4%;font:bold 14px monospace}
+.bar em{color:var(--gold);font-style:normal}
+.grid{display:grid;grid-template-columns:58% 42%;margin-top:2vh;flex:1;margin-bottom:max(143px,20vh);min-height:0}
+.left{padding-right:3vw;position:relative;display:flex;flex-direction:column}
+.right{border-left:2px solid;padding-left:3vw}
+h2{font:900 clamp(24px,2.6vw,48px)/1.15 "Microsoft YaHei";letter-spacing:-.04em;margin:1vh 0 2vh}
+.row{border-bottom:2px solid;padding:8px 0;font-size:14px;font-weight:bold}
+.num{font:900 clamp(23px,2.3vw,46px) Arial}
+.detail{padding:14px 0;font-size:clamp(14px,1.03vw,18px);line-height:1.7}
+.ticket{border:2px solid;background:#fff9ea;padding:1.1vw;position:relative;box-shadow:4px 4px #19283b;margin:1.5vh 4px 5px 0;animation:arrive .35s}
+.ticket .row{border-bottom:1px dashed}
+.red{color:var(--red)}.quote{font:900 1.5em Arial}
+.plot{flex:1;position:relative;min-height:110px;max-height:39vh}
+.plot svg{width:100%;height:100%;position:absolute;overflow:visible}
+.plot .actor{height:52%;bottom:34%;left:8%}
+.plot .actor.slide{height:34%;bottom:15%;left:63%;animation:slide 1.4s cubic-bezier(.6,0,.8,.6) both}
+@keyframes slide{0%{left:16%;bottom:72%;rotate:-12deg}70%{left:50%;bottom:43%}90%{rotate:16deg}100%{rotate:0deg}}
+.terminal .dock{left:4%;right:4%;bottom:3%}
+.stamp{display:inline-block;color:var(--red);border:4px double;padding:2px 9px;transform:rotate(-6deg);font-size:19px;animation:stamp .45s both}
+@keyframes stamp{from{scale:2;opacity:0}}
+.burst{position:absolute;inset:0;z-index:6;overflow:hidden;background:var(--gold);animation:wipe .29s both}
+.burst:before{content:'';position:absolute;inset:-40%;background:repeating-conic-gradient(from 0deg at 69% 52%,#e44520 0 9deg,transparent 9deg 23deg);animation:spin 8s linear infinite}
+@keyframes spin{to{rotate:25deg}}
+@keyframes wipe{from{clip-path:polygon(0 80%,100% 0,100% 0,0 80%)}to{clip-path:polygon(0 0,100% 0,100% 100%,0 100%)}}
+.burst .actor{height:74%;right:3%;bottom:14%;animation:jump .65s both}
+@keyframes jump{from{translate:0 120%;rotate:-20deg}70%{translate:0 -12%;rotate:9deg}}
+.headline{position:absolute;left:6%;top:24%;transform:rotate(-7deg);animation:stamp .42s both}
+.headline b{font-size:min(10vw,18vh);background:var(--ink);color:var(--paper);padding:0 .15em;display:block;letter-spacing:-.07em}
+.headline strong{font-size:2.2vw;display:inline-block;background:var(--paper);padding:.2em .55em}
+.burst button{position:absolute;right:3%;bottom:5%;background:var(--ink);color:white;z-index:5}
+.burst.bad{background:#98b9bc}.bad:before{filter:grayscale(1)}
+.receipt{position:absolute;top:6%;right:5%;padding:16px;font-weight:900;transform:rotate(6deg);background:var(--gold);border:2px dashed;z-index:3;box-shadow:5px 5px var(--ink)}
+.quiet *,.quiet *:before{animation:none!important;transition:none!important}
+@media(max-width:900px),(max-height:700px){.row{padding:4px 0}.detail{padding:6px 0}.dock{padding:18px 12px 12px 24px;min-height:86px;gap:7px}.dock button{font-size:15px;padding:10px}.grid{margin-bottom:118px}.speech{font-size:15px}header{height:52px}footer{height:28px}.ticket{margin-top:5px}.home .actor{max-width:42%;object-fit:contain}}
+@media(max-width:700px){header small,footer span+span{display:none}header b{font-size:16px}header svg{width:24px}nav button{font-size:12px;padding:5px}nav{gap:0}.dock{flex-wrap:wrap}.speech{flex-basis:100%}.home .actor{bottom:21%;height:49%;left:69%;max-width:64%}.title{top:7%}h1{font-size:13vw}.tag{font-size:10px}.home{min-height:640px}.terminal{min-height:820px}.grid{display:block;margin-bottom:165px}.right{border:0;padding:0}.plot{height:152px}.bar{font-size:11px}.ticket{padding:9px}.burst .actor{height:auto;width:65%}.headline{top:12%}.headline b{font-size:17vw}.headline strong{font-size:5vw}.receipt{top:37%;right:44%;font-size:12px}.home .actor.b{height:31%}}
+
+h1{letter-spacing:-.025em;-webkit-text-stroke:.03em;line-height:1.09}
+h1 i{background:var(--paper);padding:.22em}
+.headline b{letter-spacing:0}
+.bench{position:absolute;left:54%;right:11%;top:66%;height:3%;background:#162636;border-top:5px solid #e5b16e}
+.home .actor{bottom:11%}
+.plot .actor.slide{translate:-28% 0}
+.phase3 .num,.phase4 .num{animation:balance .65s both}
+@keyframes balance{0%{background:var(--gold);scale:1.18}100%{background:transparent}}
+.phase4 .stamp{animation-delay:.14s}
+.phase2 polyline{stroke-dasharray:800;animation:trace .85s both}
+@keyframes trace{from{stroke-dashoffset:800}}
+.burst{animation-delay:.82s;pointer-events:auto}
+.burst .actor{animation-delay:1.04s}
+.headline{animation-delay:.95s}
+.terminal:has(.burst) .dock{pointer-events:none}
+@media(max-width:700px){.home .actor.a{bottom:21%}.bench{display:none}.speech{font-size:14px}.terminal .dock button{font-size:14px;padding:9px}.home .actor.b{bottom:25%}}
+@media(min-width:701px) and (max-height:780px){.grid{margin-bottom:128px}.dock{min-height:90px}.ticket{padding:8px}.row{padding:5px 0}.detail{padding:6px 0}}
+.ledger{margin-top:2vh;font-size:14px;border-left:5px solid var(--red);padding:9px 12px;background:#eae1cd;animation:arrive .5s both}
+.phase3 .ledger{background:var(--gold)}
+@media(max-height:700px) and (min-width:701px){.ledger{display:none}}
+@media(max-width:700px){.ledger{margin-top:10px}.terminal{min-height:850px}}
