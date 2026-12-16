@@ -381,7 +381,9 @@ class ContractService:
                             expired = parse_time_utc(right["expires_at"]) <= now_dt
                         except ValueError:
                             expired = True
-                    if status in {"ACTIVE", "LOCKED"} and not expired:
+                    # A locked right is unavailable to contract transfers: the
+                    # lock must be released/consumed by its own authority first.
+                    if status == "ACTIVE" and not expired:
                         avail = 1.0
             else:
                 avail = 0.0

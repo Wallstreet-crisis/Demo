@@ -270,7 +270,7 @@ def apply_contract_transfers(*, transfers: List[ContractTransfer], event_id: str
                 if (
                     right is None
                     or str(right["holder_id"]) != t.from_account_id
-                    or str(right["status"]) not in {"ACTIVE", "LOCKED"}
+                    or str(right["status"]) != "ACTIVE"
                     or (
                         right.get("expires_at")
                         and datetime.fromisoformat(str(right["expires_at"]).replace("Z", "+00:00"))
