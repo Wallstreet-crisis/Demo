@@ -22,7 +22,16 @@ class RuleExecutionResult:
 MAX_RULE_RUNS_HARD_LIMIT = 10000
 
 
-def resolve_var(var: str) -> float:
+def _trace_read(trace: Dict[str, Any] | None, ref: str, value: Any) -> None:
+    """Record a variable read actually used by this evaluation (deduplicated)."""
+    if trace is None:
+        return
+    reads = trace.setdefault("reads", [])
+    if not any(str(item.get("ref")) == str(ref) for item in reads):
+        reads.append({"ref": str(ref), "value": value})
+
+
+def resolve_var(var: str, trace: Dict[str, Any] | None = None) -> float:
     """Resolve variable in a safe whitelist way.
 
     Supported:
@@ -63,6 +72,7 @@ def resolve_var(var: str) -> float:
         rule_state = state.get(rule_id)
         if isinstance(rule_state, dict) and "runs" in rule_state:
             runs = int(rule_state.get("runs") or 0)
+        _trace_read(trace, var, runs)
         return float(runs)
 
     kind, rest = var.split(":", 1)
@@ -71,7 +81,9 @@ def resolve_var(var: str) -> float:
     if kind == "cash":
         account_id = str(rest).lower()
         snap = get_snapshot(account_id)
-        return float(snap.cash)
+        value = float(snap.cash)
+        _trace_read(trace, var, value)
+        return value
 
     if kind == "pos":
         # pos:<account_id>:<symbol>  (account_id itself may contain ':')
@@ -80,7 +92,9 @@ def resolve_var(var: str) -> float:
             raise ValueError("pos var requires symbol")
         account_id, symbol = rest_s.rsplit(":", 1)
         snap = get_snapshot(str(account_id).lower())
-        return float(snap.positions.get(str(symbol).upper(), 0.0))
+        value = float(snap.positions.get(str(symbol).upper(), 0.0))
+        _trace_read(trace, var, value)
+        return value
 
     # 预留空间：价格/盘口/波动率/外部数据等，由上层数据网关实现
     if kind == "price":
@@ -88,7 +102,9 @@ def resolve_var(var: str) -> float:
         last = get_last_price(symbol)
         if last is None:
             raise ValueError("price not available")
-        return float(last)
+        value = float(last)
+        _trace_read(trace, var, value)
+        return value
     if kind == "book":
         raise ValueError("order book variables not implemented yet")
     if kind == "vol":
@@ -99,7 +115,7 @@ def resolve_var(var: str) -> float:
     raise ValueError("invalid var")
 
 
-def eval_condition(expr: Any) -> bool:
+def eval_condition(expr: Any, trace: Dict[str, Any] | None = None) -> bool:
     """Evaluate a JSON condition expression.
 
     Grammar (subset):
@@ -125,11 +141,11 @@ def eval_condition(expr: Any) -> bool:
         args = expr.get("args")
         if not isinstance(args, list) or not args:
             raise ValueError("invalid args")
-        vals = [eval_condition(a) for a in args]
+        vals = [eval_condition(a, trace) for a in args]
         return all(vals) if op == "and" else any(vals)
 
     if op == "not":
-        return not eval_condition(expr.get("arg"))
+        return not eval_condition(expr.get("arg"), trace)
 
     if op in {"==", "!=", ">", ">=", "<", "<="}:
         left_raw = expr.get("left")
@@ -137,33 +153,46 @@ def eval_condition(expr: Any) -> bool:
 
         # 特判字符串比较（例如 contract.status）
         if isinstance(left_raw, dict) and "var" in left_raw and str(left_raw["var"]).startswith("contract.status:"):
-            left_val = _eval_contract_status(str(left_raw["var"]))
+            left_val = _eval_contract_status(str(left_raw["var"]), trace)
             right_val = right_raw
         elif isinstance(right_raw, dict) and "var" in right_raw and str(right_raw["var"]).startswith("contract.status:"):
-            right_val = _eval_contract_status(str(right_raw["var"]))
+            right_val = _eval_contract_status(str(right_raw["var"]), trace)
             left_val = left_raw
         else:
-            left_val = _eval_value(left_raw)
-            right_val = _eval_value(right_raw)
+            left_val = _eval_value(left_raw, trace)
+            right_val = _eval_value(right_raw, trace)
 
         left = left_val
         right = right_val
         if op == "==":
-            return left == right
-        if op == "!=":
-            return left != right
-        if op == ">":
-            return left > right
-        if op == ">=":
-            return left >= right
-        if op == "<":
-            return left < right
-        return left <= right
+            result = left == right
+        elif op == "!=":
+            result = left != right
+        elif op == ">":
+            result = left > right
+        elif op == ">=":
+            result = left >= right
+        elif op == "<":
+            result = left < right
+        else:
+            result = left <= right
+        if trace is not None:
+            trace.setdefault("comparisons", []).append(
+                {
+                    "op": op,
+                    "left": left_raw,
+                    "right": right_raw,
+                    "left_value": left_val,
+                    "right_value": right_val,
+                    "result": bool(result),
+                }
+            )
+        return result
 
     raise ValueError("unsupported op")
 
 
-def _eval_contract_status(var: str) -> str:
+def _eval_contract_status(var: str, trace: Dict[str, Any] | None = None) -> str:
     # var 形如 "contract.status:<contract_id>"
     if ":" not in var:
         raise ValueError("invalid contract.status var")
@@ -177,33 +206,35 @@ def _eval_contract_status(var: str) -> str:
     contract = get_contract(contract_id)
     if contract is None:
         raise ValueError("contract not found")
-    return str(contract.status)
+    status = str(contract.status)
+    _trace_read(trace, var, status)
+    return status
 
 
-def _eval_value(v: Any) -> float:
+def _eval_value(v: Any, trace: Dict[str, Any] | None = None) -> float:
     if isinstance(v, (int, float)):
         return float(v)
 
     if isinstance(v, dict):
         # 变量引用
         if "var" in v:
-            return float(resolve_var(str(v["var"])))
+            return float(resolve_var(str(v["var"]), trace))
 
         op = v.get("op")
         if op == "var":
             args = v.get("args")
             if isinstance(args, str):
-                return float(resolve_var(args))
+                return float(resolve_var(args, trace))
             if isinstance(args, list) and len(args) == 1 and isinstance(args[0], str):
-                return float(resolve_var(args[0]))
+                return float(resolve_var(args[0], trace))
             if isinstance(args, dict) and "var" in args:
-                return float(resolve_var(str(args["var"])))
+                return float(resolve_var(str(args["var"]), trace))
             raise ValueError("invalid value")
         if op in {"add", "sub", "mul", "div", "min", "max"}:
             args = v.get("args")
             if not isinstance(args, list) or not args:
                 raise ValueError("invalid args for op")
-            vals = [_eval_value(a) for a in args]
+            vals = [_eval_value(a, trace) for a in args]
 
             if op == "add":
                 return float(sum(vals))
@@ -298,20 +329,32 @@ def should_run(
     raise ValueError("unsupported schedule type")
 
 
-def parse_transfers(raw: Any) -> List[ContractTransfer]:
+def parse_transfers(
+    raw: Any, traces: List[Dict[str, Any]] | None = None
+) -> List[ContractTransfer]:
     if not isinstance(raw, list) or not raw:
         raise ValueError("transfers must be list")
 
     transfers: List[ContractTransfer] = []
-    for item in raw:
+    for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError("invalid transfer")
 
         q_raw = item.get("quantity")
         if isinstance(q_raw, dict) and "expr" in q_raw:
-            qty = _eval_value(q_raw.get("expr"))
+            item_trace: Dict[str, Any] = {}
+            qty = _eval_value(q_raw.get("expr"), item_trace)
         else:
             qty = float(q_raw)
+            item_trace = {}
+        if traces is not None:
+            traces.append(
+                {
+                    "index": idx,
+                    "quantity": float(qty),
+                    "reads": item_trace.get("reads", []),
+                }
+            )
 
         transfers.append(
             ContractTransfer(

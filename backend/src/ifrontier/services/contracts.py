@@ -339,6 +339,7 @@ class ContractService:
         transfers: List[ContractTransfer],
         default_policy: Dict[str, Any] | None,
         now: Any = None,
+        diagnostics: Dict[str, Any] | None = None,
     ) -> tuple[List[ContractTransfer], float, Dict[str, Any]]:
         if not transfers:
             raise ValueError("transfers must be non-empty")
@@ -364,12 +365,18 @@ class ContractService:
         for (from_id, asset_type, symbol), req in required_by_key.items():
             if req <= 0:
                 continue
+            reason = "ok"
+            detail: Dict[str, Any] = {}
             if asset_type == "CASH":
                 snap = get_snapshot(from_id)
                 avail = float(snap.cash)
+                if avail + 1e-9 < req:
+                    reason = "insufficient_cash"
             elif asset_type == "EQUITY":
                 snap = get_snapshot(from_id)
                 avail = float(snap.positions.get(symbol, 0.0))
+                if avail + 1e-9 < req:
+                    reason = "insufficient_position"
             elif asset_type == "RIGHT":
                 right = rights_db.get_right_row(symbol)
                 avail = 0.0
@@ -385,14 +392,36 @@ class ContractService:
                     # lock must be released/consumed by its own authority first.
                     if status == "ACTIVE" and not expired:
                         avail = 1.0
+                    elif status != "ACTIVE":
+                        reason = f"right_{status.lower()}"
+                    elif expired:
+                        reason = "right_expired"
+                elif right is None:
+                    reason = "right_not_found"
+                else:
+                    reason = "right_not_held"
             else:
                 avail = 0.0
+                reason = "unsupported_asset"
             ratios.append(avail / float(req))
+            if diagnostics is not None:
+                diagnostics.setdefault("availability", []).append(
+                    {
+                        "from": from_id,
+                        "asset_type": asset_type,
+                        "symbol": symbol,
+                        "required": float(req),
+                        "available": float(avail),
+                        "ratio": float(avail / float(req)),
+                        "reason": reason,
+                    }
+                )
 
         if not ratios:
             global_ratio = 1.0
         else:
             global_ratio = min(1.0, float(min(ratios)))
+        raw_global_ratio = global_ratio
 
         if global_ratio < min_fill_ratio:
             global_ratio = 0.0
@@ -429,6 +458,29 @@ class ContractService:
                     shortfall_by_from[from_id] = m
                 m[k2] = float(short)
 
+        if diagnostics is not None:
+            diagnostics.update(
+                {
+                    "min_fill_ratio": float(min_fill_ratio),
+                    "raw_global_ratio": float(raw_global_ratio),
+                    "global_ratio": float(global_ratio),
+                    "fill_ratio": float(global_ratio),
+                    "right_indivisible": bool(
+                        any(t.asset_type == "RIGHT" for t in transfers)
+                    ),
+                    "shortfall_by_from": shortfall_by_from,
+                    "scaled_legs": [
+                        {
+                            "from": t.from_account_id,
+                            "to": t.to_account_id,
+                            "asset_type": t.asset_type,
+                            "symbol": t.symbol,
+                            "quantity": float(t.quantity),
+                        }
+                        for t in scaled
+                    ],
+                }
+            )
         return scaled, float(global_ratio), shortfall_by_from
 
     def __init__(self, event_store: SqliteEventStore) -> None:
@@ -1050,7 +1102,9 @@ class ContractService:
 
                 condition = rule.get("condition", True)
                 condition_norm = self._normalize_condition_expr(condition, contract_id=contract_id)
-                cond_ok = bool(eval_condition(condition_norm))
+                cond_trace: Dict[str, Any] = {}
+                cond_ok = bool(eval_condition(condition_norm, trace=cond_trace))
+                condition_evidence: Dict[str, Any] = {"result": bool(cond_ok), **cond_trace}
                 if not cond_ok:
                     if not scheduled_actor:
                         payload = ContractRuleExecutedPayload(
@@ -1061,6 +1115,7 @@ class ContractService:
                             reason="condition false",
                             settlement_event_id=None,
                             executed_at=now,
+                            condition_evidence=condition_evidence,
                         )
                         env = EventEnvelope[ContractRuleExecutedPayload](
                             event_type=EventType.CONTRACT_RULE_EXECUTED,
@@ -1076,13 +1131,22 @@ class ContractService:
                 if not isinstance(actions, dict):
                     raise ValueError("invalid actions")
 
-                transfers = parse_transfers(actions.get("transfers"))
+                quantity_traces: List[Dict[str, Any]] = []
+                transfers = parse_transfers(
+                    actions.get("transfers"), traces=quantity_traces
+                )
                 default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
+                fill_diagnostics: Dict[str, Any] = {}
                 scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
                     transfers=transfers,
                     default_policy=default_policy if isinstance(default_policy, dict) else None,
                     now=now,
+                    diagnostics=fill_diagnostics,
                 )
+                transfer_evidence: Dict[str, Any] = {
+                    "quantity_reads": quantity_traces,
+                    **fill_diagnostics,
+                }
 
                 settlement_event_id = str(uuid4())
                 if scaled:
@@ -1113,6 +1177,8 @@ class ContractService:
                     reason=None,
                     settlement_event_id=settlement_event_id,
                     executed_at=now,
+                    condition_evidence=condition_evidence,
+                    transfer_evidence=transfer_evidence,
                 )
                 env = EventEnvelope[ContractRuleExecutedPayload](
                     event_type=EventType.CONTRACT_RULE_EXECUTED,

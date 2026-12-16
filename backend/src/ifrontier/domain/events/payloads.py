@@ -309,6 +309,11 @@ class ContractRuleExecutedPayload(BaseModel):
     reason: str | None = None
     settlement_event_id: str | None = None
     executed_at: datetime
+    # Minimal execution evidence for post-hoc explanation.  Older events lack
+    # these fields and must be reported as unknown reads, never back-filled
+    # from later account state.
+    condition_evidence: Dict[str, Any] | None = None
+    transfer_evidence: Dict[str, Any] | None = None
 
 
 class ContractInvitedPayload(BaseModel):
