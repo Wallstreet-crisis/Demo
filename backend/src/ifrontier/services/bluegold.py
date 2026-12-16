@@ -5,7 +5,7 @@ new ledger, right, news or contract engine.  Every economic move goes through
 the existing ``rights``, ``ContractService`` and ``ledger`` paths; every public
 or private message goes through ``NewsService``.
 
-Branches are selected by two host inputs only:
+Branches are selected by host inputs:
 
 * ``external_outcome``: ``"B"`` (original slot cancelled, backup slot remains
   usable) or ``"C"`` (both slots are withdrawn at day-2 12:00).
@@ -14,6 +14,10 @@ Branches are selected by two host inputs only:
   *single* input change that produces the B3 replay (logistics refuses to
   transfer, bank refuses to lend, project fails, bank's old-business loss of
   40,000 is settled externally).
+* ``financing_mode``: ``"entrusted"`` (default; bank pays the seller 18 and
+  freight fee 2, buyer pays 62 and transfers the right in one atomic closing
+  rule) or ``"independent"`` (a separate loan contract disburses 18 to the
+  buyer before a separate purchase; the loan can exist even if purchase fails).
 
 B1 uses the fixed 09 table: loan 180,000 / repay 200,000, shipping fee 20,000,
 information fee 10,000, seller price 800,000, next-day inflow 880,000; all
