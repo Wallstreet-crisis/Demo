@@ -1098,6 +1098,10 @@ class ContractService:
                 st["last_run_at"] = now.isoformat()
                 rule_state[rule_id] = st
                 state_changed = True
+                # Later rules in this same transaction may read
+                # ``contract.runs``; an uncommitted write on this connection is
+                # visible to them while a failures still roll everything back.
+                sqlite_save_contract_rule_state(contract_id, rule_state)
 
                 payload = ContractRuleExecutedPayload(
                     contract_id=contract_id,
@@ -1134,9 +1138,6 @@ class ContractService:
                     )
                     self._event_store.append(EventEnvelopeJson.from_envelope(env))
                     break
-
-            if state_changed:
-                sqlite_save_contract_rule_state(contract_id, rule_state)
 
             if defaulted:
                 sqlite_update_contract_status(

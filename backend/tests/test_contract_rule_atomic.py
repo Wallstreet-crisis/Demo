@@ -524,6 +524,58 @@ def test_condition_false_does_not_pay_and_is_not_counted_as_run(isolated_rule_db
     assert '"evaluated":true' in events[0][1].replace(" ", "")
 
 
+def test_later_rule_in_same_run_sees_earlier_rule_run_count(isolated_rule_db: str) -> None:
+    _seed_accounts()
+    service = _new_service()
+    rules = [
+        {
+            "rule_id": "first",
+            "schedule": {"type": "once"},
+            "condition": True,
+            "actions": {
+                "transfers": [
+                    {
+                        "from": "user:alice",
+                        "to": "user:bob",
+                        "asset_type": "CASH",
+                        "symbol": "CASH",
+                        "quantity": 1000.0,
+                    }
+                ]
+            },
+        },
+        {
+            "rule_id": "second",
+            "schedule": {"type": "once"},
+            "condition": {
+                "op": ">=",
+                "left": {"var": "contract.runs:first"},
+                "right": 1,
+            },
+            "actions": {
+                "transfers": [
+                    {
+                        "from": "user:alice",
+                        "to": "user:bob",
+                        "asset_type": "CASH",
+                        "symbol": "CASH",
+                        "quantity": 1000.0,
+                    }
+                ]
+            },
+        },
+    ]
+    contract_id = _make_active_rule_contract(service, rules=rules)
+
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+
+    assert _balances() == (pytest.approx(48000.0), pytest.approx(12000.0))
+    state = get_contract(contract_id).rule_state
+    assert state["first"]["runs"] == 1
+    assert state["second"]["runs"] == 1
+    assert get_contract(contract_id).status == "SETTLED"
+
+
 def _interval_rule(interval_seconds: int = 3600, max_runs: int = 2) -> list[dict]:
     return [
         {
