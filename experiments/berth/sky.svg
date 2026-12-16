@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 800" preserveAspectRatio="xMidYMid slice">
+<defs>
+<linearGradient id="sky" x2=".22" y2="1"><stop stop-color="#8ccbd8"/><stop offset=".62" stop-color="#fff2cf"/></linearGradient>
+<linearGradient id="sea" x2="0" y2="1"><stop stop-color="#55b4c2"/><stop offset="1" stop-color="#1d5978"/></linearGradient>
+<pattern id="windows" width="19" height="30" patternUnits="userSpaceOnUse"><path fill="#557d89" d="M1 6h12v14H1z"/></pattern>
+<g id="block"><path fill="#d0d6bc" d="M0 0h52v230H0z"/><path fill="url(#windows)" d="M2 4h47v224H2z"/><path fill="#326480" d="M52 0h20v230H52z"/></g>
+<g id="crane" fill="none" stroke="currentColor" stroke-width="9">
+<path d="M0 206 20 109H98L124 206M17 109V68H98V109M40 64V0H51L92 64M-26 64H263"/><path stroke-width="3" d="M-25 64 41 4 218 64M41 3 158 64M195 64V128H199V64"/><path fill="currentColor" d="M-22 72H46V92H-22zM178 130h39v17h-39z"/></g>
+<g id="spoke"><path fill="#fa512a" d="M-16-420H16L41-70H-41Z"/><path fill="#a12e20" d="M16-420H30L53-70H41Z"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0H1440V800H0z"/>
+<circle fill="#fff9db" cx="908" cy="237" r="161"/>
+<path fill="#fff8df" d="M0 97 392 76 228 98 583 103 374 115H0M639 244l106-14q25-47 80-28 68-91 120-15 58-11 71 28l195 6-67 25M127 311l288-19q8-34 60-29 33-87 95-50 43-39 93 19 36-3 67 39l206 22-335 23M0 330h402L0 350"/>
+<path fill="#839fa3" d="M0 450 155 383 337 416 683 347 767 386 1010 346 1440 317V498H0"/>
+<g fill="#678d96"><path d="M0 443h120V410H180V390H207V425H290V387H346V405H427V365H464V338H473V407H511V292H525V397H567V376H614V402H742V359H827V390H1032V274H1120V250H1421V491H0Z"/></g>
+<use href="#block" x="5" y="335"/><use href="#block" x="72" y="384"/><use href="#block" x="387" y="395"/><use href="#block" x="1056" y="331"/><use href="#block" x="1133" y="252"/>
+<g color="#274f63"><use href="#crane" transform="translate(148 350) scale(.66)"/><use href="#crane" transform="translate(330 376) scale(.53)"/><use href="#crane" transform="translate(760 370) scale(-.55 .55)"/></g>
+<path fill="#234258" d="M0 460H1440V499H0Z"/><path fill="url(#sea)" d="M0 476H1440V800H0Z"/>
+<path fill="#fff2d9" d="M0 485h470l-390 8M432 506l435-10-72 12M101 543l337-13-95 11M629 562l355-20-23 11M349 596l281-20-90 14M12 608l183-15-59 11M790 609l364-48-133 7"/>
+</svg>

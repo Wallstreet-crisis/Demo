@@ -1,9 +1,14 @@
 <!doctype html>
-<html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>信息边境 · 最后一个泊位</title>
-<link rel=stylesheet href="stage.css">
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>信息边境 · 最后一个泊位</title>
+<link rel="stylesheet" href="stage.css">
 <body>
-<header><b><svg viewBox="0 0 40 32" width="40"><path fill="#e74025" d="M0 30 12 2H21L9 30M14 30 26 2H40L36 10H31L28 16H36L33 23H25L22 30Z"/></svg>信息边境</b><small>INFORMATION<br>FRONTIER</small>
-<nav><button id=who>◆ PATCH</button><button id=motion>演出 · 完整</button><button id=sound>♪ 音效开</button><button id=reset title="重新开始">↺ 重来</button></nav></header>
-<main id=screen></main>
-<footer><span id=loc></span><span>演出实验　 /　模拟数据　 <strong>01</strong></span></footer>
+<main>
+<canvas width="1440" height="810" aria-label="潮汐剧场，蓝金矿业最后一笔交割"></canvas>
+<header><b><i>◢</i> 信息边境</b><small>INFORMATION FRONTIER</small>
+<nav><button id="who"></button><button id="motion"></button><button id="sound">♪ 有声</button><button id="reset">↺ 重来</button></nav></header>
+<section><strong id="name"></strong><div id="line" aria-live="polite"></div><div id="actions"></div></section>
+</main>
 <script src="stage.js"></script></body></html>

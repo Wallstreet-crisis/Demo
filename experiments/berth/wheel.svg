@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 800" preserveAspectRatio="xMidYMid slice">
+<defs>
+<linearGradient id="sky" x2=".22" y2="1"><stop stop-color="#8ccbd8"/><stop offset=".62" stop-color="#fff2cf"/></linearGradient>
+<linearGradient id="sea" x2="0" y2="1"><stop stop-color="#55b4c2"/><stop offset="1" stop-color="#1d5978"/></linearGradient>
+<pattern id="windows" width="19" height="30" patternUnits="userSpaceOnUse"><path fill="#557d89" d="M1 6h12v14H1z"/></pattern>
+<g id="block"><path fill="#d0d6bc" d="M0 0h52v230H0z"/><path fill="url(#windows)" d="M2 4h47v224H2z"/><path fill="#326480" d="M52 0h20v230H52z"/></g>
+<g id="crane" fill="none" stroke="currentColor" stroke-width="9">
+<path d="M0 206 20 109H98L124 206M17 109V68H98V109M40 64V0H51L92 64M-26 64H263"/><path stroke-width="3" d="M-25 64 41 4 218 64M41 3 158 64M195 64V128H199V64"/><path fill="currentColor" d="M-22 72H46V92H-22zM178 130h39v17h-39z"/></g>
+<g id="spoke"><path fill="#fa512a" d="M-16-420H16L41-70H-41Z"/><path fill="#a12e20" d="M16-420H30L53-70H41Z"/></g>
+</defs><g transform="translate(1060 408)">
+<circle r="432" fill="none" stroke="#9f3122" stroke-width="96"/><circle cx="-17" cy="-16" r="430" fill="none" stroke="#ef4524" stroke-width="84"/>
+<circle cx="-17" cy="-16" r="467" fill="none" stroke="#ff9661" stroke-width="8"/>
+<circle cx="-17" cy="-16" r="402" fill="none" stroke="#ff8c4f" stroke-width="5"/>
+<g transform="translate(-17 -16) rotate(22)">
+<use href="#spoke" transform="rotate(0)"/><use href="#spoke" transform="rotate(45)"/><use href="#spoke" transform="rotate(90)"/><use href="#spoke" transform="rotate(135)"/><use href="#spoke" transform="rotate(180)"/><use href="#spoke" transform="rotate(225)"/><use href="#spoke" transform="rotate(270)"/><use href="#spoke" transform="rotate(315)"/>
+<circle r="125" fill="#a52c21"/><circle r="105" fill="#f14a27"/><circle r="49" fill="#212e3a"/></g></g>
+</svg>
