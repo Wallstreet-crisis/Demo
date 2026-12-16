@@ -441,8 +441,25 @@ def test_01_executed_once_paid_zero_and_scheduled_skips_do_not_emit_events(env):
     assert "到账" not in result["summary"]
     assert "实付" in result["summary"]
     assert "不得据此认定任何款项已支付" in result["summary"]
-    # The actual available balance was never recorded; current balance is not used.
-    assert any(item["code"] == "default_reason_not_recorded" for item in result["unknowns"])
+    # New events record the actual availability that caused the default.
+    default_evidence = result["default_evidence"]
+    assert default_evidence["present"] is True
+    assert default_evidence["default_occurred"] is True
+    assert default_evidence["reason_codes"] == ["insufficient_cash"]
+    assert default_evidence["policy_causes"] == ["min_fill_ratio"]
+    assert default_evidence["reasons"][0]["required"] == pytest.approx(15000.0)
+    assert default_evidence["reasons"][0]["available"] == pytest.approx(10000.0)
+    assert "insufficient_cash" in result["summary"]
+    assert "min_fill_ratio" in result["summary"]
+    assert not any(item["code"] == "default_reason_not_recorded" for item in result["unknowns"])
+    # Transfer evidence reconciles the scaled legs (none at fill_ratio=0) with
+    # the committed ledger legs (also none); formula/actual stay separate.
+    te = result["transfer_evidence"]
+    assert te["present"] is True
+    assert te["scaled_legs"] == []
+    assert te["fill_ratio"] == pytest.approx(0.0)
+    assert te["scaled_ledger_reconciliation"]["matches"] is True
+    assert result["formula"]["source"] == "transfer_evidence"
 
     # Scheduled actor + false condition: ticks must not write per-tick events.
     skip_contract = _simple_contract(
@@ -763,14 +780,17 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     condition = baseline["condition"]
     assert condition["result"] is True
     assert condition["read_refs"] == ["cash:user:alice"]
+    assert condition["evidence_status"] == "recorded"
     assert condition["readings"][0]["ref"] == "cash:user:alice"
-    assert condition["readings"][0]["value"] is None
-    assert condition["readings"][0]["value_status"] == "unknown"
-    assert any(
-        item["ref"] == "cash:user:alice" and item["op"] == ">=" and item["value"] == 550
-        for item in condition["read_constraints"]
-    )
-    assert any(item["code"] == "variable_reads_not_recorded" for item in baseline["unknowns"])
+    # Recorded at execution: 10000 - 400 = 9600 before r1 paid 50.
+    assert condition["readings"][0]["value"] == pytest.approx(9600.0)
+    assert condition["readings"][0]["value_status"] == "recorded"
+    assert condition["read_constraints"] == []
+    comparison = condition["recorded_comparisons"][0]
+    assert comparison["left_value"] == pytest.approx(9600.0)
+    assert comparison["right_value"] == 550
+    assert comparison["result"] is True
+    assert not any(item["code"] == "variable_reads_not_recorded" for item in baseline["unknowns"])
     assert baseline["formula"]["cash_total"] == pytest.approx(50.0)
     assert baseline["actual"]["cash_total"] == pytest.approx(50.0)
     assert baseline["claims"]["can_claim_formula_obligation_paid_in_full"] is True
@@ -782,8 +802,8 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     assert at_t1["pending_rules"][0]["condition"]["expression"]["right"] == 400
 
     # Modify the live balance again, then look back at the already-executed r1:
-    # the clause threshold and read constraint stay at the executed-time values
-    # and the read value stays unknown (current balance is not used).
+    # the clause threshold and recorded read stay at the executed-time values
+    # (current 9450 balance is not used).
     env.set_time(T2)
     spend_cash(account_id="user:alice", amount=100.0, event_id="external-spend-2")
     assert get_snapshot("user:alice").cash == pytest.approx(9450.0)
@@ -792,8 +812,9 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     )
     assert after_changes["terms"]["version"] == "derived:2"
     assert after_changes["terms"]["rule"]["condition"]["right"] == 550
-    assert after_changes["condition"]["readings"][0]["value"] is None
-    assert after_changes["condition"]["read_constraints"] == condition["read_constraints"]
+    assert after_changes["condition"]["readings"][0]["value"] == pytest.approx(9600.0)
+    assert after_changes["condition"]["read_constraints"] == []
+    assert after_changes["condition"]["recorded_comparisons"] == condition["recorded_comparisons"]
     assert after_changes["formula"]["cash_total"] == pytest.approx(50.0)
     assert after_changes["actual"]["cash_total"] == pytest.approx(50.0)
     assert _business_view(after_changes)["condition"] == _business_view(baseline)["condition"]
@@ -808,17 +829,20 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     assert r2_explanation["terms"]["rule"]["condition"]["right"] == 400
     assert r2_explanation["formula"]["cash_total"] == pytest.approx(60.0)
     assert r2_explanation["actual"]["cash_total"] == pytest.approx(60.0)
-    assert any(
-        item["ref"] == "cash:user:alice" and item["op"] == ">=" and item["value"] == 400
-        for item in r2_explanation["condition"]["read_constraints"]
-    )
+    # r2 was evaluated at 9450 (10000 - 400 - 50 - 100); threshold 400.
+    assert r2_explanation["condition"]["readings"][0]["value"] == pytest.approx(9450.0)
+    assert r2_explanation["condition"]["readings"][0]["value_status"] == "recorded"
+    assert r2_explanation["condition"]["read_constraints"] == []
+    assert r2_explanation["condition"]["recorded_comparisons"][0]["left_value"] == pytest.approx(9450.0)
+    assert r2_explanation["condition"]["recorded_comparisons"][0]["right_value"] == 400
     # r1 still reads v2 after the later run.
     r1_after_r2 = explain_contract_execution(
         contract_id, observer="user:alice", rule_id="r1", run_index=1, as_of=T3
     )
     assert r1_after_r2["terms"]["version"] == "derived:2"
     assert r1_after_r2["terms"]["rule"]["condition"]["right"] == 550
-    assert r1_after_r2["condition"]["read_constraints"][0]["value"] == 550
+    assert r1_after_r2["condition"]["readings"][0]["value"] == pytest.approx(9600.0)
+    assert r1_after_r2["condition"]["read_constraints"] == []
 
     # --- Old-archive degradation: a direct update_contract_terms emits no
     # event.  The executed-time clause version becomes unprovable; amounts
@@ -854,7 +878,11 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     assert degraded["condition"]["expression"] is None
     assert degraded["condition"]["result"] is True  # event still proves the branch
     assert degraded["condition"]["read_constraints"] == []
-    assert degraded["condition"]["readings"] == []
+    # Recorded condition reads survive even when the clause version is
+    # unverifiable: alice had 9390 before this execution.
+    assert degraded["condition"]["evidence_status"] == "recorded"
+    assert degraded["condition"]["readings"][0]["value"] == pytest.approx(9390.0)
+    assert not any(item["code"] == "variable_reads_not_recorded" for item in degraded["unknowns"])
     assert any(item["code"] == "terms_version_unverified" for item in degraded["unknowns"])
     assert degraded["coverage"]["degraded"] is True
     assert degraded["coverage"]["complete"] is False
@@ -862,7 +890,9 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     # the historical expression/threshold that produced it.
     assert degraded["actual"]["cash_total"] == pytest.approx(99.0)
     assert degraded["formula"]["cash_total"] == pytest.approx(99.0)
-    assert degraded["formula"]["source"] == "execution_path_without_terms"
+    assert degraded["formula"]["source"] == "transfer_evidence"
+    assert degraded["transfer_evidence"]["present"] is True
+    assert degraded["transfer_evidence"]["scaled_ledger_reconciliation"]["matches"] is True
 
     # --- Missing CONTRACT_CREATED snapshot (old archive): same degradation.
     old = _simple_contract(
@@ -886,9 +916,13 @@ def test_03_historical_clause_version_read_values_and_archive_degradation(env):
     assert old_explanation["terms"]["status"] == "ambiguous"
     assert old_explanation["terms"]["timeline_status"] == "no_created_snapshot"
     assert old_explanation["condition"]["read_constraints"] == []
+    assert old_explanation["condition"]["evidence_status"] == "recorded"
+    assert old_explanation["condition"]["readings"][0]["value"] == pytest.approx(9291.0)
     assert any(item["code"] == "terms_version_unverified" for item in old_explanation["unknowns"])
     assert old_explanation["actual"]["cash_total"] == pytest.approx(11.0)
     assert old_explanation["formula"]["cash_total"] == pytest.approx(11.0)
+    assert old_explanation["formula"]["source"] == "transfer_evidence"
+    assert not any(item["code"] == "variable_reads_not_recorded" for item in old_explanation["unknowns"])
     assert old_explanation["coverage"]["degraded"] is True
 
 # ---------------------------------------------------------------------------
@@ -973,9 +1007,10 @@ def test_04_pool_formula_12_16_19_20_28_and_independent_debt(env):
         assert get_snapshot(pool_account).cash == pytest.approx(pool - main)
         assert get_snapshot(guarantor).cash == pytest.approx(4.0 - guarantee)
         assert get_snapshot(seller).cash == pytest.approx(seller_total)
-        # Formula obligations are proven by the execution path; per-leg split is
-        # known because each payer group has one expression leg.
+        # Formula obligations come from the recorded quantity reads/availability
+        # (not from re-evaluating the expression against the now-zero pool).
         assert result["formula"]["status"] == "known"
+        assert result["formula"]["source"] == "transfer_evidence"
         assert result["formula"]["cash_total"] == pytest.approx(seller_total)
         formula_by_from = {
             leg["from"]: leg["formula_quantity"]
@@ -983,6 +1018,21 @@ def test_04_pool_formula_12_16_19_20_28_and_independent_debt(env):
         }
         assert formula_by_from[pool_account] == pytest.approx(main)
         assert formula_by_from[guarantor] == pytest.approx(guarantee)
+        te = result["transfer_evidence"]
+        assert te["present"] is True
+        assert len(te["quantity_reads"]) == 2
+        for quantity_read in te["quantity_reads"]:
+            reads = quantity_read["reads"]
+            assert reads and reads[0]["ref"] == f"cash:{pool_account}"
+            assert reads[0]["value"] == pytest.approx(pool)
+        # scaled_legs (pre-ledger) reconcile with the committed ledger legs.
+        assert te["scaled_ledger_reconciliation"]["matches"] is True
+        assert sum(
+            item["quantity"] for item in te["scaled_legs"] if item["asset_type"] == "CASH"
+        ) == pytest.approx(seller_total)
+        assert result["default_evidence"]["present"] is True
+        assert result["default_evidence"]["default_occurred"] is False
+        assert result["default_evidence"]["reason_codes"] == []
         assert result["settlement"]["contract_status_current"] == "SETTLED"
         assert result["claims"]["can_claim_formula_obligation_paid_in_full"] is True
         # Target 20 is a caller-stated goal, not a clause or a debt.
@@ -1000,9 +1050,11 @@ def test_04_pool_formula_12_16_19_20_28_and_independent_debt(env):
         # No "still owes 4" assertion anywhere in the summary.
         assert "仍欠" not in result["summary"]
         assert any(item["code"] == "independent_debt_not_modeled" for item in result["unknowns"])
-        assert any(item["code"] == "variable_reads_not_recorded" for item in result["unknowns"])
-        # The exact read value was never recorded; formulas were not recomputed
-        # from the now-zero pool balance.
+        # Recorded reads mean the old "variable reads not recorded" unknown no
+        # longer applies; the pool's current balance is not used for history.
+        assert not any(item["code"] == "variable_reads_not_recorded" for item in result["unknowns"])
+        assert result["condition"]["evidence_status"] == "recorded"
+        assert result["coverage"]["full_historical_evidence"] is True
         assert result["condition"]["result"] is True
         assert result["formula"]["fill_ratio"] == pytest.approx(1.0)
 
@@ -1226,12 +1278,12 @@ def test_06_undisclosed_old_project_loss_public_same_private_diff(env):
     assert bank_a["changes"][0]["delta"] == pytest.approx(-50000.0)
     assert bank_b["changes"][0]["delta"] == pytest.approx(-70000.0)
     assert bank_a["summary"] != bank_b["summary"]
-    # Residual narrative gap: the existing bluegold bank review text hardcodes
-    # "旧项目外部损失 4 万" even when the hidden amount is 6 万 and the ledger
-    # really paid 6 万.  Structured fields follow the ledger; the review text
-    # does not.  Reported as a known gap, not hidden by this test.
-    assert "旧项目外部损失 4 万" in bank_b["summary"]
-    assert "6 万" not in bank_b["summary"]
+    # The private bank review now derives the old-project loss from the actual
+    # settlement receipt, so the hidden 6 万 matches the ledger and private
+    # brief; public output above still did not reveal it.
+    assert "旧项目外部损失 6 万" in bank_b["summary"]
+    assert "旧项目外部损失 4 万" not in bank_b["summary"]
+    assert "旧项目外部损失 4 万" in bank_a["summary"]
     assert bank_b["outcome"]["old_project_loss_paid"] is True
     assert old_loss_b[0]["delta"] == pytest.approx(60000.0)
 
@@ -1695,6 +1747,9 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
     assert r1["actual"]["cash_total"] == pytest.approx(5.0)
     assert r1["actual"]["leg_count"] == 2
     assert r1["claims"]["can_claim_rights_transferred"] is True
+    assert r1["formula"]["source"] == "transfer_evidence"
+    assert r1["transfer_evidence"]["scaled_ledger_reconciliation"]["matches"] is True
+    assert r1["default_evidence"]["default_occurred"] is False
     assert len(r1["rights"]["transfers"]) == 1
     transfer = r1["rights"]["transfers"][0]
     assert transfer["credential_id"] == "right:shared"
@@ -1719,7 +1774,27 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
     assert r2["actual"]["cash_total"] == pytest.approx(0.0)
     assert r2["formula"]["shortfall_vs_actual"]["cash_total"] == pytest.approx(7.0)
     assert r2["formula"]["shortfall_event"]["cash_total"] == pytest.approx(7.0)
-    assert any(item["code"] == "default_reason_not_recorded" for item in r2["unknowns"])
+    # The recorded availability names the reason: the owner no longer holds the
+    # exclusive right; the indivisible right then forces the whole group to 0.
+    default_evidence = r2["default_evidence"]
+    assert default_evidence["present"] is True
+    assert default_evidence["default_occurred"] is True
+    assert default_evidence["reason_codes"] == ["right_not_held"]
+    # This contract also sets min_fill_ratio=1.0, so both policy causes apply;
+    # the primary availability reason is still the recorded right_not_held.
+    assert default_evidence["policy_causes"] == ["min_fill_ratio", "right_indivisible"]
+    assert any(
+        item["reason"] == "right_not_held"
+        and item["asset_type"] == "RIGHT"
+        and item["available"] == pytest.approx(0.0)
+        for item in default_evidence["reasons"]
+    )
+    assert "right_not_held" in r2["summary"]
+    assert not any(item["code"] == "default_reason_not_recorded" for item in r2["unknowns"])
+    assert not any(item["code"] == "variable_reads_not_recorded" for item in r2["unknowns"])
+    assert r2["formula"]["source"] == "transfer_evidence"
+    assert r2["transfer_evidence"]["scaled_legs"] == []
+    assert r2["transfer_evidence"]["scaled_ledger_reconciliation"]["matches"] is True
     # Exactly one transfer event exists across both contracts.
     transfer_events = _right_events_for("right:shared")
     assert [row["event_type"] for row in transfer_events] == ["ISSUED", "TRANSFERRED"]
@@ -1912,6 +1987,246 @@ def test_12_many_receipts_small_turn_reconcile_and_occupancy_evidence(env):
     # All of this remained read-only.
     assert _fingerprint() == before
     assert get_snapshot("user:trader").cash == pytest.approx(10098.0)
+
+
+# ---------------------------------------------------------------------------
+# 13: recorded evidence vs legacy event fallback
+# ---------------------------------------------------------------------------
+
+
+def test_13_recorded_evidence_reads_default_reason_and_legacy_event(env):
+    """Recorded evidence is used; an old event without it stays unknown."""
+
+    room = env.new_room()
+    env.set_time(T0)
+    create_account("user:alice", owner_type="user", initial_cash=10000.0)
+    create_account("user:bob", owner_type="user", initial_cash=0.0)
+    service = _service()
+    condition = {"op": ">=", "left": {"var": "cash:user:alice"}, "right": 2000}
+    quantity_expr = {"expr": {"op": "mul", "args": [{"var": "cash:user:alice"}, 2]}}
+    contract_id = _create_contract(
+        service,
+        title="evidence contract",
+        rules=[
+            _rule(
+                "r_ev",
+                [_transfer("user:alice", "user:bob", quantity_expr)],
+                condition=condition,
+            )
+        ],
+        parties=["user:alice", "user:bob"],
+        required_signers=["user:alice"],
+        creator="user:alice",
+        default_policy={"params": {"min_fill_ratio": 1.0}},
+    )
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+    assert get_snapshot("user:alice").cash == pytest.approx(10000.0)
+    assert get_snapshot("user:bob").cash == pytest.approx(0.0)
+
+    fresh = explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T0)
+    assert fresh["status"] == "ok"
+    # Condition: recorded read value 10000 >= 2000; comparison values recorded.
+    condition_out = fresh["condition"]
+    assert condition_out["evidence_status"] == "recorded"
+    assert condition_out["result"] is True
+    assert condition_out["read_constraints"] == []
+    assert condition_out["readings"] == [
+        {
+            "ref": "cash:user:alice",
+            "value": 10000.0,
+            "value_status": "recorded",
+            "basis": "condition_evidence.reads (recorded at execution; not current state)",
+        }
+    ]
+    assert condition_out["recorded_reads"] == [{"ref": "cash:user:alice", "value": 10000.0}]
+    comparison = condition_out["recorded_comparisons"][0]
+    assert comparison["op"] == ">="
+    assert comparison["left_value"] == pytest.approx(10000.0)
+    assert comparison["right_value"] == 2000
+    assert comparison["result"] is True
+
+    # Formula: 2 * 10000 = 20000 recorded in quantity_reads; availability shows
+    # required 20000 / available 10000 (insufficient_cash), fill_ratio=0.
+    formula = fresh["formula"]
+    assert formula["status"] == "known"
+    assert formula["source"] == "transfer_evidence"
+    assert formula["cash_total"] == pytest.approx(20000.0)
+    assert formula["fill_ratio"] == pytest.approx(0.0)
+    assert formula["legs"][0]["formula_status"] == "recorded"
+    assert formula["legs"][0]["formula_quantity"] == pytest.approx(20000.0)
+    assert formula["legs"][0]["reads"][0] == {"ref": "cash:user:alice", "value": 10000.0}
+    te = fresh["transfer_evidence"]
+    assert te["present"] is True
+    assert te["quantity_reads"][0]["quantity"] == pytest.approx(20000.0)
+    assert te["quantity_reads"][0]["reads"][0] == {"ref": "cash:user:alice", "value": 10000.0}
+    assert te["availability"][0]["required"] == pytest.approx(20000.0)
+    assert te["availability"][0]["available"] == pytest.approx(10000.0)
+    assert te["availability"][0]["reason"] == "insufficient_cash"
+    assert te["scaled_legs"] == []
+    assert te["scaled_ledger_reconciliation"]["matches"] is True
+    assert fresh["actual"]["state"] == "executed_zero_paid"
+    assert fresh["actual"]["cash_total"] == 0.0
+    assert fresh["actual"]["legs"] == []
+    assert fresh["claims"]["can_claim_money_arrived"] is False
+    assert formula["shortfall_vs_actual"]["cash_total"] == pytest.approx(20000.0)
+    # Default reason comes from the recorded availability and policy fields.
+    default_evidence = fresh["default_evidence"]
+    assert default_evidence["present"] is True
+    assert default_evidence["default_occurred"] is True
+    assert default_evidence["reason_codes"] == ["insufficient_cash"]
+    assert default_evidence["policy_causes"] == ["min_fill_ratio"]
+    assert default_evidence["reasons"][0]["required"] == pytest.approx(20000.0)
+    assert default_evidence["reasons"][0]["available"] == pytest.approx(10000.0)
+    assert "insufficient_cash" in fresh["summary"]
+    assert "min_fill_ratio" in fresh["summary"]
+    assert "不得据此认定任何款项已支付" in fresh["summary"]
+    assert "到账" not in fresh["summary"]
+    codes = {item["code"] for item in fresh["unknowns"]}
+    assert "variable_reads_not_recorded" not in codes
+    assert "default_reason_not_recorded" not in codes
+    assert "transfer_evidence_not_recorded" not in codes
+    assert "independent_debt_not_modeled" in codes
+    assert fresh["coverage"]["full_historical_evidence"] is True
+    assert fresh["coverage"]["complete"] is True
+    # Same execution event reread is stable.
+    assert explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T0) == fresh
+
+    # Change the live balance after the execution.  The historical read must
+    # remain 10000, not the new 7000 balance.
+    env.set_time(T1)
+    spend_cash(account_id="user:alice", amount=3000.0, event_id="evidence-spend-1")
+    assert get_snapshot("user:alice").cash == pytest.approx(7000.0)
+    after = explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T1)
+    assert after["condition"]["readings"][0]["value"] == pytest.approx(10000.0)
+    assert after["formula"]["legs"][0]["reads"][0]["value"] == pytest.approx(10000.0)
+    assert after["transfer_evidence"]["quantity_reads"][0]["reads"][0]["value"] == pytest.approx(10000.0)
+    assert after["condition"] == fresh["condition"]
+    assert after["formula"] == fresh["formula"]
+    assert after["actual"] == fresh["actual"]
+    assert after["transfer_evidence"] == fresh["transfer_evidence"]
+    assert after["default_evidence"] == fresh["default_evidence"]
+    assert after["summary"] == fresh["summary"]
+    assert after["unknowns"] == fresh["unknowns"]
+    assert after["coverage"] == fresh["coverage"]
+    assert after["as_of"] == T1
+    assert explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T1) == after
+
+    # --- Old event (no condition_evidence / transfer_evidence fields): the
+    # same execution must degrade to unknown reads + recorded-reason gap while
+    # keeping only what the ledger/defaulted payload itself proves.
+    rows = _rule_event_rows(contract_id)
+    assert len(rows) == 1
+    old_payload = dict(rows[0]["payload"])
+    old_payload.pop("condition_evidence", None)
+    old_payload.pop("transfer_evidence", None)
+    conn = get_connection()
+    before_reads = _fingerprint()
+    with conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE event_id = ?",
+            (json.dumps(old_payload, ensure_ascii=False), rows[0]["event_id"]),
+        )
+    fingerprint_after_strip = _fingerprint()
+    legacy = explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T1)
+    assert legacy["condition"]["evidence_status"] == "missing"
+    assert legacy["condition"]["readings"][0]["value"] is None
+    assert legacy["condition"]["readings"][0]["value_status"] == "unknown"
+    assert legacy["condition"]["recorded_reads"] == []
+    assert legacy["condition"]["recorded_comparisons"] == []
+    # The old fallback can still derive an inequality bound from the event
+    # outcome, but never the exact historical read value.
+    assert any(
+        item["ref"] == "cash:user:alice" and item["op"] == ">=" and item["value"] == 2000
+        for item in legacy["condition"]["read_constraints"]
+    )
+    assert legacy["transfer_evidence"]["present"] is False
+    assert legacy["transfer_evidence"]["source"] == "not_recorded"
+    assert legacy["transfer_evidence"]["scaled_legs"] == []
+    assert legacy["default_evidence"]["present"] is False
+    assert legacy["default_evidence"]["default_occurred"] is True
+    assert legacy["default_evidence"]["reason_codes"] == []
+    # Fallback formula/actual still use only event + ledger evidence.
+    assert legacy["formula"]["source"] == "execution_path"
+    assert legacy["formula"]["cash_total"] == pytest.approx(20000.0)
+    assert legacy["actual"]["state"] == "executed_zero_paid"
+    assert legacy["actual"]["cash_total"] == 0.0
+    legacy_codes = {item["code"] for item in legacy["unknowns"]}
+    assert "variable_reads_not_recorded" in legacy_codes
+    assert "default_reason_not_recorded" in legacy_codes
+    assert "transfer_evidence_not_recorded" in legacy_codes
+    assert "insufficient_cash" not in legacy["summary"]
+    assert "违约原因未记录" in legacy["summary"]
+    assert legacy["coverage"]["degraded"] is True
+    assert legacy["coverage"]["complete"] is False
+    assert "transfer_evidence_not_recorded" in legacy["coverage"]["missing"]
+    assert "default_reason_not_recorded" in legacy["coverage"]["missing"]
+    assert "到账" not in legacy["summary"]
+    assert explain_contract_execution(contract_id, observer="user:alice", rule_id="r_ev", as_of=T1) == legacy
+    assert _fingerprint() == fingerprint_after_strip
+
+
+# ---------------------------------------------------------------------------
+# 14: scaled_legs / ledger reconciliation conflict
+# ---------------------------------------------------------------------------
+
+
+def test_14_scaled_legs_ledger_mismatch_is_flagged_not_hidden(env):
+    """A recorded scaled leg that disagrees with the committed ledger is conflict."""
+
+    room = env.new_room()
+    env.set_time(T0)
+    create_account("user:alice", owner_type="user", initial_cash=10000.0)
+    create_account("user:bob", owner_type="user", initial_cash=0.0)
+    service = _service()
+    contract_id = _simple_contract(
+        service,
+        rule_id="r_mismatch",
+        transfers=[_transfer("user:alice", "user:bob", 5.0)],
+        parties=["user:alice", "user:bob"],
+        required_signers=["user:alice"],
+        creator="user:alice",
+    )
+    service.run_rules(contract_id=contract_id, actor_id="user:alice")
+    assert get_snapshot("user:alice").cash == pytest.approx(9995.0)
+    clean = explain_contract_execution(contract_id, observer="user:alice", rule_id="r_mismatch")
+    assert clean["transfer_evidence"]["scaled_ledger_reconciliation"]["matches"] is True
+    assert clean["claims"]["can_claim_money_arrived"] is True
+
+    rows = _rule_event_rows(contract_id)
+    assert len(rows) == 1
+    payload = json.loads(json.dumps(rows[0]["payload"]))
+    assert payload["transfer_evidence"]["scaled_legs"][0]["quantity"] == pytest.approx(5.0)
+    payload["transfer_evidence"]["scaled_legs"][0]["quantity"] = 4.0
+    conn = get_connection()
+    with conn:
+        conn.execute(
+            "UPDATE events SET payload_json = ? WHERE event_id = ?",
+            (json.dumps(payload, ensure_ascii=False), rows[0]["event_id"]),
+        )
+    conflict = explain_contract_execution(contract_id, observer="user:alice", rule_id="r_mismatch")
+    te = conflict["transfer_evidence"]
+    reconciliation = te["scaled_ledger_reconciliation"]
+    assert reconciliation["matches"] is False
+    assert [item["quantity"] for item in reconciliation["unmatched_scaled"]] == [pytest.approx(4.0)]
+    assert [item["quantity"] for item in reconciliation["unmatched_ledger"]] == [pytest.approx(5.0)]
+    assert any(
+        item["code"] == "scaled_legs_ledger_mismatch" for item in conflict["evidence_conflicts"]
+    )
+    assert any(item["code"] == "scaled_legs_ledger_mismatch" for item in conflict["unknowns"])
+    # Formula (from quantity_reads/required) and ledger actual remain separate
+    # facts; the mismatching scaled record is flagged, not silently preferred.
+    assert conflict["formula"]["status"] == "known"
+    assert conflict["formula"]["cash_total"] == pytest.approx(5.0)
+    assert conflict["actual"]["state"] == "evidence_conflict"
+    assert conflict["actual"]["cash_total"] == pytest.approx(5.0)
+    assert conflict["claims"]["can_claim_money_arrived"] is False
+    assert conflict["coverage"]["degraded"] is True
+    assert conflict["coverage"]["complete"] is False
+    assert "scaled_legs_ledger_mismatch" in conflict["coverage"]["missing"]
+    assert explain_contract_execution(
+        contract_id, observer="user:alice", rule_id="r_mismatch"
+    ) == conflict
+    assert get_snapshot("user:alice").cash == pytest.approx(9995.0)
 
 
 # ---------------------------------------------------------------------------
