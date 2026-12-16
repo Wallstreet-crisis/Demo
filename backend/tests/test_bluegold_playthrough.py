@@ -2238,3 +2238,29 @@ def test_public_chronicle_requires_explicit_public_flag(env):
     assert "UNMARKED-LEAK" not in texts
     assert "PRIVATE-NOTE" not in texts
     assert any("蓝金矿业公开征集" in text for text in texts)
+
+
+def test_late_closing_uses_actual_event_time_not_clamped_deadline(env):
+    room = env.room
+    env.set_time(D1)
+    env.start(room)
+    _claim_all(env, room)
+    env.set_time(D2_12)
+    env.resolve(room)
+    env.set_time(D2_15)
+    contracts = env.player_contracts("user:bluegold", room)
+    repayment = _find_contract(contracts, "次日偿还")
+    closing = _find_contract(contracts, "一揽子交割")
+    _sign_activate(env, room, repayment["contract_id"])
+    _sign_activate(env, room, closing["contract_id"])
+    env.set_time("2026-12-17T17:00:00+00:00")
+    _run(env, room, closing["contract_id"])
+    assert _contract(env, room, closing["contract_id"])["status"] == "DEFAULTED"
+    env.set_time(D3_12)
+    final = env.next_day(room)
+    assert final["outcome"]["project_succeeded"] is False
+    closing_entries = [
+        entry for entry in env.chronicle(room)["entries"] if entry["kind"] == "closing"
+    ]
+    assert len(closing_entries) == 1
+    assert closing_entries[0]["at"] == "2026-12-17T17:00:00+00:00"

@@ -1744,8 +1744,6 @@ class BlueGoldScenarioService:
                 }
             )
             fact_time = self._last_contract_event_time(closing_id, times["deadline"])
-            if fact_time > times["deadline"]:
-                fact_time = times["deadline"]
             result_card, result_variant = self._public_news(
                 kind="MAJOR_EVENT",
                 text=PUBLIC_RESULT_SUCCESS,
@@ -1823,8 +1821,6 @@ class BlueGoldScenarioService:
                 if defaulted_closing
                 else times["deadline"]
             )
-            if fact_time > times["deadline"]:
-                fact_time = times["deadline"]
             result_card, result_variant = self._public_news(
                 kind="MAJOR_EVENT",
                 text=failure_text,
