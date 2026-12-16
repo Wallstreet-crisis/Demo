@@ -176,7 +176,7 @@ def _brief_text(role: str, *, seed: int, credential_id: str, customer_offer: flo
     if role == "bank":
         return (
             "【公民银行席位·仅本人可见】你方可调动项目资金 22 万信用点；愿放款 18 万，次日连本带息收 20 万。"
-            "放款前必须核验有效运力。旧项目已占用你行人员：若新项目流产，旧业务额外损失 4 万信用点，"
+            f"放款前必须核验有效运力。旧项目已占用你行人员：若新项目流产，旧业务额外损失 {_wan(OLD_PROJECT_LOSS)} 万信用点，"
             "由外部市场结算，不计入蓝金债务；别人不知道这笔损失。任何费用与放款之和不得超过 22 万。"
             f"无人能强迫你贷款。密记：{marker}。"
         )
@@ -501,7 +501,7 @@ def bank_decision(
                 "reason": "no_transferable_capacity_presented_yet",
             },
             "rationale": (
-                "旧项目若因新项目流产将外部损失 4 万；情报费 1 万是低价尽调。"
+                f"旧项目若因新项目流产将外部损失 {_wan(own_old_project_loss)} 万；情报费 1 万是低价尽调。"
                 "放款前必须核验有效且可转让的备用船期，目前尚未收到。"
             ),
         }
@@ -543,7 +543,7 @@ def bank_decision(
         },
         "visible_evidence": {**evidence, "reasons": reasons},
         "rationale": (
-            "成功时从开局计净额 = 20 - 18 - 2 - 1 = -1 万，优于项目流产时旧业务外部损失 -4 万；"
+            f"成功时从开局计净额 = 20 - 18 - 2 - 1 = -1 万，优于项目流产时旧业务外部损失 -{_wan(own_old_project_loss)} 万；"
             "资金上限 22 万覆盖放款与两项费用。当前证据支持放款。"
             if accept
             else "未取得可转让的有效运力证明，或资金/收益条件不满足；银行拒绝放款。"
@@ -810,7 +810,10 @@ def next_day_inflow_terms() -> Dict[str, Any]:
 
 def old_project_loss_terms() -> Dict[str, Any]:
     return {
-        "memo": "新项目流产时，银行旧项目在外部市场额外损失 4 万；由外部市场结算，不是蓝金债务。",
+        "memo": (
+            f"新项目流产时，银行旧项目在外部市场额外损失 {_wan(OLD_PROJECT_LOSS)} 万；"
+            "由外部市场结算，不是蓝金债务。"
+        ),
         "rules": [
             {
                 "rule_id": "r_old_loss",
@@ -1886,6 +1889,11 @@ class BlueGoldScenarioService:
         sale_status = self._contract_status(sale_id)
         inflow_status = self._contract_status(inflow_id)
         old_loss_status = self._contract_status(old_loss_id)
+        old_loss_received = (
+            self._contract_cash_received(old_loss_id, OLD_PROJECT_ACCOUNT)
+            if old_loss_id
+            else 0.0
+        )
         succeeded = bool(outcome.get("project_succeeded"))
         branch = state["inputs"]["external_outcome"]
         customer_offer = float(state["inputs"]["customer_offer"])
@@ -2017,12 +2025,18 @@ class BlueGoldScenarioService:
 
         # ---- bank ----
         bank_refused: List[str] = []
+        if old_loss_received > 0:
+            old_loss_sentence = (
+                f"旧项目外部损失 {_wan(old_loss_received)} 万由外部市场结算，不计入蓝金债务。"
+            )
+        else:
+            old_loss_sentence = "旧项目外部损失未从项目账户支付，不计入蓝金债务。"
         if succeeded:
             bank_review = (
                 "【公民银行私人复盘】你方项目账户开局 22 万信用点。你先支付情报费 1 万；"
                 "核验备用船期有效且物流同意让渡后，放款 18 万并代付运力费 2 万；次日收回 20 万。"
                 f"本次资金净流出 {_wan(-bank_delta)} 万（较开局 {_wan(bank_delta)} 万）。"
-                "你避免了旧项目可能承担的四万损失。"
+                f"你避免了旧项目可能承担的 {_wan(OLD_PROJECT_LOSS)} 万损失。"
             )
         else:
             if closing_status == "DEFAULTED":
@@ -2030,8 +2044,8 @@ class BlueGoldScenarioService:
                 bank_review = (
                     "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万；"
                     "一揽子交割违约（备用船期失效或资金不足），你未放款、未支付运力费。"
-                    "旧项目外部损失 4 万由外部市场结算，不计入蓝金债务。"
-                    f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
+                    + old_loss_sentence
+                    + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
                 )
             elif bank_resolve.get("decision") == "REFUSE_LOAN":
                 bank_refused.append("拒绝放款：未取得可转让的有效运力证明")
@@ -2041,20 +2055,24 @@ class BlueGoldScenarioService:
                 bank_review = (
                     "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万；"
                     f"{reason}，你拒绝放款，未签署借款或运力费合约。"
-                    "旧项目外部损失 4 万由外部市场结算，不计入蓝金债务。"
-                    f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
+                    + old_loss_sentence
+                    + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
                 )
             else:
                 bank_refused.append("未放款：借款人未在截止前签齐并激活合约")
                 bank_review = (
                     "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万，"
                     "并已预签借款偿还合约与一揽子交割合约；但借款人未在截止前签齐并激活合约，"
-                    "未发生放款与运力费支付。旧项目外部损失 4 万由外部市场结算，不计入蓝金债务。"
-                    f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
+                    "未发生放款与运力费支付。"
+                    + old_loss_sentence
+                    + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
                 )
         bank_knows = [
             {
-                "fact": "own_project_cash=22万; loan=18万; repayment=20万; old_project_loss_if_project_fails=4万",
+                "fact": (
+                    "own_project_cash=22万; loan=18万; repayment=20万; "
+                    f"old_project_loss_if_project_fails={_wan(OLD_PROJECT_LOSS)}万"
+                ),
                 "source": "private_brief",
             },
             {"fact": "public_tender_terms=18/20/2/1万", "source": "public_tender"},

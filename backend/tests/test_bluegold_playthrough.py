@@ -912,7 +912,7 @@ def test_b1_public_private_boundaries_personal_history_and_restart(env):
 
     # Personal reviews landed only in the owning inbox.
     assert "【蓝金私人复盘】" in bg and "最终 68 万" in bg
-    assert "【公民银行私人复盘】" in bank and "四万损失" in bank
+    assert "【公民银行私人复盘】" in bank and "4 万损失" in bank
     assert "【轨道物流私人复盘】" in logistics and "最终 2 万" in logistics
     assert "【独立经纪人私人复盘】" in broker and "情报费 1 万" in broker
     assert "私人复盘" not in observer and "私人复盘" not in public_text
