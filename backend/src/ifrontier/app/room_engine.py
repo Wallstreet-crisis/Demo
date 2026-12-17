@@ -37,6 +37,14 @@ class RoomEngine:
         self.commonbot_emergency_runner: Optional[Any] = None
         self.chat_service: Optional[Any] = None
         self.contract_service: Optional[Any] = None
+        # Room-scoped information-economy services.  The attestation service
+        # is shared by the production scheduler (single tick owner) and the
+        # application query/command layer so they see the same persisted
+        # decisions and adapters.  Defaults are created explicitly during
+        # initialize_db, never lazily by read/query paths.
+        self.attestation_service: Optional[Any] = None
+        self.news_evidence_service: Optional[Any] = None
+        self._schedulers_started = False
 
     def _make_broadcaster(self):
         room_id_captured = self.room_id
@@ -60,6 +68,19 @@ class RoomEngine:
         try:
             # 1. Initialize schema
             init_schema()
+
+            # 1b. Explicitly initialize the default certification agencies
+            # (issuer + independent reviewer) at this room's economic instant.
+            # This is the only place that lazily seeds them: read-only credit
+            # and evidence queries must never create world state.  Repeated
+            # room starts are idempotent and create no duplicate accounts,
+            # events or money (all initial balances remain zero).
+            from ifrontier.services.attestation_world import (
+                ensure_room_attestation_world,
+            )
+            from ifrontier.services.game_time import economic_now
+
+            ensure_room_attestation_world(now=economic_now())
             
             from ifrontier.app.api import _news_service
 
@@ -120,6 +141,8 @@ class RoomEngine:
                 )
 
     def start_schedulers(self):
+        if self._schedulers_started or self.contract_scheduler is not None:
+            return
         broadcaster = self._make_broadcaster()
         get_size = self._get_room_channel_size()
 
@@ -138,6 +161,8 @@ class RoomEngine:
         from ifrontier.services.chat import ChatService
         from ifrontier.services.contracts import ContractService
         from ifrontier.services.market_analytics import get_market_trends
+        from ifrontier.services.attestation_services import AttestationService
+        from ifrontier.services.news_evidence import NewsEvidenceService
 
         # 为每个房间创建独立的事件存储和服务实例，确保房间隔离
         room_event_store = SqliteEventStore()
@@ -145,6 +170,18 @@ class RoomEngine:
         room_news_service = NewsService(room_event_store)
         room_chat_service = ChatService(event_store=room_event_store)
         room_news_tick_engine = NewsTickEngine(room_event_store, room_news_service, broadcaster=broadcaster)
+        # The scheduler and application layer share one room-scoped
+        # attestation service.  ensure_defaults=False: defaults were created
+        # explicitly by initialize_db; a scheduler start must not silently
+        # write world state if a room skipped initialization.
+        room_attestation_service = AttestationService(
+            event_store=room_event_store,
+            ensure_defaults=False,
+        )
+        room_news_evidence_service = NewsEvidenceService(
+            event_store=room_event_store,
+            attestation=room_attestation_service,
+        )
         room_commonbot_emergency_runner = CommonBotEmergencyRunner(
             news=room_news_service,
             event_store=room_event_store,
@@ -170,6 +207,8 @@ class RoomEngine:
         self.chat_service = room_chat_service
         self.news_tick_engine = room_news_tick_engine
         self.commonbot_emergency_runner = room_commonbot_emergency_runner
+        self.attestation_service = room_attestation_service
+        self.news_evidence_service = room_news_evidence_service
 
         ai_mode = bool(game_settings.get("ai_simulation_mode", False))
         news_interval = int(game_settings.get("small_news_interval_seconds", 60))
@@ -177,6 +216,7 @@ class RoomEngine:
 
         self.contract_scheduler = ContractRuleScheduler(
             contract_service=room_contract_service,
+            attestation_service=room_attestation_service,
             tick_interval_seconds=1.0,
             batch_size=50,
             max_concurrency=5,
@@ -245,10 +285,25 @@ class RoomEngine:
             self.market_maker_scheduler.start()
             self.hosting_scheduler.start()
             self.victory_scheduler.start()
+            self._schedulers_started = True
         finally:
             room_id_var.reset(token)
 
     async def stop_schedulers(self):
+        if not self._schedulers_started and not any(
+            scheduler is not None
+            for scheduler in (
+                self.contract_scheduler,
+                self.news_scheduler,
+                self.market_session_scheduler,
+                self.market_maker_scheduler,
+                self.hosting_scheduler,
+                self.victory_scheduler,
+            )
+        ):
+            # Still close any room connections for a partially started engine.
+            self._close_room_connections()
+            return
         tasks = []
         if self.victory_scheduler: tasks.append(self.victory_scheduler.stop())
         if self.hosting_scheduler: tasks.append(self.hosting_scheduler.stop())
@@ -259,10 +314,35 @@ class RoomEngine:
         
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.contract_scheduler = None
+        self.news_scheduler = None
+        self.market_session_scheduler = None
+        self.market_maker_scheduler = None
+        self.hosting_scheduler = None
+        self.victory_scheduler = None
+        self.attestation_service = None
+        self.news_evidence_service = None
+        self._schedulers_started = False
             
         # 释放 SQLite 数据库连接，允许被外部（如 shutil.rmtree）删除
+        self._close_room_connections()
+
+    def _close_room_connections(self) -> None:
+        """Close every thread's cached SQLite connection for this room.
+
+        Schedulers run ticks in worker threads while HTTP handlers use the
+        event-loop thread; closing only the current thread's connection left
+        stale handles / stale data in reused worker threads after a room was
+        stopped, deleted or reopened.
+        """
         from ifrontier.infra.sqlite.db import close_connection
-        close_connection(self.room_id)
+        try:
+            from ifrontier.infra.sqlite.db import close_room_connections
+
+            close_room_connections(self.room_id)
+        except ImportError:
+            close_connection(self.room_id)
 
 
 class RoomManager:
@@ -278,8 +358,17 @@ class RoomManager:
             engine = RoomEngine(room_id)
             
             # 使用 await to_thread 来执行同步的 DB 初始化
-            await asyncio.to_thread(engine.initialize_db)
-            engine.start_schedulers()
+            try:
+                await asyncio.to_thread(engine.initialize_db)
+                engine.start_schedulers()
+            except Exception:
+                # A failed startup must not leave partial schedulers or worker
+                # thread connections behind for the next activation attempt.
+                try:
+                    await engine.stop_schedulers()
+                except Exception:
+                    pass
+                raise
             
             self._rooms[room_id] = engine
 
