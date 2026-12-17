@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.ledger import get_snapshot
+from ifrontier.services.account_authority import account_readable_by
 from ifrontier.services.game_time import economic_now
 from .sources import (
     SCHEMA_VERSION,
@@ -233,8 +234,10 @@ def explain_account_period(
     if to_at is not None and _parse_dt(to_at) is None:
         raise ValueError("invalid to_at")
     account = _norm(account_id)
-    obs = _norm(observer)
-    if not account or obs != account:
+    # Only the account's owner/controller may read its private period view
+    # (user:<name> for itself; project:<name> for user:<name> and itself).
+    # The same generic denial is returned for unauthorised and missing targets.
+    if not account or not account_readable_by(observer, account):
         return _denial(explanation, observer, as_of=as_of)
     try:
         snapshot = get_snapshot(account)

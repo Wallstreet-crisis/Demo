@@ -551,12 +551,35 @@ def test_mutually_exclusive_conditional_incomes_are_not_summed_as_certain(env):
             observer="user:recipient",
             execution_event_id=second_event_id,
         )
+        second_payer_event = explain_contract_execution(
+            cids[1],
+            observer="user:payer",
+            execution_event_id=second_event_id,
+        )
     assert first["actual_totals"]["cash_total"] == pytest.approx(60000.0)
     assert second["actual_totals"]["cash_total"] == 0.0
     assert second_event["condition"]["result"] is False
-    if second_event["condition"].get("readings"):
-        reading = second_event["condition"]["readings"][0]
-        assert reading["ref"] == "cash:user:payer"
-        assert reading["value"] == pytest.approx(40000.0)
+    # The recipient is a contract party but not the payer: overall condition
+    # result is visible; the payer's recorded cash reading is withheld.
+    reading = second_event["condition"]["readings"][0]
+    assert reading["ref"] == "cash:user:payer"
+    assert reading["value"] is None
+    assert reading["value_status"] == "insufficient_permission"
+    recipient_comparison = second_event["condition"]["recorded_comparisons"][0]
+    assert recipient_comparison["left_value"] is None
+    assert recipient_comparison["right_value"] is None
+    assert recipient_comparison["result"] is None
+    assert recipient_comparison["permission"] == "insufficient_permission"
+    # Condition false: no transfer was attempted, so no transfer evidence exists.
+    assert second_event["transfer_evidence"]["present"] is False
+    assert "40000" not in json.dumps(second_event, ensure_ascii=False)
+    # The payer (account owner) still sees the real execution-time reading.
+    payer_reading = second_payer_event["condition"]["readings"][0]
+    assert payer_reading["ref"] == "cash:user:payer"
+    assert payer_reading["value"] == pytest.approx(40000.0)
+    payer_comparison = second_payer_event["condition"]["recorded_comparisons"][0]
+    assert payer_comparison["left_value"] == pytest.approx(40000.0)
+    assert payer_comparison["right_value"] == 60000.0
+    assert payer_comparison["result"] is False
     assert period["reconciliation"]["cash_delta_period"] == pytest.approx(60000.0)
     assert len(period["flows"]) == 1

@@ -54,6 +54,7 @@ from .transfers import (
     _formula_from_transfer_evidence,
     _reconcile_scaled_legs,
 )
+from .access import EvidenceAccess
 
 
 def _build_execution(
@@ -84,6 +85,9 @@ def _build_execution(
         if isinstance(payload.get("transfer_evidence"), dict)
         else None
     )
+    # Observer-scoped access: private readings/availability/shortfall are only
+    # disclosed to the account owner/controller (see explanations.access).
+    access = EvidenceAccess(observer, contract_id=contract_id, row=row, events=events)
     if is_rule:
         rule_id: Optional[str] = str(payload.get("rule_id") or "") or None
         executed = payload.get("executed") is True
@@ -423,6 +427,10 @@ def _build_execution(
             "consistency": "not_applicable",
             "notes": [],
         }
+    # Withhold recorded values, comparison values/branch results and derived
+    # bounds for references the observer cannot read.  The overall condition
+    # result and the expression (contract terms) stay visible to parties.
+    condition = access.redact_condition_block(condition)
 
     # Ledger / actual legs.
     entries = _ledger_entries_for_event(settlement_id) if settlement_id else []
@@ -451,12 +459,16 @@ def _build_execution(
         fill_ratio=fill_ratio,
         fill_ratio_source=fill_source,
     )
+    # Formula obligations derived from withheld reads/shortfalls are withheld
+    # per group; literal/term-derived amounts and actual paid legs survive.
+    formula = access.redact_formula(formula, transfer_evidence=transfer_evidence)
     formula_all_zero: Optional[bool] = None
     if formula.get("status") == "known":
         groups = formula.get("by_group") or []
-        formula_all_zero = all(
-            abs(_finite(group.get("quantity")) or 0.0) <= _EPS for group in groups
-        )
+        if all(_finite(group.get("quantity")) is not None for group in groups):
+            formula_all_zero = all(
+                abs(_finite(group.get("quantity")) or 0.0) <= _EPS for group in groups
+            )
     formula_legs_annotated = _match_actual_to_formula(legs, formula.get("legs") or [], fill_ratio)
     scaled_reconciliation = _reconcile_scaled_legs(transfer_evidence, legs)
     if transfer_evidence is not None:
@@ -476,10 +488,23 @@ def _build_execution(
                     "note": "transfer_evidence.scaled_legs 与账本实际分录不一致；不能无矛盾地断言实付。",
                 }
             )
-    default_evidence = _default_evidence_view(
-        transfer_evidence,
-        fill_ratio=fill_ratio,
-        defaulted_event=defaulted_event,
+    required_allowed = {
+        (
+            _norm(group.get("from")),
+            str(group.get("asset_type") or "").upper(),
+            str(group.get("symbol") or ""),
+        )
+        for group in (formula.get("by_group") or [])
+        if isinstance(group, dict) and group.get("quantity") is not None
+    }
+    default_evidence = access.redact_default_evidence(
+        _default_evidence_view(
+            transfer_evidence,
+            fill_ratio=fill_ratio,
+            defaulted_event=defaulted_event,
+        ),
+        transfer_evidence=transfer_evidence,
+        required_allowed=required_allowed,
     )
     formula_missing_refs, formula_reads_per_spec = _formula_evidence_coverage(
         specs if executed else [], transfer_evidence
@@ -665,7 +690,13 @@ def _build_execution(
     if executed and formula.get("status") == "known":
         short = formula.get("shortfall_vs_actual")
         if short is not None:
-            short_abs = sum(abs(_finite(item.get("quantity")) or 0.0) for item in short.get("by_group") or [])
+            short_groups = short.get("by_group") or []
+            if any(item.get("quantity") is None for item in short_groups):
+                short_abs = float("inf")
+            else:
+                short_abs = sum(
+                    abs(_finite(item.get("quantity")) or 0.0) for item in short_groups
+                )
         else:
             short_abs = float("inf")
         if actual_state in {"paid", "executed_zero_paid"} and short_abs <= 1e-6:
@@ -850,6 +881,20 @@ def _build_execution(
         )
         + (["条款版本由事件顺序派生，数据库没有原生版本号。"] if terms_ok else []),
     }
+    if access.redacted:
+        # Redaction is an observer-scope limitation, not fabricated evidence.
+        # Entry counts and the contract outcome stay comparable across worlds
+        # that differ only in withheld private facts.
+        missing.append("insufficient_permission")
+        coverage["complete"] = False
+        coverage["full_historical_evidence"] = False
+        coverage["degraded"] = True
+        coverage["redacted"] = True
+        coverage["missing"] = sorted(set(missing))
+        coverage["notes"] = list(coverage["notes"]) + [
+            "部分读值/可用量/缺口因观察者权限不足已脱敏（insufficient_permission）；"
+            "未披露未授权原值，旧档无证据仍保持 unknown。"
+        ]
 
     # Recorded claims: never economic evidence.
     recorded_claims: Optional[Dict[str, Any]] = None
@@ -1004,6 +1049,70 @@ def _build_execution(
             }
         )
 
+    transfer_evidence_block = {
+        "present": transfer_evidence is not None,
+        "source": (
+            "contract.rule_executed.transfer_evidence"
+            if transfer_evidence is not None
+            else "not_recorded"
+        ),
+        "quantity_reads": (
+            [dict(item) for item in transfer_evidence.get("quantity_reads") or [] if isinstance(item, dict)]
+            if transfer_evidence is not None
+            else []
+        ),
+        "availability": (
+            [dict(item) for item in transfer_evidence.get("availability") or [] if isinstance(item, dict)]
+            if transfer_evidence is not None
+            else []
+        ),
+        "min_fill_ratio": (
+            _finite(transfer_evidence.get("min_fill_ratio"))
+            if transfer_evidence is not None
+            else None
+        ),
+        "raw_global_ratio": (
+            _finite(transfer_evidence.get("raw_global_ratio"))
+            if transfer_evidence is not None
+            else None
+        ),
+        "global_ratio": (
+            _finite(transfer_evidence.get("global_ratio"))
+            if transfer_evidence is not None
+            else None
+        ),
+        "fill_ratio": fill_ratio,
+        "right_indivisible": (
+            bool(transfer_evidence.get("right_indivisible"))
+            if transfer_evidence is not None
+            else None
+        ),
+        "shortfall_by_from": (
+            transfer_evidence.get("shortfall_by_from")
+            if transfer_evidence is not None
+            else {}
+        )
+        or {},
+        "scaled_legs": (
+            [dict(item) for item in transfer_evidence.get("scaled_legs") or [] if isinstance(item, dict)]
+            if transfer_evidence is not None
+            else []
+        ),
+        "scaled_ledger_reconciliation": scaled_reconciliation,
+        "formula_reads_by_spec": formula_reads_per_spec,
+        "note": (
+            "以下字段来自事件执行时的 transfer_evidence；公式应付取 quantity_reads/availability.required，"
+            "scaled_legs 为缩放后待划拨腿并须与账本分录逐腿对平，实付仍以账本为准。"
+            if transfer_evidence is not None
+            else "旧事件没有 transfer_evidence；公式/缩放/违约原因按账本与（如存在的）CONTRACT_DEFAULTED 回退，"
+            "执行时的读值与缩放腿不可考。"
+        ),
+    }
+    if transfer_evidence is not None:
+        transfer_evidence_block = access.redact_transfer_evidence(
+            transfer_evidence_block, required_allowed=required_allowed
+        )
+
     return {
         "schema": SCHEMA_VERSION,
         "explanation": "contract_execution",
@@ -1080,65 +1189,7 @@ def _build_execution(
         "graphs": graphs,
         "claims": claims,
         "recorded_claims": recorded_claims,
-        "transfer_evidence": {
-            "present": transfer_evidence is not None,
-            "source": (
-                "contract.rule_executed.transfer_evidence"
-                if transfer_evidence is not None
-                else "not_recorded"
-            ),
-            "quantity_reads": (
-                [dict(item) for item in transfer_evidence.get("quantity_reads") or [] if isinstance(item, dict)]
-                if transfer_evidence is not None
-                else []
-            ),
-            "availability": (
-                [dict(item) for item in transfer_evidence.get("availability") or [] if isinstance(item, dict)]
-                if transfer_evidence is not None
-                else []
-            ),
-            "min_fill_ratio": (
-                _finite(transfer_evidence.get("min_fill_ratio"))
-                if transfer_evidence is not None
-                else None
-            ),
-            "raw_global_ratio": (
-                _finite(transfer_evidence.get("raw_global_ratio"))
-                if transfer_evidence is not None
-                else None
-            ),
-            "global_ratio": (
-                _finite(transfer_evidence.get("global_ratio"))
-                if transfer_evidence is not None
-                else None
-            ),
-            "fill_ratio": fill_ratio,
-            "right_indivisible": (
-                bool(transfer_evidence.get("right_indivisible"))
-                if transfer_evidence is not None
-                else None
-            ),
-            "shortfall_by_from": (
-                transfer_evidence.get("shortfall_by_from")
-                if transfer_evidence is not None
-                else {}
-            )
-            or {},
-            "scaled_legs": (
-                [dict(item) for item in transfer_evidence.get("scaled_legs") or [] if isinstance(item, dict)]
-                if transfer_evidence is not None
-                else []
-            ),
-            "scaled_ledger_reconciliation": scaled_reconciliation,
-            "formula_reads_by_spec": formula_reads_per_spec,
-            "note": (
-                "以下字段来自事件执行时的 transfer_evidence；公式应付取 quantity_reads/availability.required，"
-                "scaled_legs 为缩放后待划拨腿并须与账本分录逐腿对平，实付仍以账本为准。"
-                if transfer_evidence is not None
-                else "旧事件没有 transfer_evidence；公式/缩放/违约原因按账本与（如存在的）CONTRACT_DEFAULTED 回退，"
-                "执行时的读值与缩放腿不可考。"
-            ),
-        },
+        "transfer_evidence": transfer_evidence_block,
         "default_evidence": default_evidence,
         "evidence_conflicts": evidence_conflicts,
         "unknowns": unknowns,

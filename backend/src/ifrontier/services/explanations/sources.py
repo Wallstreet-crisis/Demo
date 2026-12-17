@@ -8,6 +8,7 @@ from ifrontier.infra.sqlite import rights as rights_db
 from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.services.game_time import economic_now, parse_time_utc
+from .access import contract_readable_by as _contract_readable_by
 
 
 SCHEMA_VERSION = "economic_explanation.v1"
@@ -480,65 +481,24 @@ def _contract_context(contract_id: str) -> Tuple[Optional[Any], List[Dict[str, A
     return row, events
 
 
-def _row_party_tokens(row: Any) -> set:
-    tokens: set = set()
-    if row is None:
-        return tokens
-    for value in (
-        list(getattr(row, "parties", None) or [])
-        + list(getattr(row, "required_signers", None) or [])
-        + list(getattr(row, "invited_parties", None) or [])
-        + list(getattr(row, "signed_parties", None) or [])
-        + [getattr(row, "creator_id", None)]
-    ):
-        norm = _norm(value)
-        if norm:
-            tokens.add(norm)
-    return tokens
-
-
 def _contract_authorised(
     observer: Any,
     row: Any,
     events: Sequence[Dict[str, Any]],
 ) -> bool:
-    obs = _norm(observer)
-    if not obs:
-        return False
-    tokens = _row_party_tokens(row)
-    for event in events:
-        payload = event.get("payload") or {}
-        ltype = event.get("logical_type")
-        if ltype == _CREATED_EVENT:
-            for key in ("parties", "required_signers"):
-                values = payload.get(key)
-                if isinstance(values, list):
-                    for value in values:
-                        norm = _norm(value)
-                        if norm:
-                            tokens.add(norm)
-        if ltype in {"contract.signed", "contract.joined", "contract.activated", "contract.terminated"}:
-            for key in ("signer", "joiner", "actor_id", "terminated_by"):
-                norm = _norm(payload.get(key))
-                if norm:
-                    tokens.add(norm)
-            actor = _norm(_event_actor_id(event))
-            if actor and not actor.startswith("system:"):
-                tokens.add(actor)
-        if ltype == "contract.invited":
-            for key in ("invitee", "invited_by"):
-                norm = _norm(payload.get(key))
-                if norm:
-                    tokens.add(norm)
-        if ltype == "contract.proposal_created":
-            norm = _norm(payload.get("proposer"))
-            if norm:
-                tokens.add(norm)
-        if ltype == "contract.proposal_approved":
-            norm = _norm(payload.get("approver"))
-            if norm:
-                tokens.add(norm)
-    return obs in tokens
+    """Readability follows current contract standing, not historical actors.
+
+    See ``explanations.access.contract_readable_by``.  A historical
+    ``invited_by``/``terminated_by``/actor is not granted access merely by
+    having touched the contract; current parties, required/signed signers,
+    invited parties and the creator are, and invitees may read the terms while
+    deciding whether to sign.  A missing contract row falls back to the
+    archived lifecycle identities (never arbitrary event actors).
+    """
+
+    if row is not None:
+        return _contract_readable_by(observer, getattr(row, "contract_id", None), row=row, events=events)
+    return _contract_readable_by(observer, None, events=events)
 
 
 def _normalise_denial_for_observer(

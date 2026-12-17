@@ -944,16 +944,20 @@ def test_04_pool_formula_12_16_19_20_28_and_independent_debt(env):
     for pool, main, guarantee, seller_total in cases:
         expected_gap = 20.0 - seller_total
         tag = str(int(pool))
-        pool_account = f"project:pool{tag}"
-        guarantor = f"project:guarantor{tag}"
+        # The observer is the controller of both paying accounts:
+        # ``user:actor`` owns its own account and controls ``project:actor``
+        # (``project:<name>`` -> ``user:<name>`` in account_authority).  This
+        # keeps the real project-account payment path while giving the
+        # observer read authority over the recorded cash readings/availability
+        # (evidence redaction specifically withholds those from non-owners).
+        pool_account = f"user:actor{tag}"
+        guarantor = f"project:actor{tag}"
         seller = f"external:seller{tag}"
-        actor = f"user:actor{tag}"
-        create_account(pool_account, owner_type="project", initial_cash=pool)
+        actor = pool_account
+        create_account(pool_account, owner_type="user", initial_cash=pool)
         create_account(guarantor, owner_type="project", initial_cash=4.0)
         # ensure the seller account exists so the ledger can be audited
         create_account(seller, owner_type="external", initial_cash=0.0)
-        # actor signing identity (small personal account, not part of the flow)
-        create_account(actor, owner_type="user", initial_cash=0.0)
         main_expr = {"op": "min", "args": [20, {"var": f"cash:{pool_account}"}]}
         guarantee_expr = {
             "op": "min",
@@ -978,7 +982,7 @@ def test_04_pool_formula_12_16_19_20_28_and_independent_debt(env):
                 _transfer(pool_account, seller, {"expr": main_expr}),
                 _transfer(guarantor, seller, {"expr": guarantee_expr}),
             ],
-            parties=[pool_account, guarantor, seller, actor],
+            parties=[pool_account, guarantor, seller],
             required_signers=[actor],
             creator=actor,
             default_policy={"params": {"min_fill_ratio": 1.0}},
@@ -1393,7 +1397,8 @@ def test_08_same_structure_different_names_no_usage_claim(env):
                 _transfer("user:owner", "user:buyer", 1.0, asset_type="RIGHT", symbol=credential_id),
             ],
             parties=["user:owner", "user:buyer"],
-            required_signers=["user:owner"],
+            # Every payer's controller must sign the contract (auth-debit P0).
+            required_signers=["user:owner", "user:buyer"],
             creator="user:owner",
             title=title,
             memo=memo,
@@ -1719,7 +1724,8 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
                 _transfer("user:owner", buyer, 1.0, asset_type="RIGHT", symbol="right:shared"),
             ],
             parties=["user:owner", "user:buyer1", "user:buyer2"],
-            required_signers=["user:owner"],
+            # Every payer's controller must sign the contract (auth-debit P0).
+            required_signers=["user:owner", buyer],
             creator="user:owner",
             title=title,
             default_policy={"params": {"min_fill_ratio": 1.0}},
@@ -1772,14 +1778,28 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
     # Formula due = buyer2's 7 cash + owner's 1 right; nothing paid.
     assert r2["formula"]["cash_total"] == pytest.approx(7.0)
     assert r2["actual"]["cash_total"] == pytest.approx(0.0)
-    assert r2["formula"]["shortfall_vs_actual"]["cash_total"] == pytest.approx(7.0)
-    assert r2["formula"]["shortfall_event"]["cash_total"] == pytest.approx(7.0)
+    # The owner (observer) may see its own right shortfall, but buyer2's cash
+    # shortfall is withheld (evidence minimal disclosure): the aggregate cash
+    # totals are therefore unavailable while the per-payer rows keep their
+    # entry counts with ``quantity=None`` for the withheld payer.
+    shortfall_vs_actual = r2["formula"]["shortfall_vs_actual"]
+    assert shortfall_vs_actual["cash_total"] is None
+    shortfall_by_from = {item["from"]: item for item in shortfall_vs_actual["by_group"]}
+    assert shortfall_by_from["user:buyer2"]["quantity"] is None
+    assert shortfall_by_from["user:owner"]["quantity"] == pytest.approx(1.0)
+    shortfall_event = r2["formula"]["shortfall_event"]
+    assert shortfall_event["cash_total"] is None
+    shortfall_event_by_from = {item["from"]: item for item in shortfall_event["by_group"]}
+    assert shortfall_event_by_from["user:buyer2"]["quantity"] is None
+    assert shortfall_event_by_from["user:owner"]["quantity"] == pytest.approx(1.0)
     # The recorded availability names the reason: the owner no longer holds the
     # exclusive right; the indivisible right then forces the whole group to 0.
     default_evidence = r2["default_evidence"]
     assert default_evidence["present"] is True
     assert default_evidence["default_occurred"] is True
-    assert default_evidence["reason_codes"] == ["right_not_held"]
+    # buyer2's availability reason is not readable by the owner (it was "ok"
+    # but is still withheld); the owner's own right_not_held reason stays.
+    assert set(default_evidence["reason_codes"]) == {"insufficient_permission", "right_not_held"}
     # This contract also sets min_fill_ratio=1.0, so both policy causes apply;
     # the primary availability reason is still the recorded right_not_held.
     assert default_evidence["policy_causes"] == ["min_fill_ratio", "right_indivisible"]
@@ -1790,6 +1810,7 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
         for item in default_evidence["reasons"]
     )
     assert "right_not_held" in r2["summary"]
+    assert "insufficient_permission" in r2["summary"]
     assert not any(item["code"] == "default_reason_not_recorded" for item in r2["unknowns"])
     assert not any(item["code"] == "variable_reads_not_recorded" for item in r2["unknowns"])
     assert r2["formula"]["source"] == "transfer_evidence"
@@ -1833,7 +1854,8 @@ def test_11_shared_permit_no_double_count_and_ring_reconciles(env):
             _transfer("user:c", "user:a", 10.0),
         ],
         parties=["user:a", "user:b", "user:c"],
-        required_signers=["user:a"],
+        # Every payer's controller must sign the contract (auth-debit P0).
+        required_signers=["user:a", "user:b", "user:c"],
         creator="user:a",
         title="ring",
     )
@@ -1891,7 +1913,9 @@ def test_12_many_receipts_small_turn_reconcile_and_occupancy_evidence(env):
         title="99 regular receipts",
         rules=receipt_rules,
         parties=["external:payer", "user:trader"],
-        required_signers=["user:trader"],
+        # external:payer's controller is the account itself; it must sign
+        # (auth-debit P0).
+        required_signers=["user:trader", "external:payer"],
         creator="user:trader",
     )
     service.run_rules(contract_id=receipts, actor_id="user:trader")
@@ -2362,12 +2386,34 @@ def test_unauthorised_and_missing_targets_get_identical_generic_denial(env):
         missing_contract, observer="public", audience="public"
     )
     assert redacted == redacted_missing
-    # The authorised party still sees the same shared facts as the other party.
+    # Both parties see the same contract outcome / committed payment, while
+    # only the payer (account owner) sees the raw cash reading, availability
+    # details and default reason (evidence minimal disclosure, 设计 15 §三).
     alice = explain_contract_execution(secret_contract, observer="user:alice", rule_id="r_secret")
     bob = explain_contract_execution(secret_contract, observer="user:bob", rule_id="r_secret")
-    assert alice["summary"] == bob["summary"]
+    assert alice["execution"] == bob["execution"]
     assert alice["actual"] == bob["actual"]
-    assert alice["formula"] == bob["formula"]
+    assert alice["settlement"] == bob["settlement"]
+    assert alice["claims"] == bob["claims"]
+    assert alice["condition"]["result"] is True
+    assert bob["condition"]["result"] is True
+    # This contract's condition is the constant True, so there are no recorded
+    # condition readings; the private facts are availability/default reason.
+    assert alice["condition"]["readings"] == [] and bob["condition"]["readings"] == []
+    assert alice["transfer_evidence"]["availability"][0]["available"] == pytest.approx(500.0)
+    assert alice["transfer_evidence"]["availability"][0]["reason"] == "insufficient_cash"
+    assert "insufficient_cash" in alice["summary"]
+    assert bob["transfer_evidence"]["availability"][0]["available"] is None
+    assert bob["transfer_evidence"]["availability"][0]["ratio"] is None
+    assert bob["transfer_evidence"]["availability"][0]["reason"] == "insufficient_permission"
+    assert bob["transfer_evidence"]["availability"][0]["required"] == pytest.approx(12345.0)
+    assert bob["formula"]["cash_total"] == pytest.approx(12345.0)
+    assert bob["formula"]["shortfall_vs_actual"]["cash_total"] is None
+    assert alice["formula"]["shortfall_vs_actual"]["cash_total"] == pytest.approx(11845.0)
+    assert alice["summary"] != bob["summary"]
+    assert "insufficient_cash" not in bob["summary"]
+    assert "insufficient_permission" in bob["summary"]
+    assert bob["coverage"]["redacted"] is True
     # The bluegold role review is private to that role's actor.
     assert explain_role_review("bank", observer="user:bluegold")["status"] == "denied"
     assert explain_role_review("no-such-role", observer="user:bluegold")["status"] == "denied"

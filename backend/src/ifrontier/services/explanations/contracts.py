@@ -346,6 +346,15 @@ def explain_contract(
             "READ-ONLY: no writes to accounts, ledge, contracts, rights, events or game clock.",
         ],
     }
+    if any((item.get("coverage") or {}).get("redacted") for item in results):
+        coverage["complete"] = False
+        coverage["full_historical_evidence"] = False
+        coverage["degraded"] = True
+        coverage["redacted"] = True
+        coverage["notes"] = list(coverage["notes"]) + [
+            "部分读值/可用量/缺口因观察者权限不足已脱敏（insufficient_permission）；"
+            "未披露未授权原值，旧档无证据仍保持 unknown。"
+        ]
 
     # Evidence: row + visible events + execution ledger/right evidence (dedup).
     evidence: List[Dict[str, Any]] = []
