@@ -125,7 +125,7 @@ def _insert_contract(
                 json.dumps(["user:alice", "user:bob"]),
                 json.dumps(policy),
                 "{}",
-                "[]",
+                json.dumps(["user:alice", "user:bob"]),
                 "[]",
             ),
         )
