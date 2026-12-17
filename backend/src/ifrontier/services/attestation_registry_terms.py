@@ -9,6 +9,7 @@ from ifrontier.services.attestation_registry_common import (
     AttestationValidationError,
     DEFAULT_PROTOCOL_VERSION,
     DEFAULT_REVIEWER_ID,
+    MODE_EXCEPTION,
     MODES,
     MODE_PERIODIC,
     SERVICE_ACTIVE,
@@ -174,6 +175,20 @@ def _normalize_policy(
         allow_payout=False,
         allow_forfeit=False,
     )
+    # Experimental (default off): accept a challenge filed after the claim's
+    # ordinary challenge window but within the agreed responsibility period.
+    # This is per-case accepted terms only; it is not a global rule.  Old LATE
+    # semantics stay the same whenever ``allow`` is absent/false.
+    late_in = _json_mapping(cp_in.get("late_evidence"), name="challenge_policy.late_evidence")
+    late_track = str(late_in.get("track") or "LATE_EVIDENCE").strip().upper()
+    if late_track not in {"LATE_EVIDENCE", "RESPONSIBILITY"}:
+        raise AttestationValidationError(
+            "challenge_policy.late_evidence.track must be LATE_EVIDENCE or RESPONSIBILITY"
+        )
+    late_evidence = {
+        "allow": _bool_value(late_in.get("allow"), default=False),
+        "track": late_track,
+    }
 
     review_mode = str(
         rp_in.get("mode") or request.get("review_mode") or "INDEPENDENT"
@@ -283,6 +298,7 @@ def _normalize_policy(
             "on_uphold": uphold_rule,
             "on_overturn": overturn_rule,
             "on_insufficient": insufficient_rule,
+            "late_evidence": late_evidence,
         },
         "review": {
             "mode": review_mode,
@@ -392,6 +408,25 @@ def _normalize_terms(
     responsibility = _int_value(
         request.get("responsibility_period_seconds"), name="responsibility_period_seconds", default=0
     )
+    late_evidence_policy = (policy.get("challenge") or {}).get("late_evidence") or {}
+    if late_evidence_policy.get("allow"):
+        # Experimental per-case terms: late evidence / responsibility review is
+        # only meaningful when the accepted terms actually grant a separate
+        # responsibility period after the ordinary challenge window.  No
+        # global default is implied and NO_OBJECTION keeps its existing LATE
+        # semantics.
+        if responsibility <= 0:
+            raise AttestationValidationError(
+                "challenge_policy.late_evidence.allow requires responsibility_period_seconds > 0"
+            )
+        if mode not in {MODE_PERIODIC, MODE_EXCEPTION}:
+            raise AttestationValidationError(
+                "challenge_policy.late_evidence is only supported for PERIODIC and EXCEPTION cases"
+            )
+        if int((policy.get("challenge") or {}).get("window_seconds") or 0) <= 0:
+            raise AttestationValidationError(
+                "challenge_policy.late_evidence.allow requires challenge_window_seconds > 0"
+            )
     policy["report"] = {
         "interval_seconds": interval_int,
         "grace_seconds": grace,

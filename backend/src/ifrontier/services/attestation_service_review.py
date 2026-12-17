@@ -50,6 +50,14 @@ class _ReviewServiceMixin:
         basis = self._review_basis(
             reviewer=reviewer, result=result, materials_considered=materials_considered, review_level=int(challenge.get("review_level") or 1)
         )
+        prior_detail = challenge.get("ruling_detail") or {}
+        if prior_detail.get("late_evidence"):
+            # Experimental per-case late-evidence/responsibility track: keep the
+            # track visible on the appended statement's basis so the original
+            # report and the responsibility-stage review remain distinguishable.
+            basis["late_evidence"] = True
+            basis["track"] = prior_detail.get("track")
+            basis["filed_after_challengeable_until"] = True
         decision_key = f"review-claim:{challenge['challenge_id']}"
         common = {
             "decision_key": decision_key,
@@ -334,6 +342,11 @@ class _ReviewServiceMixin:
                 "original_conclusion": target["conclusion"] if target else None,
                 "replacement_claim": new_claim is not None,
             }
+            prior_detail = current.get("ruling_detail") or {}
+            if prior_detail.get("late_evidence"):
+                detail["late_evidence"] = True
+                detail["track"] = prior_detail.get("track")
+                detail["filed_after_challengeable_until"] = True
             store.update_row(
                 store.TABLE_CHALLENGES,
                 "challenge_id",
@@ -404,7 +417,11 @@ class _ReviewServiceMixin:
                     finance_outcome = self._overall_outcome_for_appeal(
                         challenge=current, claims=self._claim_rows_for_case(case["case_id"])
                     )
-                root = self._root_challenge(current)
+                # Reload the freshly written ruling detail (new_claim_id,
+                # conclusion, late-evidence track, ...) before settlement; the
+                # in-memory ``current`` predates the detail write above and
+                # would otherwise overwrite those audit fields in ruling_json.
+                root = self._root_challenge(_load_challenge(challenge_id) or current)
                 finance = self._settle_finances(
                     root_challenge=root,
                     challenge=current,

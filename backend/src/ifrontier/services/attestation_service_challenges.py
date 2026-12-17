@@ -128,6 +128,14 @@ class _ChallengeServiceMixin:
             raise AttestationStateError(f"case in status {case['status']} no longer accepts challenges")
         policy = case.get("policy") or {}
         challenge_policy = policy.get("challenge") or {}
+        mode = str(case.get("mode") or "")
+        late_policy = challenge_policy.get("late_evidence") or {}
+        late_evidence_track = str(late_policy.get("track") or "LATE_EVIDENCE").strip().upper()
+        late_evidence_allowed = bool(late_policy.get("allow")) and mode in {
+            reg.MODE_PERIODIC,
+            reg.MODE_EXCEPTION,
+        }
+        late_evidence_deadline = case.get("close_at")
         eligible = list(challenge_policy.get("eligible") or ["PARTIES"])
         if not self._challenger_eligible(challenger, case, service=service, reviewer=reviewer, eligible=eligible):
             _deny()
@@ -159,6 +167,8 @@ class _ChallengeServiceMixin:
                 "final": bool(existing.get("final")),
                 "deposit_amount": float(existing.get("deposit_amount") or 0.0),
                 "deposit_paid": bool(existing.get("deposit_paid")),
+                "late_evidence": bool((existing.get("ruling_detail") or {}).get("late_evidence")),
+                "track": (existing.get("ruling_detail") or {}).get("track"),
                 "challenge": self._challenge_view(existing, case=case, service=service, reviewer=reviewer),
                 "idempotent": True,
             }
@@ -174,9 +184,9 @@ class _ChallengeServiceMixin:
         parent: dict[str, Any] | None = None
         review_level = 1
         late = False
+        late_evidence = False
         no_review_reason: str | None = None
         target_claim_id: str | None = None
-        mode = str(case.get("mode") or "")
 
         if appeal_of:
             parent = _load_challenge(appeal_of)
@@ -224,7 +234,19 @@ class _ChallengeServiceMixin:
                 else:
                     until = target_claim.get("challengeable_until")
                     if until and now_dt > _parse_dt(until):
-                        late = True
+                        # Experimental per-case responsibility/late-evidence
+                        # track: a filing after the ordinary challenge window
+                        # is accepted while the agreed responsibility period
+                        # (case.close_at) is still open.  Otherwise it keeps
+                        # the old terminal LATE semantics.
+                        if (
+                            late_evidence_allowed
+                            and late_evidence_deadline
+                            and now_dt <= _parse_dt(late_evidence_deadline)
+                        ):
+                            late_evidence = True
+                        else:
+                            late = True
             else:
                 deadline_raw = case.get("challenge_deadline") or case.get("observation_end")
                 if deadline_raw and now_dt > _parse_dt(deadline_raw):
@@ -279,6 +301,8 @@ class _ChallengeServiceMixin:
                     "final": bool(existing.get("final")),
                     "deposit_amount": float(existing.get("deposit_amount") or 0.0),
                     "deposit_paid": bool(existing.get("deposit_paid")),
+                    "late_evidence": bool((existing.get("ruling_detail") or {}).get("late_evidence")),
+                    "track": (existing.get("ruling_detail") or {}).get("track"),
                     "challenge": self._challenge_view(existing, case=case, service=service, reviewer=reviewer),
                     "idempotent": True,
                 }
@@ -363,6 +387,8 @@ class _ChallengeServiceMixin:
                     "final": True,
                     "deposit_amount": 0.0,
                     "deposit_paid": False,
+                    "late_evidence": False,
+                    "track": None,
                     "challenge": self._challenge_view(stored, case=case, service=service, reviewer=reviewer),
                     "idempotent": False,
                 }
@@ -412,8 +438,21 @@ class _ChallengeServiceMixin:
                 "review_due_at": now_iso,
                 "ruled_at": None,
                 "ruling": None,
-                "ruling_reason": None,
-                "ruling_json": {"finance_settled": False},
+                "ruling_reason": (
+                    "late evidence accepted within the agreed responsibility period"
+                    if late_evidence
+                    else None
+                ),
+                "ruling_json": (
+                    {
+                        "finance_settled": False,
+                        "late_evidence": True,
+                        "track": late_evidence_track,
+                        "filed_after_challengeable_until": True,
+                    }
+                    if late_evidence
+                    else {"finance_settled": False}
+                ),
                 "final": 0,
                 "appeal_deadline": None,
                 "created_at": now_iso,
@@ -483,6 +522,8 @@ class _ChallengeServiceMixin:
                     "review_level": review_level,
                     "deposit_amount": deposit_amount,
                     "materials": material_ids,
+                    "late_evidence": bool(late_evidence),
+                    "track": late_evidence_track if late_evidence else None,
                 },
                 now=now_dt,
             )
@@ -495,6 +536,8 @@ class _ChallengeServiceMixin:
             "final": False,
             "deposit_amount": round(deposit_amount, 6),
             "deposit_paid": deposit_paid,
+            "late_evidence": bool(late_evidence),
+            "track": late_evidence_track if late_evidence else None,
             "challenge": self._challenge_view(stored, case=refreshed_case, service=service, reviewer=reviewer),
             "idempotent": False,
         }
