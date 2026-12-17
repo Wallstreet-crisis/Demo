@@ -54,6 +54,10 @@ SENSITIVE_PREFIXES = (
     "/social/",
     "/news/",
     "/players/",
+    # Information-economy application routes are always player-authenticated;
+    # handlers additionally derive the acting player from the token itself
+    # (and never from a body/query identity).
+    "/information",
 )
 ACTOR_FIELD_KEYS = frozenset(
     {
