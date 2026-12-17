@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900">
+<path fill="#22506a" d="M0 0H1440V900H0ZM90 84V640H1340V84Z" fill-rule="evenodd"/>
+<path fill="#16273c" fill-rule="evenodd" d="M0 0H1440V900H0ZM60 128V579Q60 680 160 680H1300Q1380 680 1380 610V128Z"/>
+<path d="M120 672V100M1320 678V100M655 680V100" stroke="#f04a25" stroke-width="30"/>
+<path d="M128 100V664M1328 100V665M664 100V680" stroke="#b22b23" stroke-width="12"/>
+<path fill="#152538" d="M0 535H1440V551H0ZM0 88H1440V118H0Z"/>
+<path fill="#e94420" d="M0 80H1440V97H0Z"/>
+<path stroke="#142439" stroke-width="4" fill="none" d="M26 70Q294 332 625 70M1320 74Q1070 231 755 63M1320 114Q1100 322 724 86"/>
+<text x="172" y="201" font-family="Arial" font-weight="900" font-size="50" fill="#fff9e6">07 /</text>
+<text x="177" y="234" font-size="19" font-weight="bold" fill="#182538">TIDAL THEATRE</text>
+<path fill="#ffc046" d="M0 640 1440 602V900H0Z"/>
+<path fill="#233449" d="M0 683 1440 657V900H0Z"/>
+<path fill="#374a5a" d="M0 780 1440 690V900H0Z"/>
+</svg>
