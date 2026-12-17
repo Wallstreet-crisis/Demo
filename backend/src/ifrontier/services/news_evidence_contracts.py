@@ -224,6 +224,9 @@ class _ContractEvidenceMixin:
         contract_row = get_contract_record(cid) if cid else None
         if contract_row is None or is_public_observer(actor) or not contract_readable_by(actor, cid, row=contract_row):
             return _err(STATUS_UNAUTHORIZED, "contract not accessible")
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         try:
             terms = json.loads(contract_row.terms_json) if contract_row.terms_json else {}
         except (TypeError, ValueError):

@@ -13,7 +13,13 @@ from typing import Any, Mapping, Sequence
 from ifrontier.services.news_evidence_sources import (
     EvidenceError,
     STATUS_INVALID,
+    STATUS_UNAVAILABLE,
     normalize_identity,
+)
+from ifrontier.services.attestation_world import (
+    NOT_INITIALIZED_CAVEAT,
+    attestation_schema_status,
+    news_evidence_schema_status,
 )
 
 __all__ = [
@@ -22,6 +28,8 @@ __all__ = [
     "_BINDABLE_CONTRACT_STATUS",
     "_DEFAULT_CASE_VISIBILITY",
     "_err",
+    "_not_initialized_result",
+    "_schema_ready_or_not_initialized",
     "_norm_purpose",
     "_normalize_str_list",
     "_version_id",
@@ -40,6 +48,32 @@ _DEFAULT_CASE_VISIBILITY = "CASE"
 
 def _err(status: str, reason: str = "") -> dict[str, Any]:
     return {"ok": False, "status": status, "reason": reason or status}
+
+
+def _not_initialized_result(schema: str) -> dict[str, Any]:
+    """Structured read-only refusal for a room whose module tables are absent."""
+    key = str(schema or "news_evidence")
+    status = attestation_schema_status() if key == "attestation" else news_evidence_schema_status()
+    return {
+        "ok": False,
+        "status": STATUS_UNAVAILABLE,
+        "reason": f"{key}_schema_not_initialized",
+        "initialization": {
+            "status": "not_initialized",
+            "schema": key,
+            "missing_tables": list(status.get("missing_tables") or []),
+            "note": NOT_INITIALIZED_CAVEAT,
+        },
+    }
+
+
+def _schema_ready_or_not_initialized(schema: str) -> dict[str, Any] | None:
+    """Return ``None`` when ready, otherwise a structured refusal result."""
+    key = str(schema or "news_evidence")
+    status = attestation_schema_status() if key == "attestation" else news_evidence_schema_status()
+    if status.get("schema_ready"):
+        return None
+    return _not_initialized_result(key)
 
 
 def _norm_purpose(value: object) -> str:

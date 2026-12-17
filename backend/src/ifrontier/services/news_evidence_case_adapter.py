@@ -505,6 +505,9 @@ class _CaseAdapterMixin:
         It does not expand reader access; use ``submit_pack_to_case`` first so
         the referenced materials exist in the case record.
         """
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         pack = evidence_db.get_pack(pack_id)
         if pack is None or not identities_match(actor_id, pack.get("owner_id")):
             return _err(STATUS_UNAUTHORIZED, "evidence pack not accessible")

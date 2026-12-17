@@ -17,6 +17,7 @@ from ifrontier.infra.sqlite import news_evidence as evidence_db
 from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.services import news_evidence_sources as src
+from ifrontier.services.attestation_world import attestation_schema_status
 from ifrontier.services.explanations.access import contract_readable_by
 from ifrontier.services.news_evidence_sources import (
     EVIDENCE_KINDS,
@@ -54,6 +55,9 @@ class _DisclosureMixin:
             return False
         cid = str(case_id or "").strip()
         if not cid:
+            return False
+        if not attestation_schema_status()["schema_ready"]:
+            # Missing attestation schema: deny without attempting any read/DDL.
             return False
         try:
             self._attestation_service().get_case(observer, cid)

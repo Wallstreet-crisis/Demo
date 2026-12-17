@@ -427,7 +427,7 @@ class _QuoteRegistryMixin:
 
     def get_quote(self, *, observer_id: str, quote_id: str) -> dict[str, Any]:
         """Quote is readable by its client and the service operator/controller."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         quote = _load_quote(quote_id)
         if quote is None:
             _deny()
@@ -437,7 +437,7 @@ class _QuoteRegistryMixin:
         return self._quote_view(quote)
 
     def list_quotes(self, *, observer_id: str, service_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         actor = normalize_identity(observer_id)
         rows = store.list_rows(store.TABLE_QUOTES, order_by="created_at ASC, rowid ASC")
         out: list[dict[str, Any]] = []

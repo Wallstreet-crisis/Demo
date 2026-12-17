@@ -265,7 +265,7 @@ class _MaterialRegistryMixin:
         self, observer_id: str | None = None, material_id: str | None = None, *, as_of: object | None = None
     ) -> dict[str, Any]:
         """Read one working paper; unauthorised and missing ids are indistinguishable."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         material = _load_material(material_id)
         if material is None:
             _deny()
@@ -286,7 +286,7 @@ class _MaterialRegistryMixin:
         as_of: object | None = None,
         include_content: bool = False,
     ) -> list[dict[str, Any]]:
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         case = _load_case(case_id)
         if case is None:
             _deny()

@@ -224,7 +224,7 @@ class _FinanceRegistryMixin:
 
     def list_payments(self, *, observer_id: str, case_id: str) -> list[dict[str, Any]]:
         """Case readers may see the case's real payment trail (no hidden money)."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         case = _load_case(case_id)
         if case is None:
             _deny()

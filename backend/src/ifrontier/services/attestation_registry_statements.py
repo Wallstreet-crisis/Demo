@@ -545,7 +545,7 @@ class _StatementRegistryMixin:
         public/contract view.  Before ``issued_at`` the statement is not
         readable; unauthorised and missing ids raise the same generic error.
         """
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         claim = _load_claim(claim_id)
         if claim is None:
             _deny()
@@ -582,7 +582,7 @@ class _StatementRegistryMixin:
         include_superseded: bool = True,
     ) -> list[dict[str, Any]]:
         """List statements for a case visible to a case reader as of a time."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         case = _load_case(case_id)
         if case is None:
             _deny()

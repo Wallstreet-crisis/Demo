@@ -113,6 +113,9 @@ class _EvidenceRetrievalMixin:
 
     def get_pack(self, pack_id: str, observer_id: str | None = None, *, include_source_status: bool = False) -> dict[str, Any]:
         """Read a pack: the owner sees everything; others see explicit disclosures only."""
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         pack = evidence_db.get_pack(pack_id)
         if pack is None:
             return _err(STATUS_UNAUTHORIZED, "evidence pack not accessible")
@@ -169,6 +172,9 @@ class _EvidenceRetrievalMixin:
         ``facts_established`` is always empty; assertion-only items are listed
         as statements only.
         """
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         pack = evidence_db.get_pack(pack_id)
         if pack is None or not identities_match(observer_id, pack.get("owner_id")):
             return _err(STATUS_UNAUTHORIZED, "evidence pack not accessible")
@@ -306,6 +312,9 @@ class _EvidenceRetrievalMixin:
         (e.g. ``INBOX``/``OWNERSHIP``/``CONTRACT_PARTY``), same-source group,
         assertion-only flag and disclosure state.  No cross-player search.
         """
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         actor = normalize_identity(actor_id)
         if not actor or is_public_observer(actor):
             return _err(STATUS_UNAUTHORIZED, "evidence search requires an authenticated owner")
@@ -478,16 +487,19 @@ class _EvidenceRetrievalMixin:
         actor = normalize_identity(actor_id)
         if not actor or is_public_observer(actor):
             return _err(STATUS_UNAUTHORIZED, "holdings search requires an authenticated owner")
-        holdings = src.search_holdings(
-            actor,
-            basis=basis,
-            card_id=card_id,
-            variant_id=variant_id,
-            source_group=source_group,
-            since=since,
-            until=until,
-            limit=limit,
-        )
+        try:
+            holdings = src.search_holdings(
+                actor,
+                basis=basis,
+                card_id=card_id,
+                variant_id=variant_id,
+                source_group=source_group,
+                since=since,
+                until=until,
+                limit=limit,
+            )
+        except EvidenceError as exc:
+            return _err(exc.status, exc.reason)
         return {"ok": True, "status": STATUS_OK, "holdings": holdings, "count": len(holdings)}
 
     # -- attestation case adapter ----------------------------------------

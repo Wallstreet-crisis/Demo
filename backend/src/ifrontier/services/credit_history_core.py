@@ -11,6 +11,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from ifrontier.infra.sqlite import credit_history_read as reader
 from ifrontier.services import credit_history_views as views
+from ifrontier.services import attestation_world as world
 from ifrontier.services.attestation_services import AttestationService
 from ifrontier.services.game_time import economic_now, parse_time_utc
 
@@ -117,19 +118,112 @@ def _is_public_observer(observer_id: object | None, scope: str | None) -> bool:
     return str(scope or "AUTHORIZED").strip().upper() == "PUBLIC"
 
 
+def _initialization_status(as_of_dt: datetime) -> dict[str, Any]:
+    """Read-only current + as-of initialization status for credit-history views.
+
+    No timestamps of the default registration are included so two rooms with
+    identical visible records compare equal regardless of when each room
+    happened to bootstrap its default world.
+    """
+    current = world.world_status()
+    at_as_of = world.world_status_at_as_of(as_of_dt)
+    missing = list(current.get("missing_tables") or [])
+    status = str(current.get("status") or "not_initialized")
+    at_status = str(at_as_of.get("status") or "not_initialized")
+    if status == "not_initialized":
+        note = world.NOT_INITIALIZED_CAVEAT
+    elif at_status == "before_world_initialization":
+        note = world.BEFORE_WORLD_INIT_CAVEAT
+    elif status == "schema_ready":
+        note = (
+            "Attestation schema exists but the default certification agencies are not "
+            "registered; reads never register them. An explicit room initialization is required."
+        )
+    else:
+        note = "Attestation schema and default world are initialized; read paths write nothing."
+    return {
+        "status": status,
+        "schema": "attestation",
+        "schema_ready": bool(current.get("schema_ready")),
+        "world_initialized": bool(current.get("world_initialized")),
+        "missing_tables": missing,
+        "default_agency": {
+            "issuer": str((current.get("default_agency") or {}).get("issuer") or "unverified"),
+            "reviewer": str((current.get("default_agency") or {}).get("reviewer") or "unverified"),
+        },
+        "as_of": _iso(as_of_dt),
+        "at_as_of": {
+            "status": at_status,
+            "world_initialized": bool(at_as_of.get("world_initialized")),
+            "issuer_registered_at_as_of": bool(at_as_of.get("issuer_registered_at_as_of")),
+            "reviewer_registered_at_as_of": bool(at_as_of.get("reviewer_registered_at_as_of")),
+        },
+        "sources_not_initialized": missing,
+        "note": note,
+    }
+
+
+def _initialization_caveats(initialization: Mapping[str, Any] | None) -> list[str]:
+    if not initialization:
+        return []
+    out: list[str] = []
+    if initialization.get("status") == "not_initialized":
+        out.append(world.NOT_INITIALIZED_CAVEAT)
+    elif (initialization.get("at_as_of") or {}).get("status") == "before_world_initialization":
+        out.append(world.BEFORE_WORLD_INIT_CAVEAT)
+    return out
+
+
+def _uninitialized_access(observer_id: str | None, subject: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Whether observer access can be established without reading any table.
+
+    Mirrors the self/internal/operator test of ``_collect_authorized`` for an
+    empty room (no linked service profiles are readable without the schema).
+    Returns ``(has_entitlement, is_self_or_operator)``.
+    """
+    if observer_id is None:
+        return True, True
+    observer_vars = _observer_variants(observer_id)
+    is_self = bool(observer_vars & views.identity_variants(subject["canonical"]))
+    return is_self, is_self
+
+
 # ---------------------------------------------------------------------------
 # Service directory / identity / lifecycle
 # ---------------------------------------------------------------------------
 
 
-def _service_directory(svc: AttestationService) -> dict[str, dict[str, Any]]:
+def _service_directory(svc: AttestationService, as_of_dt: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """Readable service profiles registered at or before ``as_of_dt``.
+
+    The directory drives subject-kind resolution and identity linking; a
+    service registered after the requested cutoff must not appear as a service
+    identity at an earlier view.  Non-prefixed custom service ids are the
+    observable case (``registry:*``/``agency:*`` are prefixes by convention).
+    """
     if not reader.table_exists("attestation_services"):
         return {}
     try:
         rows = svc.list_services()
     except ValueError:
         return {}
-    return {str(row.get("service_id") or "").strip().lower(): row for row in rows if isinstance(row, Mapping)}
+    except Exception as exc:  # missing/partial schema -> empty directory
+        if world.is_schema_not_initialized_error(exc):
+            return {}
+        raise
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        sid = str(row.get("service_id") or "").strip().lower()
+        if not sid:
+            continue
+        if as_of_dt is not None:
+            created = views.parse_iso(row.get("created_at"))
+            if created is None or created > as_of_dt:
+                continue
+        out[sid] = row
+    return out
 
 
 def _linked_profiles(subject: Mapping[str, Any], services: Mapping[str, Mapping[str, Any]], as_of_dt: datetime) -> list[dict[str, Any]]:

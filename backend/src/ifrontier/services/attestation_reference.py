@@ -419,7 +419,7 @@ def contract_party_may_read_claim(
 
 def candidate_binding(claim_id: str, *, accept_corrections: bool = False) -> dict[str, Any]:
     """Suggest a pinned binding spec for one statement."""
-    store.ensure_schema()
+    store.ensure_schema(readonly=True)
     claim = reg._load_claim(claim_id)
     if claim is None:
         reg._deny()
@@ -447,7 +447,7 @@ def binding_candidates(
     their as-of validity status.  The suggested ``binding`` is pinned to that
     statement with ``accept_corrections=False``.
     """
-    store.ensure_schema()
+    store.ensure_schema(readonly=True)
     case = reg._load_case(case_id)
     if case is None:
         reg._deny()
@@ -552,7 +552,7 @@ def resolve_binding(
     conclusion or claim id).  This function never calls an adapter, appends an
     event or writes an economic fact.
     """
-    store.ensure_schema()
+    store.ensure_schema(readonly=True)
     b = normalize_binding(binding)
     when = reg._now(as_of) if as_of is not None else reg._now()
     when_iso = reg._iso(when)
@@ -663,7 +663,7 @@ def resolve_contract_reference(
     restricted projection, never working papers.  Unauthorised callers and
     missing contracts both receive the generic ``NOT_ACCESSIBLE`` result.
     """
-    store.ensure_schema()
+    store.ensure_schema(readonly=True)
     row = _contract_row(contract_id)
     if row is None:
         return _generic_denied()

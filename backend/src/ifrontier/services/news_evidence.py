@@ -141,7 +141,11 @@ class NewsEvidenceService(
         if self._attestation is None:
             from ifrontier.services.attestation_services import AttestationService
 
-            self._attestation = AttestationService(event_store=self._event_store)
+            # Read model default: never register the default world from a
+            # query path.  The explicit room world initialisation owns that.
+            self._attestation = AttestationService(
+                event_store=self._event_store, ensure_defaults=False
+            )
         return self._attestation
 
     def _resolve_spec(self, actor_id: object, spec: Mapping[str, Any], now_dt: str) -> dict[str, Any]:
@@ -294,6 +298,9 @@ class NewsEvidenceService(
         self, actor_id: str, *, claim_id: str, source_group: str | None = None
     ) -> dict[str, Any]:
         """Resolve an attestation statement through its public read interface."""
+        unavailable = _schema_ready_or_not_initialized("attestation")
+        if unavailable is not None:
+            return unavailable
         try:
             item = self._resolve_spec(
                 actor_id,
@@ -301,6 +308,8 @@ class NewsEvidenceService(
                 self._now_iso(),
             )
         except EvidenceError as exc:
+            if "schema_not_initialized" in str(exc.reason):
+                return _not_initialized_result("attestation")
             return _err(exc.status, exc.reason)
         return {"ok": True, "status": STATUS_OK, "item": item}
 
@@ -320,9 +329,14 @@ class NewsEvidenceService(
 
     def reference_declaration(self, actor_id: str, *, declaration_id: str) -> dict[str, Any]:
         """Resolve an already-recorded declaration the actor declared/recorded."""
+        unavailable = _schema_ready_or_not_initialized("news_evidence")
+        if unavailable is not None:
+            return unavailable
         try:
             item = src.resolve_declaration_ref(actor_id, declaration_id=declaration_id)
         except EvidenceError as exc:
+            if "schema_not_initialized" in str(exc.reason):
+                return _not_initialized_result("news_evidence")
             return _err(exc.status, exc.reason)
         return {"ok": True, "status": STATUS_OK, "item": item}
 

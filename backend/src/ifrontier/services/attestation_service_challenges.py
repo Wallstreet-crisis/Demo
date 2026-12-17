@@ -544,7 +544,7 @@ class _ChallengeServiceMixin:
 
     def get_challenge(self, observer_id: str | None = None, challenge_id: str | None = None) -> dict[str, Any]:
         """Read one challenge: its challenger and case readers may see it."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         challenge = _load_challenge(challenge_id)
         if challenge is None:
             _deny()
@@ -562,7 +562,7 @@ class _ChallengeServiceMixin:
 
     def list_challenges(self, observer_id: str | None = None, case_id: str | None = None) -> list[dict[str, Any]]:
         """List challenges for a case; only case readers may enumerate them."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         case = _load_case(case_id)
         if case is None:
             _deny()

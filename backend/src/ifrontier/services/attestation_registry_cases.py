@@ -49,15 +49,20 @@ class _CaseRegistryMixin:
 
     def get_case(self, observer_id: str | None = None, case_id: str | None = None, *, as_of: object | None = None) -> dict[str, Any]:
         """Read a case with its as-of statement and readable material metadata."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         case = _load_case(case_id)
         if case is None:
+            _deny()
+        when = _now(as_of) if as_of is not None else _now()
+        # A case did not exist before it was created; an earlier as_of view
+        # must not reveal the case (keeps history views from back-filling the
+        # default world or later business registrations).
+        if _parse_dt(case.get("created_at") or case.get("opened_at"), name="created_at") > when:
             _deny()
         service = _load_service(case["service_id"])
         reviewer = _load_service(case.get("reviewer_service_id")) if case.get("reviewer_service_id") else None
         if not _case_is_readable(observer_id, case, service=service, reviewer=reviewer):
             _deny()
-        when = _now(as_of) if as_of is not None else _now()
         when_iso = _iso(when)
         claims = self._claim_rows_for_case(case_id, as_of_dt=when)
         material_rows = self._material_rows_for_case(case_id)
@@ -109,7 +114,7 @@ class _CaseRegistryMixin:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """List cases readable by the observer (isolation: no existence leak)."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         rows = store.list_rows(store.TABLE_CASES, order_by="created_at ASC, rowid ASC")
         # Service/reviewer rows are stable for the duration of this read; cache
         # them so a large case list does not re-read the same service per case.

@@ -25,6 +25,11 @@ from ifrontier.services.explanations.access import (
 from ifrontier.services.game_time import economic_now, parse_time_utc
 
 from ifrontier.services.news_evidence_primitives import *  # noqa: F401,F403
+from ifrontier.services.attestation_world import (
+    attestation_schema_status,
+    is_schema_not_initialized_error,
+    news_evidence_schema_status,
+)
 
 __all__ = [
     "_redact_event_payload",
@@ -343,7 +348,9 @@ def _attestation_service(attestation: Any | None = None) -> Any:
         return attestation
     from ifrontier.services.attestation_services import AttestationService
 
-    return AttestationService()
+    # Read-only default: resolving a statement must not register the default
+    # agencies or create schema as a side effect.
+    return AttestationService(ensure_defaults=False)
 
 
 def _claim_public_view(svc: Any, claim_id: str) -> dict[str, Any] | None:
@@ -364,11 +371,16 @@ def resolve_claim(
     cid = str(claim_id or "").strip()
     if not cid:
         raise EvidenceError(STATUS_INVALID, "claim_id is required")
+    schema = attestation_schema_status()
+    if not schema["schema_ready"]:
+        raise EvidenceError(STATUS_UNAVAILABLE, "attestation_schema_not_initialized")
     svc = _attestation_service(attestation)
     observer = "public" if is_public_observer(actor) else actor
     try:
         view = svc.get_claim(observer, cid)
     except Exception as exc:
+        if is_schema_not_initialized_error(exc):
+            raise EvidenceError(STATUS_UNAVAILABLE, "attestation_schema_not_initialized") from exc
         raise EvidenceError(STATUS_UNAUTHORIZED, "attestation statement not accessible") from exc
     if not isinstance(view, Mapping):
         raise EvidenceError(STATUS_UNAUTHORIZED, "attestation statement not accessible")
@@ -716,6 +728,8 @@ def resolve_declaration_ref(actor: object, *, declaration_id: str | None = None)
         raise EvidenceError(STATUS_INVALID, "declaration_id is required")
     from ifrontier.infra.sqlite import news_evidence as evidence_db
 
+    if not news_evidence_schema_status()["schema_ready"]:
+        raise EvidenceError(STATUS_UNAVAILABLE, "news_evidence_schema_not_initialized")
     declaration = evidence_db.get_declaration(did)
     if declaration is None:
         raise EvidenceError(STATUS_UNAUTHORIZED, "declaration not accessible")

@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from ifrontier.infra.sqlite import credit_history_read as reader
+from ifrontier.services.attestation_world import is_schema_not_initialized_error
 from ifrontier.services import credit_history_summary as summary
 from ifrontier.services import credit_history_views as views
 from ifrontier.services.attestation_services import AttestationService
@@ -47,6 +48,8 @@ from ifrontier.services.credit_history_core import (
     CreditHistoryNotFoundError,
     CreditHistoryValidationError,
     _base_subject,
+    _initialization_caveats,
+    _initialization_status,
     _is_public_observer,
     _iso,
     _linked_profiles,
@@ -54,6 +57,7 @@ from ifrontier.services.credit_history_core import (
     _resolve_subject,
     _service_directory,
     _service_status_map,
+    _uninitialized_access,
 )
 from ifrontier.services.game_time import economic_now
 
@@ -134,6 +138,12 @@ def _resolve_pagination(
 # ---------------------------------------------------------------------------
 
 
+def _empty_subject(subject_id: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve a subject without reading any room table (uninitialised room)."""
+    subject = _resolve_subject(subject_id, {})
+    return subject, _base_subject(subject, [], {})
+
+
 def _assemble_result(
     *,
     subject_base: Mapping[str, Any],
@@ -150,6 +160,7 @@ def _assemble_result(
     limit: int,
     offset: int,
     company_state_public: Mapping[str, Any] | None = None,
+    initialization: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     all_records = summary.sort_records(records)
     total = len(all_records)
@@ -177,12 +188,15 @@ def _assemble_result(
         has_contracts=any(r.get("category") == "contracts" for r in all_records),
     )
     caveats = summary.build_caveats(public_only=public_only, subject_kind=str(subject.get("kind") or "user"))
+    caveats.extend(caveat for caveat in _initialization_caveats(initialization) if caveat not in caveats)
+    sources_not_initialized = list((initialization or {}).get("sources_not_initialized") or [])
     coverage = {
         "scope": effective_scope,
         "public_only": bool(public_only),
         "access_basis": access_basis,
         "sources_checked": list(sources_checked),
         "sources_not_available_to_observer": list(sources_not_visible),
+        "sources_not_initialized": sources_not_initialized,
         "visible_record_count": total,
         "pending_or_not_yet_due_count": counts["pending_or_not_yet_due_count"],
         "unverified_or_procedural_count": counts["unverified_or_procedural_count"],
@@ -214,6 +228,7 @@ def _assemble_result(
         "guarantees": dict(guarantees),
         "unknowns": unknowns,
         "caveats": caveats,
+        "initialization": dict(initialization or {}),
         "records": page_records,
         "page": {
             "limit": int(limit),
@@ -249,6 +264,58 @@ def _authorized_sources_not_visible() -> list[str]:
     ]
 
 
+def _guarantee_disclosure_result(
+    *,
+    subject: Mapping[str, Any],
+    subject_base: Mapping[str, Any],
+    as_of_iso: str,
+    public_only: bool,
+    access_basis: str,
+    selection: Mapping[str, Any],
+    guarantees: Mapping[str, Any],
+    initialization: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    caveats = list(summary.PUBLIC_CAVEATS if public_only else []) + list(guarantees.get("caveats") or [])
+    caveats.extend(caveat for caveat in _initialization_caveats(initialization) if caveat not in caveats)
+    return {
+        "schema": GUARANTEE_SCHEMA,
+        "subject": {
+            "subject_id": subject["canonical"],
+            "kind": subject["kind"],
+            "display_name": subject_base.get("display_name"),
+            "linked_identities": subject_base.get("linked_identities", []),
+        },
+        "as_of": as_of_iso,
+        "view": {
+            "scope": "PUBLIC" if public_only else ("INTERNAL" if access_basis == "internal" else "OBSERVER_ENTITLED"),
+            "public_only": bool(public_only),
+            "access_basis": access_basis,
+            "observer_scoped": True,
+        },
+        "selection": dict(selection),
+        "guarantees": dict(guarantees),
+        "unknowns": [
+            {
+                "id": "intent_or_motive",
+                "status": "not_determined",
+                "note": "Intentional deception/fraud and other motives are not inferred from guarantee records or missing records.",
+            },
+            {
+                "id": "total_exposure",
+                "status": "unknown",
+                "note": "Registered/declared guarantee figures cover only recorded attestation cases; free-form contracts, off-registry obligations and future liabilities are not bounded here.",
+            },
+            {
+                "id": "not_authorized_record_count",
+                "status": "unknown",
+                "note": "This disclosure never reveals whether additional guarantees or reservations outside the selection/entitlement exist.",
+            },
+        ],
+        "caveats": caveats,
+        "initialization": dict(initialization or {}),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -258,11 +325,12 @@ class CreditHistoryService:
     """Read-only credit-history and guarantee-disclosure query facade."""
 
     def __init__(self, attestation: AttestationService | None = None) -> None:
-        self._attestation = attestation or AttestationService()
+        # Never register the default world from a read-model constructor.
+        self._attestation = attestation or AttestationService(ensure_defaults=False)
 
     # -- shared setup --------------------------------------------------
     def _prepare(self, subject_id: object, as_of_dt: datetime) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
-        services = _service_directory(self._attestation)
+        services = _service_directory(self._attestation, as_of_dt)
         subject = _resolve_subject(subject_id, services)
         linked_profiles = _linked_profiles(subject, services, as_of_dt)
         linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
@@ -276,6 +344,66 @@ class CreditHistoryService:
         statuses = _service_status_map(linked_profiles, events, as_of_dt)
         subject_base = _base_subject(subject, linked_profiles, statuses)
         return subject, subject_base, linked_profiles, statuses, events_by_sid, []
+
+    def _uninitialized_view(
+        self,
+        *,
+        subject_id: object,
+        observer_id: str | None,
+        public_observer: bool,
+        as_of_dt: datetime,
+        as_of_iso: str,
+        as_of_basis: str,
+        initialization: Mapping[str, Any],
+        limit: int,
+        offset: int,
+    ) -> dict[str, Any]:
+        """Empty, non-leaking result for a room without the attestation schema."""
+        _subject, subject_base = _empty_subject(subject_id)
+        if public_observer:
+            public_only = True
+            observer_scope = "PUBLIC"
+            access_basis = "public_only"
+        else:
+            has_entitlement, is_self_or_operator = _uninitialized_access(observer_id, _subject)
+            public_only = not has_entitlement
+            if public_only:
+                observer_scope = "PUBLIC"
+                access_basis = "public_only"
+            else:
+                observer_scope = "INTERNAL" if observer_id is None else "OBSERVER_ENTITLED"
+                access_basis = "internal" if observer_id is None else (
+                    "self_or_operator" if is_self_or_operator else "party_entitlement"
+                )
+        guarantees = _build_guarantees(
+            subject=_subject,
+            linked_profiles=[],
+            statuses={},
+            guarantee_cases=[],
+            operator_view=False,
+            bond_capacity=[],
+            public_only=public_only,
+            visible_contract_count=0,
+            as_of_iso=as_of_iso,
+        )
+        return _assemble_result(
+            subject_base=subject_base,
+            records=[],
+            as_of_dt=as_of_dt,
+            as_of_iso=as_of_iso,
+            as_of_basis=as_of_basis,
+            effective_scope=observer_scope,
+            access_basis=access_basis,
+            public_only=public_only,
+            sources_checked=[],
+            sources_not_visible=(
+                _public_sources_not_visible() if public_only else _authorized_sources_not_visible()
+            ),
+            guarantees=guarantees,
+            limit=limit,
+            offset=offset,
+            initialization=initialization,
+        )
 
     # -- public view ---------------------------------------------------
     def _public_view(
@@ -292,6 +420,7 @@ class CreditHistoryService:
         limit: int,
         offset: int,
         collected: Mapping[str, Any] | None = None,
+        initialization: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
         # ``collected`` lets the caller reuse the public collection it already
@@ -334,6 +463,7 @@ class CreditHistoryService:
             limit=limit,
             offset=offset,
             company_state_public=public.get("company_state_public"),
+            initialization=initialization,
         )
 
     # -- main query ----------------------------------------------------
@@ -366,10 +496,24 @@ class CreditHistoryService:
             cursor=cursor,
             offset=offset,
         )
+        initialization = _initialization_status(as_of_dt)
+        public_observer = _is_public_observer(observer_id, requested_scope)
+        if initialization["status"] == "not_initialized":
+            return self._uninitialized_view(
+                subject_id=subject_id,
+                observer_id=observer_id,
+                public_observer=public_observer,
+                as_of_dt=as_of_dt,
+                as_of_iso=as_of_iso,
+                as_of_basis=as_of_basis,
+                initialization=initialization,
+                limit=limit_value,
+                offset=offset_value,
+            )
         subject, subject_base, linked_profiles, statuses, events_by_sid, _ = self._prepare(subject_id, as_of_dt)
         linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
 
-        if _is_public_observer(observer_id, requested_scope) or observer_id is None and requested_scope == "PUBLIC":
+        if public_observer:
             return self._public_view(
                 subject=subject,
                 subject_base=subject_base,
@@ -381,6 +525,7 @@ class CreditHistoryService:
                 as_of_basis=as_of_basis,
                 limit=limit_value,
                 offset=offset_value,
+                initialization=initialization,
             )
 
         # Collect public base + observer-entitled data.
@@ -412,6 +557,7 @@ class CreditHistoryService:
                 limit=limit_value,
                 offset=offset_value,
                 collected=public,
+                initialization=initialization,
             )
 
         merged: dict[str, dict[str, Any]] = {}
@@ -455,6 +601,7 @@ class CreditHistoryService:
             limit=limit_value,
             offset=offset_value,
             company_state_public=public.get("company_state_public"),
+            initialization=initialization,
         )
 
     # -- guarantee disclosure (authorised selection / public layer) ----
@@ -478,8 +625,7 @@ class CreditHistoryService:
             raise CreditHistoryValidationError("observer_id must be a non-empty identity, 'public' or None")
         as_of_dt, as_of_basis = _resolve_as_of(as_of)
         as_of_iso = _iso(as_of_dt)
-        subject, subject_base, linked_profiles, statuses, events_by_sid, _ = self._prepare(subject_id, as_of_dt)
-        linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
+        initialization = _initialization_status(as_of_dt)
         public_observer = observer_id is not None and str(observer_id).strip().lower() == "public"
 
         if case_ids is not None:
@@ -488,10 +634,75 @@ class CreditHistoryService:
                 raise CreditHistoryValidationError("case_ids must contain at least one case id")
             if public_observer:
                 raise CreditHistoryNotFoundError(GENERIC_NOT_FOUND)
+            if not initialization["schema_ready"]:
+                # No attempts to read case rows or create schema; same generic
+                # denial as a missing/unauthorised case (no existence probe).
+                raise CreditHistoryNotFoundError(GENERIC_NOT_FOUND)
+
+        if not initialization["schema_ready"]:
+            subject, subject_base = _empty_subject(subject_id)
+            if public_observer:
+                public_only = True
+                access_basis = "public_only"
+                selection_mode = "PUBLIC_ONLY"
+            else:
+                has_entitlement, is_self_or_operator = _uninitialized_access(observer_id, subject)
+                public_only = not has_entitlement
+                if public_only:
+                    access_basis = "public_only"
+                    selection_mode = "PUBLIC_ONLY"
+                else:
+                    access_basis = "internal" if observer_id is None else (
+                        "self_or_operator" if is_self_or_operator else "party_entitlement"
+                    )
+                    selection_mode = "ALL_READABLE_FOR_SUBJECT"
+            selection = {
+                "mode": selection_mode,
+                "requested_case_ids": [],
+                "included_case_ids": [],
+                "scope_note": (
+                    "Attestation schema is not initialized in this room; no guarantees, "
+                    "reservations or case records are readable yet and other obligations "
+                    "are not implied absent."
+                ),
+            }
+            guarantees = _build_guarantees(
+                subject=subject,
+                linked_profiles=[],
+                statuses={},
+                guarantee_cases=[],
+                operator_view=False,
+                bond_capacity=[],
+                public_only=public_only,
+                visible_contract_count=0,
+                as_of_iso=as_of_iso,
+                selection_note=(
+                    None
+                    if public_only
+                    else "Attestation schema is not initialized; no guarantees are readable yet."
+                ),
+            )
+            return _guarantee_disclosure_result(
+                subject=subject,
+                subject_base=subject_base,
+                as_of_iso=as_of_iso,
+                public_only=public_only,
+                access_basis=access_basis,
+                selection=selection,
+                guarantees=guarantees,
+                initialization=initialization,
+            )
+
+        subject, subject_base, linked_profiles, statuses, events_by_sid, _ = self._prepare(subject_id, as_of_dt)
+        linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
+
+        if case_ids is not None:
             for cid in requested:
                 try:
                     case_view = self._attestation.get_case(observer_id, cid, as_of=as_of_iso)
-                except ValueError as exc:
+                except Exception as exc:
+                    if not isinstance(exc, ValueError) and not is_schema_not_initialized_error(exc):
+                        raise
                     raise CreditHistoryNotFoundError(GENERIC_NOT_FOUND) from exc
                 created = views.parse_iso(case_view.get("created_at") or case_view.get("opened_at"))
                 if created is None or created > as_of_dt:
@@ -574,6 +785,11 @@ class CreditHistoryService:
 
         public_only = public_observer or (not entitled)
         operator_view = bool(not public_only and auth["operator_view"])
+        access_basis = (
+            "public_only"
+            if public_only
+            else ("internal" if observer_id is None else ("self_or_operator" if auth["is_self_or_operator"] else "party_entitlement"))
+        )
         guarantees = _build_guarantees(
             subject=subject,
             linked_profiles=linked_profiles,
@@ -586,46 +802,16 @@ class CreditHistoryService:
             as_of_iso=as_of_iso,
             selection_note=selection_note,
         )
-        return {
-            "schema": GUARANTEE_SCHEMA,
-            "subject": {
-                "subject_id": subject["canonical"],
-                "kind": subject["kind"],
-                "display_name": subject_base.get("display_name"),
-                "linked_identities": subject_base.get("linked_identities", []),
-            },
-            "as_of": as_of_iso,
-            "view": {
-                "scope": "PUBLIC" if public_only else ("INTERNAL" if observer_id is None else "OBSERVER_ENTITLED"),
-                "public_only": bool(public_only),
-                "access_basis": (
-                    "public_only"
-                    if public_only
-                    else ("internal" if observer_id is None else ("self_or_operator" if auth["is_self_or_operator"] else "party_entitlement"))
-                ),
-                "observer_scoped": True,
-            },
-            "selection": selection,
-            "guarantees": guarantees,
-            "unknowns": [
-                {
-                    "id": "intent_or_motive",
-                    "status": "not_determined",
-                    "note": "Intentional deception/fraud and other motives are not inferred from guarantee records or missing records.",
-                },
-                {
-                    "id": "total_exposure",
-                    "status": "unknown",
-                    "note": "Registered/declared guarantee figures cover only recorded attestation cases; free-form contracts, off-registry obligations and future liabilities are not bounded here.",
-                },
-                {
-                    "id": "not_authorized_record_count",
-                    "status": "unknown",
-                    "note": "This disclosure never reveals whether additional guarantees or reservations outside the selection/entitlement exist.",
-                },
-            ],
-            "caveats": list(summary.PUBLIC_CAVEATS if public_only else []) + list(guarantees.get("caveats") or []),
-        }
+        return _guarantee_disclosure_result(
+            subject=subject,
+            subject_base=subject_base,
+            as_of_iso=as_of_iso,
+            public_only=public_only,
+            access_basis=access_basis,
+            selection=selection,
+            guarantees=guarantees,
+            initialization=initialization,
+        )
 
 
 # ---------------------------------------------------------------------------

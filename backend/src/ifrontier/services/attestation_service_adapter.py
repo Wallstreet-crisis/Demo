@@ -33,7 +33,7 @@ class _AdapterDecisionMixin:
         cached decisions / idle ticks / read paths.  This is the DB-backed
         counter; an adapter's in-memory counter resets on restart.
         """
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         clauses: list[str] = []
         params: list[Any] = []
         if case_id is not None:
@@ -48,7 +48,7 @@ class _AdapterDecisionMixin:
     def list_adapter_calls(
         self, *, case_id: str | None = None, decision_key: str | None = None
     ) -> list[dict[str, Any]]:
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         clauses: list[str] = []
         params: list[Any] = []
         if case_id is not None:

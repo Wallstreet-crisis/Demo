@@ -438,10 +438,10 @@ class _ServiceRegistryMixin:
 
     def get_service(self, service_id: str) -> dict[str, Any]:
         """Public service profile, including aggregate bond coverage."""
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         return self._service_profile(_load_service(service_id))
 
     def list_services(self) -> list[dict[str, Any]]:
-        store.ensure_schema()
+        store.ensure_schema(readonly=True)
         rows = store.list_rows(store.TABLE_SERVICES, order_by="service_id ASC")
         return [self._service_profile(_decode(row, _SERVICE_JSON)) for row in rows]
