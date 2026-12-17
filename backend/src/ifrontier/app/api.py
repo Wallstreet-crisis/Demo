@@ -16,6 +16,7 @@ _log = get_logger(__name__)
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, RootModel
 
 from ifrontier.app.ws import hub
@@ -32,6 +33,7 @@ from ifrontier.services.market_analytics import get_market_trends, get_quote
 from ifrontier.services.valuation import value_account
 from ifrontier.domain.players.caste import get_caste_config
 from ifrontier.infra.sqlite.db import get_connection, transaction
+from ifrontier.infra.sqlite import idempotency as idem
 from ifrontier.services.contracts import ContractService
 from ifrontier.services.contract_agent import ContractAgent
 from ifrontier.services.chat import ChatService
@@ -124,6 +126,116 @@ def _get_room_news_service():
         return engine.news_service
     # 回退到全局实例（兼容性）
     return _news_service
+
+
+# ---------------------------------------------------------------------------
+# Business idempotency for keyed news write endpoints
+# ---------------------------------------------------------------------------
+#
+# Protocol: an optional stable request key is accepted as the
+# ``Idempotency-Key`` header or the body field ``request_id``.  Records are
+# scoped to (actor, endpoint, key) inside the current room DB; the request
+# payload is fingerprinted (not content-deduped) so two different keys with
+# the same body remain two legitimate operations.  Requests without a key
+# keep the exact legacy behaviour.
+
+_IDEMPOTENCY_REPLAYED_HEADER = "Idempotent-Replayed"
+
+
+def _idempotency_key(request: Request | None, payload: Dict[str, Any]) -> str | None:
+    header_value = request.headers.get("idempotency-key") if request is not None else None
+    try:
+        return idem.resolve_request_key(header_value, payload.get("request_id"))
+    except idem.IdempotencyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+def _idempotent_replay_response(replay: idem.Replay) -> JSONResponse:
+    return JSONResponse(
+        status_code=int(replay.status_code),
+        content=replay.body,
+        headers={_IDEMPOTENCY_REPLAYED_HEADER: "true"},
+    )
+
+
+def _idempotent_early_replay(
+    request: Request | None,
+    *,
+    endpoint: str,
+    actor: str,
+    payload: Dict[str, Any],
+) -> JSONResponse | None:
+    """Return the first response for a completed key before any preconditions."""
+    key = _idempotency_key(request, payload)
+    if key is None:
+        return None
+    try:
+        replay = idem.peek(endpoint=endpoint, actor=actor, request_key=key, payload=payload)
+    except idem.IdempotencyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return _idempotent_replay_response(replay) if replay is not None else None
+
+
+def _assert_can_act_with_replay(
+    request: Request | None,
+    *,
+    endpoint: str,
+    actor: str,
+    payload: Dict[str, Any],
+    player_id: str,
+) -> JSONResponse | None:
+    """Keep replay precedence over business-state refusals (e.g. bankruptcy).
+
+    A committed purchase can leave the buyer below the survival line; retrying
+    that same keyed request must still return the first result instead of the
+    bankruptcy guard.  Genuine new requests keep the guard unchanged.
+    """
+    try:
+        assert_player_can_act(player_id)
+    except HTTPException:
+        replay: idem.Replay | None = None
+        try:
+            key = _idempotency_key(request, payload)
+            if key is not None:
+                replay = idem.peek(endpoint=endpoint, actor=actor, request_key=key, payload=payload)
+        except (idem.IdempotencyError, HTTPException):
+            replay = None
+        if replay is not None:
+            return _idempotent_replay_response(replay)
+        raise
+    return None
+
+
+def _idempotent_begin(
+    request: Request | None,
+    *,
+    endpoint: str,
+    actor: str,
+    payload: Dict[str, Any],
+) -> idem.Guard:
+    key = _idempotency_key(request, payload)
+    try:
+        return idem.start(endpoint=endpoint, actor=actor, request_key=key, payload=payload)
+    except idem.IdempotencyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+def _replay_if_completed(guard: idem.Guard) -> JSONResponse | None:
+    if guard.replay is None:
+        return None
+    return _idempotent_replay_response(guard.replay)
+
+
+def _broadcast_variant_with_replay(service: Any, **kwargs: Any) -> tuple[int, EventEnvelopeJson, bool]:
+    """Call the correlated broadcast API, tolerating service doubles."""
+    instance_once = getattr(service, "__dict__", {}).get("broadcast_variant_once")
+    if callable(instance_once):
+        return instance_once(**kwargs)
+    if callable(getattr(type(service), "broadcast_variant_once", None)):
+        return service.broadcast_variant_once(**kwargs)
+    delivered, event = service.broadcast_variant(**kwargs)
+    return delivered, event, False
+
 
 def _get_room_news_tick_engine():
     """获取当前房间的 NewsTickEngine 实例。"""
@@ -3478,6 +3590,7 @@ class NewsEmitVariantRequest(BaseModel):
     influence_cost: float = 0.0
     risk_roll: Dict[str, Any] | None = None
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsEmitVariantResponse(BaseModel):
@@ -3487,28 +3600,48 @@ class NewsEmitVariantResponse(BaseModel):
 
 
 @router.post("/news/variants/emit")
-async def news_emit_variant(req: NewsEmitVariantRequest) -> NewsEmitVariantResponse:
-    assert_player_can_act(req.author_id)
-    try:
-        variant_id, event_json = _get_room_news_service().emit_variant(
-            card_id=req.card_id,
-            author_id=req.author_id,
-            text=req.text,
-            parent_variant_id=req.parent_variant_id,
-            influence_cost=req.influence_cost,
-            risk_roll=req.risk_roll,
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_EMITTED)], event_json.model_dump())
-
-    return NewsEmitVariantResponse(
-        variant_id=variant_id,
-        event_id=event_json.event_id,
-        correlation_id=event_json.correlation_id,
+async def news_emit_variant(req: NewsEmitVariantRequest, request: Request = None) -> NewsEmitVariantResponse:
+    endpoint = "POST /news/variants/emit"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.author_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.author_id, payload=payload, player_id=req.author_id
     )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.author_id, payload=payload)
+    try:
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                variant_id, event_json = _get_room_news_service().emit_variant(
+                    card_id=req.card_id,
+                    author_id=req.author_id,
+                    text=req.text,
+                    parent_variant_id=req.parent_variant_id,
+                    influence_cost=req.influence_cost,
+                    risk_roll=req.risk_roll,
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsEmitVariantResponse(
+                    variant_id=variant_id,
+                    event_id=event_json.event_id,
+                    correlation_id=event_json.correlation_id,
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_EMITTED)], event_json.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 class NewsMutateVariantRequest(BaseModel):
@@ -3519,6 +3652,7 @@ class NewsMutateVariantRequest(BaseModel):
     spend_cash: float | None = None
     risk_roll: Dict[str, Any] | None = None
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsMutateVariantResponse(BaseModel):
@@ -3528,8 +3662,8 @@ class NewsMutateVariantResponse(BaseModel):
 
 
 @router.post("/news/variants/mutate")
-async def news_mutate_variant(req: NewsMutateVariantRequest) -> NewsMutateVariantResponse:
-    assert_player_can_act(req.editor_id)
+async def news_mutate_variant(req: NewsMutateVariantRequest, request: Request = None) -> NewsMutateVariantResponse:
+    endpoint = "POST /news/variants/mutate"
     cash_cost = 0.0
     if req.spend_cash is not None and req.spend_cash > 0:
         cash_cost = float(req.spend_cash)
@@ -3537,31 +3671,48 @@ async def news_mutate_variant(req: NewsMutateVariantRequest) -> NewsMutateVarian
         unit_cash = float(os.getenv("IF_NEWS_MUTATE_CASH_PER_CHAR") or "0.0")
         cash_cost = float(len(req.new_text or "")) * float(unit_cash)
 
-    if cash_cost > 0:
-        try:
-            spend_cash(account_id=req.editor_id, amount=float(cash_cost), event_id=str(uuid4()))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    try:
-        new_variant_id, event_json = _get_room_news_service().mutate_variant(
-            parent_variant_id=req.parent_variant_id,
-            editor_id=req.editor_id,
-            new_text=req.new_text,
-            influence_cost=float(req.influence_cost),
-            risk_roll=req.risk_roll,
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_MUTATED)], event_json.model_dump())
-
-    return NewsMutateVariantResponse(
-        new_variant_id=new_variant_id,
-        event_id=event_json.event_id,
-        correlation_id=event_json.correlation_id,
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.editor_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.editor_id, payload=payload, player_id=req.editor_id
     )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.editor_id, payload=payload)
+    try:
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                # 扣费与改写/事件同一事务：失败或重试都不会只扣钱不改写。
+                if cash_cost > 0:
+                    spend_cash(account_id=req.editor_id, amount=float(cash_cost), event_id=str(uuid4()))
+                new_variant_id, event_json = _get_room_news_service().mutate_variant(
+                    parent_variant_id=req.parent_variant_id,
+                    editor_id=req.editor_id,
+                    new_text=req.new_text,
+                    influence_cost=float(req.influence_cost),
+                    risk_roll=req.risk_roll,
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsMutateVariantResponse(
+                    new_variant_id=new_variant_id,
+                    event_id=event_json.event_id,
+                    correlation_id=event_json.correlation_id,
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_MUTATED)], event_json.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 class NewsPropagateRequest(BaseModel):
@@ -3572,6 +3723,7 @@ class NewsPropagateRequest(BaseModel):
     spend_cash: float | None = None
     limit: int = 50
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsPropagateResponse(BaseModel):
@@ -3601,6 +3753,7 @@ class NewsBroadcastRequest(BaseModel):
     visibility_level: str = "NORMAL"
     limit_users: int = 5000
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsBroadcastResponse(BaseModel):
@@ -3644,12 +3797,16 @@ async def news_propagate_quote(req: NewsPropagateQuoteRequest) -> NewsPropagateQ
     )
 
 
-@router.post("/news/propagate")
-async def news_propagate(req: NewsPropagateRequest) -> NewsPropagateResponse:
-    assert_player_can_act(req.from_actor_id)
+def _propagate_core(req: NewsPropagateRequest) -> tuple[NewsPropagateResponse, list[EventEnvelopeJson]]:
+    """Select recipients, charge cash and write deliveries/events.
+
+    Runs inside the caller's database transaction so the cash charge, the
+    delivery rows, their events and the idempotency result commit atomically.
+    WebSocket fan-out happens after the commit in the endpoint.
+    """
     requested_limit = int(req.limit)
     if requested_limit <= 0:
-        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id)
+        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
 
     limit = requested_limit
     per_delivery_cost: float | None = None
@@ -3674,7 +3831,7 @@ async def news_propagate(req: NewsPropagateRequest) -> NewsPropagateResponse:
             limit = affordable
 
         if limit <= 0:
-            return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id)
+            return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
 
     from ifrontier.infra.sqlite import news as news_db
 
@@ -3693,7 +3850,7 @@ async def news_propagate(req: NewsPropagateRequest) -> NewsPropagateResponse:
         recipients.extend(candidates[: max(0, int(limit - len(recipients)))])
 
     if not recipients:
-        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id)
+        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
 
     if req.spend_cash is not None and per_delivery_cost is not None:
         total_cost = per_delivery_cost * float(len(recipients))
@@ -3715,40 +3872,96 @@ async def news_propagate(req: NewsPropagateRequest) -> NewsPropagateResponse:
                 delivery_reason=delivery_reason,
                 correlation_id=req.correlation_id,
             )
-            delivered_events.append(ev)
+            if ev is not None:
+                delivered_events.append(ev)
         except ValueError:
             continue
 
-    for ev in delivered_events:
-        await hub.broadcast_many(["events", str(EventType.NEWS_DELIVERED)], ev.model_dump())
-
     correlation_id = delivered_events[0].correlation_id if delivered_events else req.correlation_id
-    return NewsPropagateResponse(delivered=len(delivered_events), correlation_id=correlation_id)
+    return NewsPropagateResponse(delivered=len(delivered_events), correlation_id=correlation_id), delivered_events
+
+
+@router.post("/news/propagate")
+async def news_propagate(req: NewsPropagateRequest, request: Request = None) -> NewsPropagateResponse:
+    endpoint = "POST /news/propagate"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.from_actor_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.from_actor_id, payload=payload, player_id=req.from_actor_id
+    )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.from_actor_id, payload=payload)
+    try:
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                response, delivered_events = _propagate_core(req)
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        for ev in delivered_events:
+            await hub.broadcast_many(["events", str(EventType.NEWS_DELIVERED)], ev.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 @router.post("/news/broadcast")
-async def news_broadcast(req: NewsBroadcastRequest) -> NewsBroadcastResponse:
-    assert_player_can_act(req.actor_id)
-    try:
-        delivered, ev = _get_room_news_service().broadcast_variant(
-            variant_id=req.variant_id,
-            channel=req.channel,
-            visibility_level=req.visibility_level,
-            actor_id=req.actor_id,
-            limit_users=int(req.limit_users),
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    await hub.broadcast_many(["events", str(EventType.NEWS_BROADCASTED)], ev.model_dump())
-    _commonbot_emergency_runner.maybe_react(broadcast_event=ev)
-
-    return NewsBroadcastResponse(
-        delivered=delivered,
-        event_id=ev.event_id,
-        correlation_id=ev.correlation_id,
+async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> NewsBroadcastResponse:
+    endpoint = "POST /news/broadcast"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.actor_id, payload=payload, player_id=req.actor_id
     )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
+    try:
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        service_replayed = False
+        try:
+            with transaction():
+                delivered, ev, service_replayed = _broadcast_variant_with_replay(
+                    _get_room_news_service(),
+                    variant_id=req.variant_id,
+                    channel=req.channel,
+                    visibility_level=req.visibility_level,
+                    actor_id=req.actor_id,
+                    limit_users=int(req.limit_users),
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsBroadcastResponse(
+                    delivered=delivered,
+                    event_id=ev.event_id,
+                    correlation_id=ev.correlation_id,
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # A correlation-id replay (another key, or a legacy no-key retry) is
+        # already fully persisted: do not re-publish it over WS or re-run bots.
+        if not service_replayed:
+            await hub.broadcast_many(["events", str(EventType.NEWS_BROADCASTED)], ev.model_dump())
+            _commonbot_emergency_runner.maybe_react(broadcast_event=ev)
+        return response
+    finally:
+        guard.close()
 
 
 class NewsSuppressRequest(BaseModel):
@@ -3758,6 +3971,7 @@ class NewsSuppressRequest(BaseModel):
     signal_class: str | None = None
     scope: str = "chain"
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsSuppressResponse(BaseModel):
@@ -3766,20 +3980,43 @@ class NewsSuppressResponse(BaseModel):
 
 
 @router.post("/news/suppress")
-async def news_suppress(req: NewsSuppressRequest) -> NewsSuppressResponse:
-    assert_player_can_act(req.actor_id)
+async def news_suppress(req: NewsSuppressRequest, request: Request = None) -> NewsSuppressResponse:
+    endpoint = "POST /news/suppress"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.actor_id, payload=payload, player_id=req.actor_id
+    )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
     try:
-        event_json = _news_tick_engine.suppress_propagation(
-            actor_id=req.actor_id,
-            chain_id=req.chain_id,
-            spend_influence=req.spend_influence,
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                event_json = _news_tick_engine.suppress_propagation(
+                    actor_id=req.actor_id,
+                    chain_id=req.chain_id,
+                    spend_influence=req.spend_influence,
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsSuppressResponse(
+                    event_id=event_json.event_id, correlation_id=event_json.correlation_id
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await hub.broadcast_many(["events", str(EventType.NEWS_PROPAGATION_SUPPRESSED)], event_json.model_dump())
-    return NewsSuppressResponse(event_id=event_json.event_id, correlation_id=event_json.correlation_id)
+        await hub.broadcast_many(["events", str(EventType.NEWS_PROPAGATION_SUPPRESSED)], event_json.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 class NewsOwnershipGrantRequest(BaseModel):
@@ -3787,6 +4024,7 @@ class NewsOwnershipGrantRequest(BaseModel):
     to_user_id: str
     granter_id: str
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsOwnershipTransferRequest(BaseModel):
@@ -3795,6 +4033,7 @@ class NewsOwnershipTransferRequest(BaseModel):
     to_user_id: str
     transferred_by: str
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsOwnershipEventResponse(BaseModel):
@@ -3896,37 +4135,79 @@ async def news_tick(req: NewsTickRequest) -> NewsTickResponse:
 
 
 @router.post("/news/ownership/grant")
-async def news_ownership_grant(req: NewsOwnershipGrantRequest) -> NewsOwnershipEventResponse:
+async def news_ownership_grant(req: NewsOwnershipGrantRequest, request: Request = None) -> NewsOwnershipEventResponse:
+    endpoint = "POST /news/ownership/grant"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.granter_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.granter_id, payload=payload)
     try:
-        event_json = _get_room_news_service().grant_ownership(
-            card_id=req.card_id,
-            to_user_id=req.to_user_id,
-            granter_id=req.granter_id,
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                event_json = _get_room_news_service().grant_ownership(
+                    card_id=req.card_id,
+                    to_user_id=req.to_user_id,
+                    granter_id=req.granter_id,
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsOwnershipEventResponse(
+                    event_id=event_json.event_id, correlation_id=event_json.correlation_id
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await hub.broadcast_many(["events", str(EventType.NEWS_OWNERSHIP_GRANTED)], event_json.model_dump())
-    return NewsOwnershipEventResponse(event_id=event_json.event_id, correlation_id=event_json.correlation_id)
+        await hub.broadcast_many(["events", str(EventType.NEWS_OWNERSHIP_GRANTED)], event_json.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 @router.post("/news/ownership/transfer")
-async def news_ownership_transfer(req: NewsOwnershipTransferRequest) -> NewsOwnershipEventResponse:
-    assert_player_can_act(req.from_user_id)
+async def news_ownership_transfer(req: NewsOwnershipTransferRequest, request: Request = None) -> NewsOwnershipEventResponse:
+    endpoint = "POST /news/ownership/transfer"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.from_user_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.from_user_id, payload=payload, player_id=req.from_user_id
+    )
+    if replayed is not None:
+        return replayed
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.from_user_id, payload=payload)
     try:
-        event_json = _get_room_news_service().transfer_ownership(
-            card_id=req.card_id,
-            from_user_id=req.from_user_id,
-            to_user_id=req.to_user_id,
-            transferred_by=req.transferred_by,
-            correlation_id=req.correlation_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        replayed = _replay_if_completed(guard)
+        if replayed is not None:
+            return replayed
+        try:
+            with transaction():
+                event_json = _get_room_news_service().transfer_ownership(
+                    card_id=req.card_id,
+                    from_user_id=req.from_user_id,
+                    to_user_id=req.to_user_id,
+                    transferred_by=req.transferred_by,
+                    correlation_id=req.correlation_id,
+                )
+                response = NewsOwnershipEventResponse(
+                    event_id=event_json.event_id, correlation_id=event_json.correlation_id
+                )
+                guard.finalize(response)
+        except idem.IdempotencyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await hub.broadcast_many(["events", str(EventType.NEWS_OWNERSHIP_TRANSFERRED)], event_json.model_dump())
-    return NewsOwnershipEventResponse(event_id=event_json.event_id, correlation_id=event_json.correlation_id)
+        await hub.broadcast_many(["events", str(EventType.NEWS_OWNERSHIP_TRANSFERRED)], event_json.model_dump())
+        return response
+    finally:
+        guard.close()
 
 
 @router.get("/news/ownership/{user_id}")
@@ -3956,6 +4237,7 @@ class NewsStorePurchaseRequest(BaseModel):
     grant_count: int = 2
     seed: int = 1
     correlation_id: UUID | None = None
+    request_id: str | None = None
 
 
 class NewsStorePurchaseResponse(BaseModel):
@@ -4048,9 +4330,19 @@ def _expand_store_chain_tree(
 
 
 @router.post("/news/store/purchase")
-async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchaseResponse:
-    assert_player_can_act(req.buyer_user_id)
+async def news_store_purchase(req: NewsStorePurchaseRequest, request: Request = None) -> NewsStorePurchaseResponse:
     from ifrontier.infra.sqlite.securities import list_securities
+
+    endpoint = "POST /news/store/purchase"
+    payload = req.model_dump(mode="json")
+    replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.buyer_user_id, payload=payload)
+    if replayed is not None:
+        return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.buyer_user_id, payload=payload, player_id=req.buyer_user_id
+    )
+    if replayed is not None:
+        return replayed
 
     kind_key = str(req.kind).upper()
     req_symbols = list(req.symbols or [])
@@ -4096,6 +4388,12 @@ async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchas
         chain_defaults = bp.resolve_store_chain_defaults()
         chain_tree = []
 
+    guard = _idempotent_begin(request, endpoint=endpoint, actor=req.buyer_user_id, payload=payload)
+    replayed = _replay_if_completed(guard)
+    if replayed is not None:
+        guard.close()
+        return replayed
+
     purchase_event_id = str(uuid4())
     broadcast_queue: list[tuple[EventType, EventEnvelopeJson]] = []
 
@@ -4135,7 +4433,8 @@ async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchas
 
                     # 重要事件全局广播
                     if kind_key in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS", "DISCLOSURE"}:
-                        broadcasted_count, broadcast_event = _get_room_news_service().broadcast_variant(
+                        broadcasted_count, broadcast_event, broadcast_replayed = _broadcast_variant_with_replay(
+                            _get_room_news_service(),
                             variant_id=root_variant_id,
                             channel="GLOBAL_MANDATORY",
                             visibility_level="NORMAL",
@@ -4143,7 +4442,7 @@ async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchas
                             limit_users=5000,
                             correlation_id=req.correlation_id,
                         )
-                        if broadcast_event is not None:
+                        if broadcast_event is not None and not broadcast_replayed:
                             broadcast_queue.append((EventType.NEWS_DELIVERED, broadcast_event))
 
                     try:
@@ -4318,12 +4617,24 @@ async def news_store_purchase(req: NewsStorePurchaseRequest) -> NewsStorePurchas
                     variant_id=str(variant_id),
                     chain_id=None,
                 )
+            guard.finalize(response)
+        guard.mark_committed()
+    except HTTPException:
+        guard.close()
+        raise
+    except idem.IdempotencyError as exc:
+        guard.close()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except Exception as exc:
+        guard.close()
         _log.warning("Purchase failed for %s: %s; rolled back", req.buyer_user_id, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 事务提交成功后，再广播事件；失败则已回滚，不会广播。
-    for event_type, event in broadcast_queue:
-        await hub.broadcast_many(["events", str(event_type)], event.model_dump())
+    try:
+        for event_type, event in broadcast_queue:
+            await hub.broadcast_many(["events", str(event_type)], event.model_dump())
+    finally:
+        guard.close()
 
     return response
