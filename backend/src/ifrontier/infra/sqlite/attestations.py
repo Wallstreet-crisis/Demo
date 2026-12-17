@@ -30,10 +30,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
-from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
+from ifrontier.infra.sqlite import schema_guard
+from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.schema_guard import (
+    ReadyCache,
+    SchemaNotInitializedError,
+    declared_indexes,
+    declared_tables,
+    execute_ddl_atomic,
+    execute_optional_indexes,
+    in_transaction,
+    missing_objects,
+    split_table_index_statements,
+    tables_exist,
+)
 
 TABLE_SERVICES = "attestation_services"
 TABLE_QUOTES = "attestation_quotes"
@@ -394,65 +406,139 @@ CREATE INDEX IF NOT EXISTS idx_attestation_payments_case
 #   whole event log.  ``events`` is created by room bootstrap before any
 #   attestation call; if an unusual test room has no ``events`` table the
 #   statement is skipped and the old scan path is used.
-_INDEX_MIGRATIONS = (
-    "CREATE INDEX IF NOT EXISTS idx_attestation_cases_open "
-    "ON attestation_cases(created_at) WHERE status NOT IN ('CLOSED', 'SUPERSEDED')",
-    "CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type)",
-)
+_INDEX_MIGRATIONS = {
+    "idx_attestation_cases_open": (
+        "CREATE INDEX IF NOT EXISTS idx_attestation_cases_open "
+        "ON attestation_cases(created_at) WHERE status NOT IN ('CLOSED', 'SUPERSEDED')"
+    ),
+    "idx_events_event_type": (
+        "CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type)"
+    ),
+}
 
-# Connections on which this process has already verified/created the schema.
-# A positive per-connection cache avoids repeating the sqlite_master probe
-# (and the additive index DDL) on every store helper call -- including calls
-# inside a contract rule transaction.  Closed/reopened connections are not in
-# the set, so old rooms still get their lazy migration.  The cache only skips
-# *checking*: tables are never dropped, and if the additive index DDL were to
-# roll back with an outer transaction the read paths keep their scan fallback
-# (results unchanged; the index is re-attempted after a reconnect).
-_READY_CONNECTIONS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_SCHEMA_TABLE_NAMES = declared_tables(_SCHEMA_SQL)
+_SCHEMA_BASE_INDEX_NAMES = declared_indexes(_SCHEMA_SQL)
+_TABLE_STATEMENTS, _BASE_INDEX_STATEMENTS = split_table_index_statements(_SCHEMA_SQL)
+_INDEX_STATEMENTS: dict[str, str] = {}
+for _statement in _BASE_INDEX_STATEMENTS:
+    for _name in declared_indexes(_statement):
+        _INDEX_STATEMENTS[_name] = _statement
+_INDEX_STATEMENTS.update(_INDEX_MIGRATIONS)
+_REQUIRED_INDEX_NAMES = tuple(_INDEX_STATEMENTS)
+# The event-log index is only applicable when the shared events table exists;
+# a room without it keeps the old scan fallback.
+_INDEX_DEPENDENCIES = {"idx_events_event_type": "events"}
 
-
-def _ensure_read_indexes(conn: Any) -> bool:
-    ok = True
-    for statement in _INDEX_MIGRATIONS:
-        try:
-            conn.execute(statement)
-        except sqlite3.Error:
-            # e.g. an old room without the shared ``events`` table, or a
-            # read-only database; the read paths keep their scan fallback.
-            ok = False
-            continue
-    if not is_transaction_active():
-        conn.commit()
-    return ok
+# Positive per-connection cache.  The connection is added only after
+# sqlite_master confirms every required table/index, and never while a
+# transaction is active (a rollback would otherwise leave a false hit behind).
+_READY_CACHE = ReadyCache()
 
 
-def ensure_schema() -> None:
-    """Create attestation tables/indexes when this room does not have them yet.
+def _schema_state(conn: Any) -> tuple[list[str], list[str]]:
+    return missing_objects(
+        conn,
+        _SCHEMA_TABLE_NAMES,
+        _REQUIRED_INDEX_NAMES,
+        index_dependencies=_INDEX_DEPENDENCIES,
+    )
 
-    Idempotent and additive: existing rows, other tables and the shared
-    ``schema.py`` initialisation path are never modified.  The first call on a
-    connection performs the cheap ``sqlite_master`` lookup, creates the tables
-    when absent and lazily adds the read-path indexes to old rooms; later calls
-    on the same connection are a no-op.  The tables are never dropped, so a
-    positive cache cannot hide a missing table; a room that has no
-    ``events`` table simply keeps the old scan fallback for the event index.
+
+def tables_ready() -> bool:
+    """Read-only probe: are all attestation tables present?  No DDL, no commit."""
+    return tables_exist(get_connection(), _SCHEMA_TABLE_NAMES)
+
+
+def schema_ready() -> bool:
+    """Read-only probe: tables and applicable indexes present?  No DDL, no commit."""
+    return schema_guard.schema_ready(
+        get_connection(),
+        _SCHEMA_TABLE_NAMES,
+        _REQUIRED_INDEX_NAMES,
+        index_dependencies=_INDEX_DEPENDENCIES,
+    )
+
+
+def schema_missing() -> tuple[list[str], list[str]]:
+    """Read-only probe returning ``(missing_tables, missing_indexes)``."""
+    return _schema_state(get_connection())
+
+
+def ensure_schema(*, readonly: bool = False, force: bool = False) -> None:
+    """Create/migrate attestation tables/indexes transaction-safely.
+
+    * Missing tables inside an active caller transaction are refused with
+      :class:`SchemaNotInitializedError`; no ``executescript`` or ``commit`` is
+      issued, so the caller's transaction stays intact and can roll back or
+      commit normally.  Run ``schema.init_schema()`` (room bootstrap) or
+      ``init_attestation_schema()`` outside the transaction first.
+    * Outside a transaction the base tables are created statement-by-statement
+      in one atomic transaction (a failure leaves no half-created schema);
+      additive indexes are then migrated best-effort.
+    * When tables already exist, only missing indexes are added -- statement by
+      statement, without committing a caller transaction.  Inside a
+      transaction the result stays part of that transaction (a rollback also
+      removes the new indexes) and the connection is not cached as ready.
+    * ``readonly=True`` performs a pure ``sqlite_master`` check and raises
+      :class:`SchemaNotInitializedError` when tables are missing; it never runs
+      DDL or commits.
+    * ``force=True`` (used by ``init_attestation_schema``/``init_schema``)
+      re-verifies and repairs an old room even when a positive cache exists.
     """
     conn = get_connection()
-    if conn in _READY_CONNECTIONS:
+    if readonly:
+        missing_tables, _ = missing_objects(conn, _SCHEMA_TABLE_NAMES)
+        if missing_tables:
+            raise SchemaNotInitializedError(
+                "attestation",
+                missing_tables,
+                in_transaction=in_transaction(conn),
+                migration="schema.init_schema()/init_attestation_schema()",
+                readonly=True,
+            )
         return
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attestation_cases'"
-    ).fetchone()
-    if row is None:
-        conn.executescript(_SCHEMA_SQL)
-        conn.commit()
-    _ensure_read_indexes(conn)
-    _READY_CONNECTIONS.add(conn)
+
+    if not force and _READY_CACHE.contains(conn):
+        return
+
+    missing_tables, missing_indexes = _schema_state(conn)
+    if missing_tables:
+        if in_transaction(conn):
+            raise SchemaNotInitializedError(
+                "attestation",
+                missing_tables,
+                in_transaction=True,
+                migration="schema.init_schema()/init_attestation_schema()",
+            )
+        execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+        missing_tables, missing_indexes = _schema_state(conn)
+
+    if missing_indexes:
+        execute_optional_indexes(
+            conn,
+            _INDEX_STATEMENTS,
+            missing_indexes,
+            dependencies=_INDEX_DEPENDENCIES,
+        )
+
+    # Trust the cache only after sqlite_master confirms the complete schema and
+    # only outside a transaction (the caller may still roll the DDL back).
+    missing_tables, missing_indexes = _schema_state(conn)
+    if not missing_tables and not missing_indexes and not in_transaction(conn):
+        _READY_CACHE.add(conn)
 
 
 def init_attestation_schema() -> None:
-    """Public alias used by room/scenario bootstrappers."""
-    ensure_schema()
+    """Explicit room/migration entry point: verify and repair, bypassing cache."""
+    ensure_schema(force=True)
+
+
+def _prepare_read() -> None:
+    """Read path: never create tables or indexes; require tables to exist."""
+    conn = get_connection()
+    if _READY_CACHE.contains(conn):
+        return
+    ensure_schema(readonly=True)
 
 
 def _check_table(table: str) -> str:
@@ -501,7 +587,7 @@ def update_row(table: str, key_col: str, key: Any, values: Mapping[str, Any]) ->
 
 def get_row(table: str, key_col: str, key: Any) -> dict[str, Any] | None:
     _check_table(table)
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {table} WHERE {key_col} = ?", (key,)
     ).fetchone()
@@ -517,7 +603,7 @@ def list_rows(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     _check_table(table)
-    ensure_schema()
+    _prepare_read()
     sql = f"SELECT * FROM {table}"
     if where:
         sql += f" WHERE {where}"
@@ -534,7 +620,7 @@ def list_rows(
 
 def count_rows(table: str, *, where: str = "", params: Sequence[Any] = ()) -> int:
     _check_table(table)
-    ensure_schema()
+    _prepare_read()
     sql = f"SELECT COUNT(*) AS n FROM {table}"
     if where:
         sql += f" WHERE {where}"

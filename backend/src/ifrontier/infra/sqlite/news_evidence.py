@@ -23,10 +23,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
-from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
+from ifrontier.infra.sqlite import schema_guard
+from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.schema_guard import (
+    ReadyCache,
+    SchemaNotInitializedError,
+    declared_indexes,
+    declared_tables,
+    execute_ddl_atomic,
+    execute_optional_indexes,
+    in_transaction,
+    missing_objects,
+    split_table_index_statements,
+    tables_exist,
+)
 
 TABLE_PACKS = "news_evidence_packs"
 TABLE_ITEMS = "news_evidence_items"
@@ -217,42 +229,78 @@ CREATE INDEX IF NOT EXISTS idx_news_evidence_submissions_pack
 # keep the original full-scan plan and return identical results.  The
 # statements are applied lazily on the first schema check of a connection, so
 # old rooms pick them up without touching ``schema.py``.
-_EVENT_INDEX_MIGRATIONS = (
-    "CREATE INDEX IF NOT EXISTS idx_events_news_variant_id "
-    "ON events(json_extract(payload_json, '$.variant_id'))",
-    "CREATE INDEX IF NOT EXISTS idx_events_news_card_id "
-    "ON events(json_extract(payload_json, '$.card_id'))",
-    "CREATE INDEX IF NOT EXISTS idx_events_news_delivery_id "
-    "ON events(json_extract(payload_json, '$.delivery_id'))",
-    "CREATE INDEX IF NOT EXISTS idx_events_news_new_variant_id "
-    "ON events(json_extract(payload_json, '$.new_variant_id'))",
-    "CREATE INDEX IF NOT EXISTS idx_events_news_disclosure_id "
-    "ON events(json_extract(payload_json, '$.disclosure_id'))",
-    "CREATE INDEX IF NOT EXISTS idx_events_settlement_event_key "
-    "ON events(json_extract(payload_json, '$.settlement_event_id'))",
-)
+_EVENT_INDEX_MIGRATIONS = {
+    "idx_events_news_variant_id": (
+        "CREATE INDEX IF NOT EXISTS idx_events_news_variant_id "
+        "ON events(json_extract(payload_json, '$.variant_id'))"
+    ),
+    "idx_events_news_card_id": (
+        "CREATE INDEX IF NOT EXISTS idx_events_news_card_id "
+        "ON events(json_extract(payload_json, '$.card_id'))"
+    ),
+    "idx_events_news_delivery_id": (
+        "CREATE INDEX IF NOT EXISTS idx_events_news_delivery_id "
+        "ON events(json_extract(payload_json, '$.delivery_id'))"
+    ),
+    "idx_events_news_new_variant_id": (
+        "CREATE INDEX IF NOT EXISTS idx_events_news_new_variant_id "
+        "ON events(json_extract(payload_json, '$.new_variant_id'))"
+    ),
+    "idx_events_news_disclosure_id": (
+        "CREATE INDEX IF NOT EXISTS idx_events_news_disclosure_id "
+        "ON events(json_extract(payload_json, '$.disclosure_id'))"
+    ),
+    "idx_events_settlement_event_key": (
+        "CREATE INDEX IF NOT EXISTS idx_events_settlement_event_key "
+        "ON events(json_extract(payload_json, '$.settlement_event_id'))"
+    ),
+}
 
-# Positive per-connection schema cache: tables are never dropped by this
-# module, so once a connection has verified/created them the repeated
-# ``sqlite_master`` probe (and index DDL) can be skipped, including inside a
-# caller transaction.  Reopened connections re-run the check, so old rooms
-# still get the additive indexes lazily; a rolled-back first migration only
-# loses a performance index (the old scan fallback still returns the same rows).
-_READY_CONNECTIONS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_SCHEMA_TABLE_NAMES = declared_tables(_SCHEMA_SQL)
+_SCHEMA_BASE_INDEX_NAMES = declared_indexes(_SCHEMA_SQL)
+_TABLE_STATEMENTS, _BASE_INDEX_STATEMENTS = split_table_index_statements(_SCHEMA_SQL)
+_INDEX_STATEMENTS: dict[str, str] = {}
+for _statement in _BASE_INDEX_STATEMENTS:
+    for _name in declared_indexes(_statement):
+        _INDEX_STATEMENTS[_name] = _statement
+_INDEX_STATEMENTS.update(_EVENT_INDEX_MIGRATIONS)
+_REQUIRED_INDEX_NAMES = tuple(_INDEX_STATEMENTS)
+# Every additive event-log index requires the shared events table; a room
+# without it keeps the original full-scan plan and identical results.
+_INDEX_DEPENDENCIES = {name: "events" for name in _EVENT_INDEX_MIGRATIONS}
+
+# Positive per-connection cache; only verified connections outside a
+# transaction are added (see schema_guard.ReadyCache).
+_READY_CACHE = ReadyCache()
 
 
-def _ensure_event_indexes(conn: Any) -> bool:
-    ok = True
-    for statement in _EVENT_INDEX_MIGRATIONS:
-        try:
-            conn.execute(statement)
-        except sqlite3.Error:
-            # No shared ``events`` table (or no JSON1): keep the scan fallback.
-            ok = False
-            continue
-    if not is_transaction_active():
-        conn.commit()
-    return ok
+def _schema_state(conn: Any) -> tuple[list[str], list[str]]:
+    return missing_objects(
+        conn,
+        _SCHEMA_TABLE_NAMES,
+        _REQUIRED_INDEX_NAMES,
+        index_dependencies=_INDEX_DEPENDENCIES,
+    )
+
+
+def tables_ready() -> bool:
+    """Read-only probe: are all news-evidence tables present?  No DDL, no commit."""
+    return tables_exist(get_connection(), _SCHEMA_TABLE_NAMES)
+
+
+def schema_ready() -> bool:
+    """Read-only probe: tables and applicable indexes present?  No DDL, no commit."""
+    return schema_guard.schema_ready(
+        get_connection(),
+        _SCHEMA_TABLE_NAMES,
+        _REQUIRED_INDEX_NAMES,
+        index_dependencies=_INDEX_DEPENDENCIES,
+    )
+
+
+def schema_missing() -> tuple[list[str], list[str]]:
+    """Read-only probe returning ``(missing_tables, missing_indexes)``."""
+    return _schema_state(get_connection())
 
 
 _JSON_FIELDS: dict[str, tuple[str, ...]] = {
@@ -271,32 +319,70 @@ _JSON_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def ensure_schema() -> None:
-    """Create evidence tables/indexes lazily and idempotently (additive only).
+def ensure_schema(*, readonly: bool = False, force: bool = False) -> None:
+    """Create/migrate news-evidence tables/indexes transaction-safely.
 
-    The first call on a connection checks ``sqlite_master``, creates the
-    evidence tables when absent and applies the additive event-log indexes to
-    old rooms; later calls on the same connection are a no-op.  A room without
-    the shared ``events`` table keeps working through the original full-scan
-    read path.
+    Same contract as :func:`ifrontier.infra.sqlite.attestations.ensure_schema`:
+    missing tables inside a caller transaction raise
+    :class:`SchemaNotInitializedError` (no ``executescript``/``commit``);
+    outside a transaction tables are created atomically and additive indexes
+    are migrated best-effort; existing tables only get missing indexes, never
+    a commit of the caller's transaction and never a ready-cache entry from
+    inside that transaction.  ``readonly=True`` only probes ``sqlite_master``;
+    ``force=True`` re-verifies/repairs even with a warm cache.
     """
     conn = get_connection()
-    if conn in _READY_CONNECTIONS:
+    if readonly:
+        missing_tables, _ = missing_objects(conn, _SCHEMA_TABLE_NAMES)
+        if missing_tables:
+            raise SchemaNotInitializedError(
+                "news_evidence",
+                missing_tables,
+                in_transaction=in_transaction(conn),
+                migration="schema.init_schema()/init_news_evidence_schema()",
+                readonly=True,
+            )
         return
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (TABLE_PACKS,),
-    ).fetchone()
-    if row is None:
-        conn.executescript(_SCHEMA_SQL)
-        conn.commit()
-    _ensure_event_indexes(conn)
-    _READY_CONNECTIONS.add(conn)
+
+    if not force and _READY_CACHE.contains(conn):
+        return
+
+    missing_tables, missing_indexes = _schema_state(conn)
+    if missing_tables:
+        if in_transaction(conn):
+            raise SchemaNotInitializedError(
+                "news_evidence",
+                missing_tables,
+                in_transaction=True,
+                migration="schema.init_schema()/init_news_evidence_schema()",
+            )
+        execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+        missing_tables, missing_indexes = _schema_state(conn)
+
+    if missing_indexes:
+        execute_optional_indexes(
+            conn,
+            _INDEX_STATEMENTS,
+            missing_indexes,
+            dependencies=_INDEX_DEPENDENCIES,
+        )
+
+    missing_tables, missing_indexes = _schema_state(conn)
+    if not missing_tables and not missing_indexes and not in_transaction(conn):
+        _READY_CACHE.add(conn)
 
 
 def init_news_evidence_schema() -> None:
-    """Public alias for room/scenario bootstrappers."""
-    ensure_schema()
+    """Explicit room/migration entry point: verify and repair, bypassing cache."""
+    ensure_schema(force=True)
+
+
+def _prepare_read() -> None:
+    """Read path: never create tables or indexes; require tables to exist."""
+    conn = get_connection()
+    if _READY_CACHE.contains(conn):
+        return
+    ensure_schema(readonly=True)
 
 
 def _check_table(table: str) -> str:
@@ -370,7 +456,7 @@ def insert_pack_with_items(pack: Mapping[str, Any], items: Sequence[Mapping[str,
 
 
 def get_pack(pack_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_PACKS} WHERE pack_id = ?", (str(pack_id or ""),)
     ).fetchone()
@@ -378,7 +464,7 @@ def get_pack(pack_id: str) -> dict[str, Any] | None:
 
 
 def find_pack_by_key(owner_id: str, request_key: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_PACKS} WHERE owner_id = ? AND request_key = ?",
         (str(owner_id or ""), str(request_key or "")),
@@ -396,7 +482,7 @@ def list_packs(
     until: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     clauses: list[str] = []
     params: list[Any] = []
     if owner_id is not None:
@@ -427,7 +513,7 @@ def list_packs(
 
 
 def list_items(pack_id: str) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         f"SELECT * FROM {TABLE_ITEMS} WHERE pack_id = ? ORDER BY position ASC, item_id ASC",
         (str(pack_id or ""),),
@@ -436,7 +522,7 @@ def list_items(pack_id: str) -> list[dict[str, Any]]:
 
 
 def get_item(item_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_ITEMS} WHERE item_id = ?", (str(item_id or ""),)
     ).fetchone()
@@ -456,7 +542,7 @@ def insert_declaration(values: Mapping[str, Any]) -> None:
 
 
 def get_declaration(declaration_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_DECLARATIONS} WHERE declaration_id = ?",
         (str(declaration_id or ""),),
@@ -465,7 +551,7 @@ def get_declaration(declaration_id: str) -> dict[str, Any] | None:
 
 
 def find_declaration_by_key(recorded_by: str, request_key: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_DECLARATIONS} WHERE recorded_by = ? AND request_key = ?",
         (str(recorded_by or ""), str(request_key or "")),
@@ -486,7 +572,7 @@ def insert_disclosure(values: Mapping[str, Any]) -> None:
 
 
 def get_disclosure(disclosure_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_DISCLOSURES} WHERE disclosure_id = ?",
         (str(disclosure_id or ""),),
@@ -495,7 +581,7 @@ def get_disclosure(disclosure_id: str) -> dict[str, Any] | None:
 
 
 def find_disclosure_by_key(granted_by: str, request_key: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_DISCLOSURES} WHERE granted_by = ? AND request_key = ?",
         (str(granted_by or ""), str(request_key or "")),
@@ -511,7 +597,7 @@ def list_disclosures(
     granted_by: str | None = None,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     clauses: list[str] = []
     params: list[Any] = []
     if pack_id is not None:
@@ -552,7 +638,7 @@ def insert_bindings(rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def get_binding(binding_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_BINDINGS} WHERE binding_id = ?", (str(binding_id or ""),)
     ).fetchone()
@@ -560,7 +646,7 @@ def get_binding(binding_id: str) -> dict[str, Any] | None:
 
 
 def find_binding_by_key(owner_id: str, request_key: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_BINDINGS} WHERE owner_id = ? AND request_key = ?",
         (str(owner_id or ""), str(request_key or "")),
@@ -574,7 +660,7 @@ def list_bindings(
     evidence_key: str | None = None,
     limit: int = 1000,
 ) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     clauses = ["contract_id = ?"]
     params: list[Any] = [str(contract_id or "")]
     if evidence_key is not None:
@@ -590,7 +676,7 @@ def list_bindings(
 
 
 def list_bindings_by_pack(pack_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         f"SELECT * FROM {TABLE_BINDINGS} WHERE pack_id = ? "
         "ORDER BY bound_at ASC, binding_id ASC LIMIT ?",
@@ -612,7 +698,7 @@ def insert_submission(values: Mapping[str, Any]) -> None:
 
 
 def get_submission(submission_id: str) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_SUBMISSIONS} WHERE submission_id = ?",
         (str(submission_id or ""),),
@@ -623,7 +709,7 @@ def get_submission(submission_id: str) -> dict[str, Any] | None:
 def find_submission(
     *, pack_id: str, case_id: str, submitted_by: str, request_key: str
 ) -> dict[str, Any] | None:
-    ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         f"SELECT * FROM {TABLE_SUBMISSIONS} "
         "WHERE pack_id = ? AND case_id = ? AND submitted_by = ? AND request_key = ?",
@@ -635,7 +721,7 @@ def find_submission(
 def list_submissions(
     *, pack_id: str | None = None, case_id: str | None = None, limit: int = 200
 ) -> list[dict[str, Any]]:
-    ensure_schema()
+    _prepare_read()
     clauses: list[str] = []
     params: list[Any] = []
     if pack_id is not None:

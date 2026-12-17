@@ -66,7 +66,20 @@ from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 from ifrontier.core.logger import get_logger
+from ifrontier.infra.sqlite import schema_guard
 from ifrontier.infra.sqlite.db import get_connection, room_id_var
+from ifrontier.infra.sqlite.schema_guard import (
+    ReadyCache,
+    SchemaNotInitializedError,
+    declared_indexes,
+    declared_tables,
+    execute_ddl_atomic,
+    execute_optional_indexes,
+    in_transaction,
+    missing_objects,
+    split_table_index_statements,
+    tables_exist,
+)
 
 _log = get_logger(__name__)
 
@@ -225,14 +238,86 @@ def _table_exists(conn: Any) -> bool:
     return row is not None
 
 
-def init_idempotency_schema(conn: Optional[Any] = None) -> None:
-    """Create the idempotency table lazily (idempotent, additive only)."""
-    if conn is None:
-        conn = get_connection()
-    if _table_exists(conn):
+_SCHEMA_SQL = _TABLE_SQL.strip() + ";\n" + _INDEX_SQL.strip() + ";\n"
+_SCHEMA_TABLE_NAMES = declared_tables(_SCHEMA_SQL)
+_SCHEMA_INDEX_NAMES = declared_indexes(_SCHEMA_SQL)
+_TABLE_STATEMENTS, _BASE_INDEX_STATEMENTS = split_table_index_statements(_SCHEMA_SQL)
+_INDEX_STATEMENTS: dict[str, str] = {}
+for _statement in _BASE_INDEX_STATEMENTS:
+    for _name in declared_indexes(_statement):
+        _INDEX_STATEMENTS[_name] = _statement
+_REQUIRED_INDEX_NAMES = tuple(_INDEX_STATEMENTS)
+_READY_CACHE = ReadyCache()
+
+
+def _schema_state(conn: Any) -> tuple[list[str], list[str]]:
+    return missing_objects(conn, _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES)
+
+
+def tables_ready() -> bool:
+    """Read-only probe: is the idempotency table present?  No DDL, no commit."""
+    return tables_exist(get_connection(), _SCHEMA_TABLE_NAMES)
+
+
+def schema_ready() -> bool:
+    """Read-only probe: table and index present?  No DDL, no commit."""
+    return schema_guard.schema_ready(
+        get_connection(), _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES
+    )
+
+
+def schema_missing() -> tuple[list[str], list[str]]:
+    return _schema_state(get_connection())
+
+
+def _ensure_schema(
+    conn: Any, *, readonly: bool = False, force: bool = False
+) -> None:
+    if readonly:
+        missing_tables, _ = missing_objects(conn, _SCHEMA_TABLE_NAMES)
+        if missing_tables:
+            raise SchemaNotInitializedError(
+                "idempotency",
+                missing_tables,
+                in_transaction=in_transaction(conn),
+                migration="schema.init_schema()/init_idempotency_schema()",
+                readonly=True,
+            )
         return
-    conn.execute(_TABLE_SQL)
-    conn.execute(_INDEX_SQL)
+    if not force and _READY_CACHE.contains(conn):
+        return
+    missing_tables, missing_indexes = _schema_state(conn)
+    if missing_tables:
+        if in_transaction(conn):
+            raise SchemaNotInitializedError(
+                "idempotency",
+                missing_tables,
+                in_transaction=True,
+                migration="schema.init_schema()/init_idempotency_schema()",
+            )
+        execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+        missing_tables, missing_indexes = _schema_state(conn)
+    if missing_indexes:
+        execute_optional_indexes(conn, _INDEX_STATEMENTS, missing_indexes)
+    missing_tables, missing_indexes = _schema_state(conn)
+    if not missing_tables and not missing_indexes and not in_transaction(conn):
+        _READY_CACHE.add(conn)
+
+
+def ensure_schema(*, readonly: bool = False, force: bool = False) -> None:
+    """Create/migrate the idempotency table transaction-safely.
+
+    Missing tables inside a caller transaction raise
+    :class:`SchemaNotInitializedError`; outside a transaction the table/index
+    are created in one atomic transaction.  ``readonly=True`` only probes
+    ``sqlite_master``.
+    """
+    _ensure_schema(get_connection(), readonly=readonly, force=force)
+
+
+def init_idempotency_schema(conn: Optional[Any] = None) -> None:
+    """Create/repair the idempotency table (explicit init/migration entry point)."""
+    _ensure_schema(conn if conn is not None else get_connection(), force=True)
 
 
 def _begin_write(conn: Any) -> str:
@@ -599,7 +684,7 @@ def _claim_or_replay(
     lease_seconds: float,
 ) -> _Decision:
     conn = get_connection()
-    init_idempotency_schema(conn)
+    _ensure_schema(conn)
     now = _utc_now_iso()
     claim_token = str(uuid4())
     tx_kind: Optional[str] = None
@@ -757,7 +842,7 @@ def start(
 
 def _abort_claim(*, actor: str, endpoint: str, request_key: str, claim_token: str) -> None:
     conn = get_connection()
-    init_idempotency_schema(conn)
+    _ensure_schema(conn)
     tx_kind: Optional[str] = None
     try:
         tx_kind = _begin_write(conn)

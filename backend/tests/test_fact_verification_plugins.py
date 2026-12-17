@@ -179,6 +179,13 @@ def test_plugins_unavailable_return_record_unavailable_and_do_not_block_other_fa
         "ifrontier.services.attestation_adapters",
     ):
         monkeypatch.setitem(sys.modules, name, None)
+    # Design 23 has init_schema() prebuild the plugin tables for new rooms.
+    # Simulate a pre-revision room so this test still proves that unavailable
+    # plugin paths never create plugin schema themselves.
+    conn = get_connection()
+    conn.execute("DROP TABLE IF EXISTS attestation_claims")
+    conn.execute("DROP TABLE IF EXISTS world_fact_records")
+    conn.commit()
     tables_before = _tables()
 
     statement = verify_statement_issued(

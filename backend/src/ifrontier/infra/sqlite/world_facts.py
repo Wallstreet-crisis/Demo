@@ -26,10 +26,22 @@ specific rule is encoded here; ``kind``/``subject``/``scope`` are caller data.
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any, Iterable, Sequence
 
+from ifrontier.infra.sqlite import schema_guard
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.schema_guard import (
+    ReadyCache,
+    SchemaNotInitializedError,
+    declared_indexes,
+    declared_tables,
+    execute_ddl_atomic,
+    execute_optional_indexes,
+    in_transaction,
+    missing_objects,
+    split_table_index_statements,
+    tables_exist,
+)
 
 RECORD_STATUSES = ("CANDIDATE", "OCCURRED", "RETRACTED")
 RECORD_RELATIONS = ("NEW", "RESOLVES_CANDIDATE", "CORRECTION", "RETRACTION")
@@ -59,96 +71,176 @@ def _row(row: Any) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _ensure_schema() -> None:
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS world_fact_records (
+    record_id TEXT PRIMARY KEY,
+    fact_key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL CHECK (status IN ('CANDIDATE', 'OCCURRED', 'RETRACTED')),
+    occurred_at TEXT,
+    planned_at TEXT,
+    recorded_at TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_ref TEXT,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    supersedes_record_id TEXT,
+    relation TEXT NOT NULL DEFAULT 'NEW'
+        CHECK (relation IN ('NEW', 'RESOLVES_CANDIDATE', 'CORRECTION', 'RETRACTION')),
+    UNIQUE(fact_key, version)
+);
+CREATE INDEX IF NOT EXISTS world_fact_records_key_version
+    ON world_fact_records(fact_key, version);
+CREATE INDEX IF NOT EXISTS world_fact_records_status
+    ON world_fact_records(status, recorded_at);
+
+CREATE TABLE IF NOT EXISTS world_fact_publications (
+    publication_id TEXT PRIMARY KEY,
+    public_fact_id TEXT NOT NULL,
+    fact_key TEXT NOT NULL,
+    fact_record_id TEXT NOT NULL,
+    fact_version INTEGER NOT NULL,
+    relation TEXT NOT NULL
+        CHECK (relation IN ('REPORTS', 'CORRECTS', 'RETRACTS', 'CONTRADICTS')),
+    disclosed_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    news_card_id TEXT,
+    news_variant_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    market_reference_json TEXT NOT NULL DEFAULT '{}',
+    public_attributes_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(fact_record_id, relation)
+);
+CREATE INDEX IF NOT EXISTS world_fact_publications_key_time
+    ON world_fact_publications(fact_key, disclosed_at);
+CREATE INDEX IF NOT EXISTS world_fact_publications_variant
+    ON world_fact_publications(news_variant_id);
+
+CREATE TABLE IF NOT EXISTS world_plot_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL UNIQUE,
+    premises_json TEXT NOT NULL DEFAULT '[]',
+    on_premise_failure TEXT NOT NULL DEFAULT 'CANCEL'
+        CHECK (on_premise_failure IN ('CANCEL', 'DEFER', 'SUBSTITUTE')),
+    defer_seconds INTEGER,
+    substitute_fact_key TEXT,
+    deadline_at TEXT,
+    outcome TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (outcome IN ('PENDING', 'READY', 'DEFERRED', 'CANCELLED', 'SUBSTITUTED', 'SUCCESS', 'FAILURE')),
+    reasons_json TEXT NOT NULL DEFAULT '[]',
+    defer_count INTEGER NOT NULL DEFAULT 0,
+    last_evaluated_at TEXT,
+    recorded_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS world_plot_candidates_outcome
+    ON world_plot_candidates(outcome, card_id);
+"""
+
+_SCHEMA_TABLE_NAMES = declared_tables(_SCHEMA_SQL)
+_SCHEMA_INDEX_NAMES = declared_indexes(_SCHEMA_SQL)
+_TABLE_STATEMENTS, _BASE_INDEX_STATEMENTS = split_table_index_statements(_SCHEMA_SQL)
+_INDEX_STATEMENTS: dict[str, str] = {}
+for _statement in _BASE_INDEX_STATEMENTS:
+    for _name in declared_indexes(_statement):
+        _INDEX_STATEMENTS[_name] = _statement
+_REQUIRED_INDEX_NAMES = tuple(_INDEX_STATEMENTS)
+_READY_CACHE = ReadyCache()
+
+
+def _schema_state(conn: Any) -> tuple[list[str], list[str]]:
+    return missing_objects(conn, _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES)
+
+
+def tables_ready() -> bool:
+    """Read-only probe: are all world-fact tables present?  No DDL, no commit."""
+    return tables_exist(get_connection(), _SCHEMA_TABLE_NAMES)
+
+
+def schema_ready() -> bool:
+    """Read-only probe: tables and indexes present?  No DDL, no commit."""
+    return schema_guard.schema_ready(
+        get_connection(), _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES
+    )
+
+
+def schema_missing() -> tuple[list[str], list[str]]:
+    return _schema_state(get_connection())
+
+
+def ensure_schema(*, readonly: bool = False, force: bool = False) -> None:
+    """Create/migrate world-fact tables/indexes transaction-safely.
+
+    Missing tables inside a caller transaction raise
+    :class:`SchemaNotInitializedError`; outside a transaction tables are
+    created statement-by-statement in one atomic transaction and missing
+    indexes are added best-effort.  Existing tables only get missing indexes,
+    never a commit of the caller's transaction and never a ready-cache entry
+    from inside that transaction.
+    """
     conn = get_connection()
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='world_fact_records'"
-    ).fetchone()
-    if exists is None:
-        init_world_facts_schema()
+    if readonly:
+        missing_tables, _ = missing_objects(conn, _SCHEMA_TABLE_NAMES)
+        if missing_tables:
+            raise SchemaNotInitializedError(
+                "world_facts",
+                missing_tables,
+                in_transaction=in_transaction(conn),
+                migration="schema.init_schema()/init_world_facts_schema()",
+                readonly=True,
+            )
+        return
+
+    if not force and _READY_CACHE.contains(conn):
+        return
+
+    missing_tables, missing_indexes = _schema_state(conn)
+    if missing_tables:
+        if in_transaction(conn):
+            raise SchemaNotInitializedError(
+                "world_facts",
+                missing_tables,
+                in_transaction=True,
+                migration="schema.init_schema()/init_world_facts_schema()",
+            )
+        execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+        missing_tables, missing_indexes = _schema_state(conn)
+
+    if missing_indexes:
+        execute_optional_indexes(conn, _INDEX_STATEMENTS, missing_indexes)
+
+    missing_tables, missing_indexes = _schema_state(conn)
+    if not missing_tables and not missing_indexes and not in_transaction(conn):
+        _READY_CACHE.add(conn)
 
 
 def init_world_facts_schema() -> None:
-    """Create world-fact tables if missing.  Safe to call repeatedly."""
+    """Explicit room/migration entry point: verify and repair, bypassing cache."""
+    ensure_schema(force=True)
+
+
+def _ensure_schema() -> None:
+    """Write-path schema preparation (transaction-safe, creates outside a tx)."""
+    ensure_schema()
+
+
+def _prepare_read() -> None:
+    """Read path: never create tables or indexes; require tables to exist."""
     conn = get_connection()
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS world_fact_records (
-            record_id TEXT PRIMARY KEY,
-            fact_key TEXT NOT NULL,
-            version INTEGER NOT NULL,
-            kind TEXT NOT NULL,
-            subject TEXT NOT NULL,
-            scope_json TEXT NOT NULL DEFAULT '[]',
-            status TEXT NOT NULL CHECK (status IN ('CANDIDATE', 'OCCURRED', 'RETRACTED')),
-            occurred_at TEXT,
-            planned_at TEXT,
-            recorded_at TEXT NOT NULL,
-            source_type TEXT NOT NULL,
-            source_ref TEXT,
-            attributes_json TEXT NOT NULL DEFAULT '{}',
-            evidence_json TEXT NOT NULL DEFAULT '{}',
-            supersedes_record_id TEXT,
-            relation TEXT NOT NULL DEFAULT 'NEW'
-                CHECK (relation IN ('NEW', 'RESOLVES_CANDIDATE', 'CORRECTION', 'RETRACTION')),
-            UNIQUE(fact_key, version)
-        );
-        CREATE INDEX IF NOT EXISTS world_fact_records_key_version
-            ON world_fact_records(fact_key, version);
-        CREATE INDEX IF NOT EXISTS world_fact_records_status
-            ON world_fact_records(status, recorded_at);
-
-        CREATE TABLE IF NOT EXISTS world_fact_publications (
-            publication_id TEXT PRIMARY KEY,
-            public_fact_id TEXT NOT NULL,
-            fact_key TEXT NOT NULL,
-            fact_record_id TEXT NOT NULL,
-            fact_version INTEGER NOT NULL,
-            relation TEXT NOT NULL
-                CHECK (relation IN ('REPORTS', 'CORRECTS', 'RETRACTS', 'CONTRADICTS')),
-            disclosed_at TEXT NOT NULL,
-            recorded_at TEXT NOT NULL,
-            approved_by TEXT NOT NULL,
-            news_card_id TEXT,
-            news_variant_id TEXT,
-            summary TEXT NOT NULL DEFAULT '',
-            market_reference_json TEXT NOT NULL DEFAULT '{}',
-            public_attributes_json TEXT NOT NULL DEFAULT '{}',
-            UNIQUE(fact_record_id, relation)
-        );
-        CREATE INDEX IF NOT EXISTS world_fact_publications_key_time
-            ON world_fact_publications(fact_key, disclosed_at);
-        CREATE INDEX IF NOT EXISTS world_fact_publications_variant
-            ON world_fact_publications(news_variant_id);
-
-        CREATE TABLE IF NOT EXISTS world_plot_candidates (
-            candidate_id TEXT PRIMARY KEY,
-            card_id TEXT NOT NULL UNIQUE,
-            premises_json TEXT NOT NULL DEFAULT '[]',
-            on_premise_failure TEXT NOT NULL DEFAULT 'CANCEL'
-                CHECK (on_premise_failure IN ('CANCEL', 'DEFER', 'SUBSTITUTE')),
-            defer_seconds INTEGER,
-            substitute_fact_key TEXT,
-            deadline_at TEXT,
-            outcome TEXT NOT NULL DEFAULT 'PENDING'
-                CHECK (outcome IN ('PENDING', 'READY', 'DEFERRED', 'CANCELLED', 'SUBSTITUTED', 'SUCCESS', 'FAILURE')),
-            reasons_json TEXT NOT NULL DEFAULT '[]',
-            defer_count INTEGER NOT NULL DEFAULT 0,
-            last_evaluated_at TEXT,
-            recorded_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS world_plot_candidates_outcome
-            ON world_plot_candidates(outcome, card_id);
-        """
-    )
+    if _READY_CACHE.contains(conn):
+        return
+    ensure_schema(readonly=True)
 
 
 # --- Fact version records (append-only) --------------------------------------
 
 
 def get_latest_fact_record(fact_key: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT *, rowid AS record_rowid FROM world_fact_records "
         "WHERE fact_key = ? ORDER BY version DESC LIMIT 1",
@@ -158,7 +250,7 @@ def get_latest_fact_record(fact_key: str) -> dict[str, Any] | None:
 
 
 def get_fact_record(record_id: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT *, rowid AS record_rowid FROM world_fact_records WHERE record_id = ?",
         (str(record_id),),
@@ -167,7 +259,7 @@ def get_fact_record(record_id: str) -> dict[str, Any] | None:
 
 
 def get_fact_record_by_version(fact_key: str, version: int) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT *, rowid AS record_rowid FROM world_fact_records "
         "WHERE fact_key = ? AND version = ?",
@@ -177,7 +269,7 @@ def get_fact_record_by_version(fact_key: str, version: int) -> dict[str, Any] | 
 
 
 def list_fact_records(fact_key: str) -> list[dict[str, Any]]:
-    _ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         "SELECT *, rowid AS record_rowid FROM world_fact_records "
         "WHERE fact_key = ? ORDER BY version ASC, record_rowid ASC",
@@ -187,7 +279,7 @@ def list_fact_records(fact_key: str) -> list[dict[str, Any]]:
 
 
 def list_latest_fact_records() -> list[dict[str, Any]]:
-    _ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         """
         SELECT r.*, r.rowid AS record_rowid
@@ -258,7 +350,7 @@ def insert_fact_record(
 
 
 def get_fact_publication(publication_id: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT *, rowid AS publication_rowid FROM world_fact_publications "
         "WHERE publication_id = ?",
@@ -268,7 +360,7 @@ def get_fact_publication(publication_id: str) -> dict[str, Any] | None:
 
 
 def get_fact_publication_for(record_id: str, relation: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT *, rowid AS publication_rowid FROM world_fact_publications "
         "WHERE fact_record_id = ? AND relation = ?",
@@ -278,7 +370,7 @@ def get_fact_publication_for(record_id: str, relation: str) -> dict[str, Any] | 
 
 
 def list_fact_publications(fact_key: str) -> list[dict[str, Any]]:
-    _ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         "SELECT *, rowid AS publication_rowid FROM world_fact_publications "
         "WHERE fact_key = ? ORDER BY disclosed_at ASC, publication_rowid ASC",
@@ -288,7 +380,7 @@ def list_fact_publications(fact_key: str) -> list[dict[str, Any]]:
 
 
 def list_all_fact_publications() -> list[dict[str, Any]]:
-    _ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         "SELECT *, rowid AS publication_rowid FROM world_fact_publications "
         "ORDER BY disclosed_at ASC, publication_rowid ASC"
@@ -348,7 +440,7 @@ def insert_fact_publication(
 
 
 def list_plot_candidate_rows() -> list[dict[str, Any]]:
-    _ensure_schema()
+    _prepare_read()
     rows = get_connection().execute(
         "SELECT * FROM world_plot_candidates ORDER BY recorded_at ASC, candidate_id ASC"
     ).fetchall()
@@ -356,7 +448,7 @@ def list_plot_candidate_rows() -> list[dict[str, Any]]:
 
 
 def get_plot_candidate(candidate_id: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT * FROM world_plot_candidates WHERE candidate_id = ?",
         (str(candidate_id),),
@@ -365,7 +457,7 @@ def get_plot_candidate(candidate_id: str) -> dict[str, Any] | None:
 
 
 def get_plot_candidate_by_card(card_id: str) -> dict[str, Any] | None:
-    _ensure_schema()
+    _prepare_read()
     row = get_connection().execute(
         "SELECT * FROM world_plot_candidates WHERE card_id = ?",
         (str(card_id),),
@@ -500,4 +592,3 @@ def parse_json_list(raw: Any) -> list[Any]:
 def placeholders(values: Sequence[Any]) -> str:
     """Small helper so callers do not hand-build SQL placeholder lists."""
     return ",".join("?" for _ in values)
-

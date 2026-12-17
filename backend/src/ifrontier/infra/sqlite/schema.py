@@ -14,13 +14,17 @@ from ifrontier.infra.sqlite.contracts import init_contracts_schema
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.event_store import init_event_store_schema
 from ifrontier.infra.sqlite.hosting import init_hosting_schema
+from ifrontier.infra.sqlite.idempotency import init_idempotency_schema
 from ifrontier.infra.sqlite.market import init_market_schema
 from ifrontier.infra.sqlite.news import init_news_schema, init_news_relationships_schema
 from ifrontier.infra.sqlite.news_chain import init_news_chain_schema
+from ifrontier.infra.sqlite.news_evidence import init_news_evidence_schema
 from ifrontier.infra.sqlite.orders import init_order_schema
 from ifrontier.infra.sqlite.settings import init_settings_schema
 from ifrontier.infra.sqlite.securities import init_securities_schema, load_securities_pool_from_env
 from ifrontier.infra.sqlite.companies import init_company_schema
+from ifrontier.infra.sqlite.attestations import init_attestation_schema
+from ifrontier.infra.sqlite.world_facts import init_world_facts_schema
 
 
 def _init_explanation_read_indexes(conn) -> None:
@@ -242,6 +246,14 @@ def init_schema() -> None:
 
     # 新闻链条存储
     init_news_chain_schema()
+
+    # 认证/情报证据/世界事实/幂等：显式建表，事务外补齐旧房缺表与缺索引。
+    # 这些模块的懒初始化入口在事务内遇到缺表会明确拒绝而非提前提交调用方事务，
+    # 因此正式开房（RoomEngine.initialize_db -> init_schema）必须先预建。
+    init_attestation_schema()
+    init_news_evidence_schema()
+    init_world_facts_schema()
+    init_idempotency_schema()
 
     # 只读经济解释的辅助索引（幂等；旧库在下次 init_schema 时补齐）
     _init_explanation_read_indexes(conn)
