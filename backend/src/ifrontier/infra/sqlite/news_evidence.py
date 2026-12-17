@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
-from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
 
 TABLE_PACKS = "news_evidence_packs"
 TABLE_ITEMS = "news_evidence_items"
@@ -199,6 +200,61 @@ CREATE INDEX IF NOT EXISTS idx_news_evidence_submissions_pack
     ON news_evidence_case_submissions(pack_id);
 """
 
+# Additive, idempotent indexes on the shared event log used by source
+# re-verification and holdings/evidence lookups.  The news tables keep their
+# own indexes; these only accelerate the read-only JSON lookups that news
+# evidence, factual verification and company-disclosure checks perform:
+#
+# * broadcasts / mutation / ownership / delivery events are looked up by a
+#   payload id (``$.variant_id``, ``$.new_variant_id``, ``$.card_id``,
+#   ``$.delivery_id``); the old queries filtered
+#   ``event_type IN (...) AND json_extract(...) = ?`` and scanned the whole
+#   event log for every item.
+# * ``settlement_event_id`` and ``disclosure_id`` are the same pattern for
+#   execution receipts and approved company disclosures.
+#
+# Missing indexes (or an old room whose tables predate this revision) simply
+# keep the original full-scan plan and return identical results.  The
+# statements are applied lazily on the first schema check of a connection, so
+# old rooms pick them up without touching ``schema.py``.
+_EVENT_INDEX_MIGRATIONS = (
+    "CREATE INDEX IF NOT EXISTS idx_events_news_variant_id "
+    "ON events(json_extract(payload_json, '$.variant_id'))",
+    "CREATE INDEX IF NOT EXISTS idx_events_news_card_id "
+    "ON events(json_extract(payload_json, '$.card_id'))",
+    "CREATE INDEX IF NOT EXISTS idx_events_news_delivery_id "
+    "ON events(json_extract(payload_json, '$.delivery_id'))",
+    "CREATE INDEX IF NOT EXISTS idx_events_news_new_variant_id "
+    "ON events(json_extract(payload_json, '$.new_variant_id'))",
+    "CREATE INDEX IF NOT EXISTS idx_events_news_disclosure_id "
+    "ON events(json_extract(payload_json, '$.disclosure_id'))",
+    "CREATE INDEX IF NOT EXISTS idx_events_settlement_event_key "
+    "ON events(json_extract(payload_json, '$.settlement_event_id'))",
+)
+
+# Positive per-connection schema cache: tables are never dropped by this
+# module, so once a connection has verified/created them the repeated
+# ``sqlite_master`` probe (and index DDL) can be skipped, including inside a
+# caller transaction.  Reopened connections re-run the check, so old rooms
+# still get the additive indexes lazily; a rolled-back first migration only
+# loses a performance index (the old scan fallback still returns the same rows).
+_READY_CONNECTIONS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _ensure_event_indexes(conn: Any) -> bool:
+    ok = True
+    for statement in _EVENT_INDEX_MIGRATIONS:
+        try:
+            conn.execute(statement)
+        except sqlite3.Error:
+            # No shared ``events`` table (or no JSON1): keep the scan fallback.
+            ok = False
+            continue
+    if not is_transaction_active():
+        conn.commit()
+    return ok
+
+
 _JSON_FIELDS: dict[str, tuple[str, ...]] = {
     TABLE_PACKS: ("metadata_json",),
     TABLE_ITEMS: (
@@ -216,16 +272,26 @@ _JSON_FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def ensure_schema() -> None:
-    """Create evidence tables lazily and idempotently (additive only)."""
+    """Create evidence tables/indexes lazily and idempotently (additive only).
+
+    The first call on a connection checks ``sqlite_master``, creates the
+    evidence tables when absent and applies the additive event-log indexes to
+    old rooms; later calls on the same connection are a no-op.  A room without
+    the shared ``events`` table keeps working through the original full-scan
+    read path.
+    """
     conn = get_connection()
+    if conn in _READY_CONNECTIONS:
+        return
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
         (TABLE_PACKS,),
     ).fetchone()
-    if row is not None:
-        return
-    conn.executescript(_SCHEMA_SQL)
-    conn.commit()
+    if row is None:
+        conn.executescript(_SCHEMA_SQL)
+        conn.commit()
+    _ensure_event_indexes(conn)
+    _READY_CONNECTIONS.add(conn)
 
 
 def init_news_evidence_schema() -> None:

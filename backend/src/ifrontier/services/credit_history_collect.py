@@ -8,6 +8,7 @@ events/ledger links and bond reservations use read-only SELECT helpers.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 from ifrontier.infra.sqlite import credit_history_read as reader
@@ -25,6 +26,23 @@ from ifrontier.services.credit_history_core import (
     _sanitize_claim_view,
 )
 from ifrontier.services.explanations.access import contract_readable_by
+
+
+def _contract_row_view(raw: Mapping[str, Any]) -> SimpleNamespace:
+    """Attribute view over an already-loaded ``load_contract_candidates`` row.
+
+    ``contract_readable_by`` only needs the party/creator fields; reusing the
+    decoded candidate avoids a second ``get_contract`` query per contract.
+    """
+
+    return SimpleNamespace(
+        parties=raw.get("parties") or [],
+        required_signers=raw.get("required_signers") or [],
+        signed_parties=raw.get("signed_parties") or [],
+        invited_parties=raw.get("invited_parties") or [],
+        creator_id=raw.get("creator_id"),
+    )
+
 
 def _public_claim_role(meta: Mapping[str, Any], subject: Mapping[str, Any], linked_service_ids: set[str]) -> tuple[str, bool]:
     subject_hit = str(meta.get("case_subject_id") or "").strip().lower() in subject["match_variants"]
@@ -508,7 +526,7 @@ def _collect_authorized(
                 continue
             if not internal:
                 try:
-                    readable = contract_readable_by(observer_id, cid)
+                    readable = contract_readable_by(observer_id, cid, row=_contract_row_view(raw))
                 except Exception:
                     readable = False
                 if not readable:

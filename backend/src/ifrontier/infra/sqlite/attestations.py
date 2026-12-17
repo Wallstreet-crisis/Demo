@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
-from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
 
 TABLE_SERVICES = "attestation_services"
 TABLE_QUOTES = "attestation_quotes"
@@ -379,22 +380,74 @@ CREATE INDEX IF NOT EXISTS idx_attestation_payments_case
     ON attestation_payments(case_id);
 """
 
+# Additive read-path indexes for rooms created before this revision.  They are
+# ordinary ``CREATE INDEX IF NOT EXISTS`` statements: no table data, history or
+# write semantics change, and every query keeps its old scan fallback so a
+# missing index (or an old SQLite build) returns exactly the same rows.
+#
+# * ``idx_attestation_cases_open``: the scheduler iterates only non-terminal
+#   cases in insertion order.  The partial index lets SQLite skip closed and
+#   superseded cases entirely (the query in ``tick`` uses the same literal
+#   predicate, which SQLite requires for partial-index matching).
+# * ``idx_events_event_type``: credit-history service lifecycle reads filter
+#   ``events`` by ``event_type IN (...)``; without it that lookup scans the
+#   whole event log.  ``events`` is created by room bootstrap before any
+#   attestation call; if an unusual test room has no ``events`` table the
+#   statement is skipped and the old scan path is used.
+_INDEX_MIGRATIONS = (
+    "CREATE INDEX IF NOT EXISTS idx_attestation_cases_open "
+    "ON attestation_cases(created_at) WHERE status NOT IN ('CLOSED', 'SUPERSEDED')",
+    "CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type)",
+)
+
+# Connections on which this process has already verified/created the schema.
+# A positive per-connection cache avoids repeating the sqlite_master probe
+# (and the additive index DDL) on every store helper call -- including calls
+# inside a contract rule transaction.  Closed/reopened connections are not in
+# the set, so old rooms still get their lazy migration.  The cache only skips
+# *checking*: tables are never dropped, and if the additive index DDL were to
+# roll back with an outer transaction the read paths keep their scan fallback
+# (results unchanged; the index is re-attempted after a reconnect).
+_READY_CONNECTIONS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _ensure_read_indexes(conn: Any) -> bool:
+    ok = True
+    for statement in _INDEX_MIGRATIONS:
+        try:
+            conn.execute(statement)
+        except sqlite3.Error:
+            # e.g. an old room without the shared ``events`` table, or a
+            # read-only database; the read paths keep their scan fallback.
+            ok = False
+            continue
+    if not is_transaction_active():
+        conn.commit()
+    return ok
+
 
 def ensure_schema() -> None:
     """Create attestation tables/indexes when this room does not have them yet.
 
     Idempotent and additive: existing rows, other tables and the shared
-    ``schema.py`` initialisation path are never modified.  The check is a cheap
-    ``sqlite_master`` lookup so callers may invoke it before any operation.
+    ``schema.py`` initialisation path are never modified.  The first call on a
+    connection performs the cheap ``sqlite_master`` lookup, creates the tables
+    when absent and lazily adds the read-path indexes to old rooms; later calls
+    on the same connection are a no-op.  The tables are never dropped, so a
+    positive cache cannot hide a missing table; a room that has no
+    ``events`` table simply keeps the old scan fallback for the event index.
     """
     conn = get_connection()
+    if conn in _READY_CONNECTIONS:
+        return
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attestation_cases'"
     ).fetchone()
-    if row is not None:
-        return
-    conn.executescript(_SCHEMA_SQL)
-    conn.commit()
+    if row is None:
+        conn.executescript(_SCHEMA_SQL)
+        conn.commit()
+    _ensure_read_indexes(conn)
+    _READY_CONNECTIONS.add(conn)
 
 
 def init_attestation_schema() -> None:

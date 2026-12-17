@@ -111,6 +111,10 @@ class _CaseRegistryMixin:
         """List cases readable by the observer (isolation: no existence leak)."""
         store.ensure_schema()
         rows = store.list_rows(store.TABLE_CASES, order_by="created_at ASC, rowid ASC")
+        # Service/reviewer rows are stable for the duration of this read; cache
+        # them so a large case list does not re-read the same service per case.
+        service_cache: dict[str, dict[str, Any] | None] = {}
+        reviewer_cache: dict[str, dict[str, Any] | None] = {}
         out: list[dict[str, Any]] = []
         for row in rows:
             case = _decode(row, _CASE_JSON)
@@ -120,8 +124,16 @@ class _CaseRegistryMixin:
                 continue
             if status and str(case["status"]).upper() != str(status).upper():
                 continue
-            service = _load_service(case["service_id"])
-            reviewer = _load_service(case.get("reviewer_service_id")) if case.get("reviewer_service_id") else None
+            service_id = str(case["service_id"])
+            if service_id not in service_cache:
+                service_cache[service_id] = _load_service(service_id)
+            service = service_cache[service_id]
+            reviewer_id = case.get("reviewer_service_id")
+            reviewer = None
+            if reviewer_id:
+                if reviewer_id not in reviewer_cache:
+                    reviewer_cache[reviewer_id] = _load_service(reviewer_id)
+                reviewer = reviewer_cache[reviewer_id]
             if not _case_is_readable(observer_id, case, service=service, reviewer=reviewer):
                 continue
             out.append(self._case_summary(case))

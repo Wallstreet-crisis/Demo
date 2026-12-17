@@ -49,25 +49,55 @@ class _SchedulingMixin:
             "cases_closed": [],
             "errors": [],
         }
-        rows = store.list_rows(store.TABLE_CASES, order_by="created_at ASC, rowid ASC")
+        # Only non-terminal cases need scheduling.  The literal status list
+        # matches the partial ``idx_attestation_cases_open`` index (SQLite
+        # requires literal predicates to use a partial index); rooms without
+        # the index keep the old full-scan plan and identical results.
+        terminal = sorted(reg._CASE_TERMINAL_STATES)
+        terminal_literals = ",".join("'" + value.replace("'", "''") + "'" for value in terminal)
+        rows = store.list_rows(
+            store.TABLE_CASES,
+            where=f"status NOT IN ({terminal_literals})",
+            order_by="created_at ASC, rowid ASC",
+        )
+        # Service rows are immutable during a tick (status changes happen in
+        # the registry entry points, never in the scheduler), so one lookup per
+        # service per tick is enough; the cache is local to this call.
+        service_cache: dict[str, dict[str, Any]] = {}
         for row in rows:
             case = reg._decode(row, reg._CASE_JSON)
             if str(case.get("status")) in reg._CASE_TERMINAL_STATES:
                 continue
             try:
-                self._tick_case(case, now_dt, now_iso, report)
+                self._tick_case(case, now_dt, now_iso, report, service_cache=service_cache)
             except Exception as exc:  # noqa: BLE001 - a broken case must not block others
                 report["errors"].append({"case_id": case["case_id"], "error": f"{type(exc).__name__}: {exc}"})
         report["adapter_calls"] = self.adapter_call_count() - start_calls
         return report
 
-    def _tick_case(self, case: dict[str, Any], now_dt: datetime, now_iso: str, report: dict[str, Any]) -> None:
+    def _tick_case(
+        self,
+        case: dict[str, Any],
+        now_dt: datetime,
+        now_iso: str,
+        report: dict[str, Any],
+        *,
+        service_cache: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         case_id = case["case_id"]
-        self._tick_challenges(case, now_dt, now_iso, report)
-        case = _load_case(case_id)
-        if case is None or str(case.get("status")) in reg._CASE_TERMINAL_STATES:
+        challenges, challenges_changed_case = self._tick_challenges(case, now_dt, now_iso, report)
+        if challenges_changed_case:
+            # A review/finalisation may have changed the case row; only reload
+            # then, instead of re-reading it for every idle case.
+            case = _load_case(case_id) or case
+        if str(case.get("status")) in reg._CASE_TERMINAL_STATES:
             return
-        service = _load_service(case["service_id"])
+        service_id = str(case["service_id"])
+        service = service_cache.get(service_id) if service_cache is not None else None
+        if service is None:
+            service = _load_service(service_id)
+            if service_cache is not None and service is not None:
+                service_cache[service_id] = service
         if service is None:
             return
         mode = str(case.get("mode") or "")
@@ -76,22 +106,41 @@ class _SchedulingMixin:
         elif mode == reg.MODE_EXCEPTION:
             self._tick_exception(case, service, now_dt, now_iso, report)
         else:
-            self._tick_no_objection(case, service, now_dt, now_iso, report)
-        self._maybe_close_case(case_id, now_dt, now_iso, report)
+            self._tick_no_objection(case, service, now_dt, now_iso, report, challenges=challenges)
+        # ``_maybe_close_case`` is a no-op until ``close_at`` has strictly
+        # passed; checking the already-loaded case avoids a per-case reload.
+        close_at_raw = case.get("close_at")
+        if close_at_raw and now_dt > _parse_dt(close_at_raw):
+            self._maybe_close_case(case_id, now_dt, now_iso, report)
 
-    def _tick_challenges(self, case: Mapping[str, Any], now_dt: datetime, now_iso: str, report: dict[str, Any]) -> None:
+    def _tick_challenges(
+        self, case: Mapping[str, Any], now_dt: datetime, now_iso: str, report: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Review live challenges and finish deferred rulings.
+
+        Returns ``(challenge_rows, case_may_have_changed)`` so the caller can
+        reuse the rows (instead of re-querying per case) and skip reloading the
+        case when nothing happened.  With no challenges both loops are empty
+        and the second query is skipped entirely.
+        """
         case_id = case["case_id"]
         mode = str(case.get("mode") or "")
         challenges = self._challenge_rows_for_case(case_id)
+        if not challenges:
+            return challenges, False
+        changed = False
         if mode == reg.MODE_NO_OBJECTION:
             deadline_raw = case.get("challenge_deadline")
             deadline = _parse_dt(deadline_raw) if deadline_raw else _parse_dt(case["observation_end"])
             review_allowed = now_dt >= deadline
         else:
             review_allowed = True
+        reviewed_any = False
         for challenge in challenges:
             if str(challenge.get("status")) not in _CHALLENGE_LIVE_STATES or not review_allowed:
                 continue
+            reviewed_any = True
+            changed = True
             try:
                 result = self.review_challenge(challenge["challenge_id"], now=now_dt)
                 if not result.get("idempotent") and not result.get("pending"):
@@ -109,7 +158,10 @@ class _SchedulingMixin:
                 )
         # Finish deferred financial settlements (first-level ruling with an open
         # appeal window that was not appealed, or an exhausted appeal).
-        for challenge in self._challenge_rows_for_case(case_id):
+        # A review above may have written a ruling, so reload only then; when
+        # no review ran, the rows already loaded are current.
+        current_challenges = self._challenge_rows_for_case(case_id) if reviewed_any else challenges
+        for challenge in current_challenges:
             if str(challenge.get("status")) not in reg.CHALLENGE_RULINGS or not challenge.get("ruling"):
                 continue
             if bool(challenge.get("final")):
@@ -123,6 +175,7 @@ class _SchedulingMixin:
             try:
                 finalized = self._finalize_deferred_challenge(challenge["challenge_id"], now_dt, now_iso)
                 if finalized:
+                    changed = True
                     report["challenges_finalized"].append(
                         {"case_id": case_id, "challenge_id": challenge["challenge_id"], "ruling": challenge.get("ruling")}
                     )
@@ -130,6 +183,7 @@ class _SchedulingMixin:
                 report["errors"].append(
                     {"case_id": case_id, "challenge_id": challenge["challenge_id"], "error": f"{type(exc).__name__}: {exc}"}
                 )
+        return current_challenges, changed
 
     def _root_claim_for_case(self, case_id: str) -> dict[str, Any] | None:
         for claim in self._claim_rows_for_case(case_id):
@@ -415,7 +469,6 @@ class _SchedulingMixin:
                 continue
             if now_dt < p_end + timedelta(seconds=float(grace)):
                 continue
-            service = _load_service(case["service_id"]) or service
             if str(service.get("status")) in {reg.SERVICE_TERMINATED, reg.SERVICE_SUSPENDED}:
                 self._issue_missing_report(
                     case=case, service=service, period_index=p, period_start=p_start, period_end=p_end,
@@ -574,7 +627,14 @@ class _SchedulingMixin:
         )
 
     def _tick_no_objection(
-        self, case: dict[str, Any], service: dict[str, Any], now_dt: datetime, now_iso: str, report: dict[str, Any]
+        self,
+        case: dict[str, Any],
+        service: dict[str, Any],
+        now_dt: datetime,
+        now_iso: str,
+        report: dict[str, Any],
+        *,
+        challenges: list[dict[str, Any]] | None = None,
     ) -> None:
         """At the deadline: review valid challenges, or ``DEFAULT_PASS`` with no work.
 
@@ -589,7 +649,8 @@ class _SchedulingMixin:
             return
         if self._root_claim_for_case(case_id) is not None:
             return
-        challenges = self._challenge_rows_for_case(case_id)
+        if challenges is None:
+            challenges = self._challenge_rows_for_case(case_id)
         if any(str(c.get("status")) in _CHALLENGE_LIVE_STATES for c in challenges):
             return  # review still pending; _tick_challenges retries
         if str(service.get("status")) not in {reg.SERVICE_ACTIVE, reg.SERVICE_EXITING}:

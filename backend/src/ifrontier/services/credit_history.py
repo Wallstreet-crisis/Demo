@@ -291,11 +291,19 @@ class CreditHistoryService:
         as_of_basis: str,
         limit: int,
         offset: int,
+        collected: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         linked_ids = {str(p.get("service_id") or "").lower() for p in linked_profiles}
-        public = _collect_public(
-            self._attestation, subject, linked_profiles, statuses, events_by_sid,
-            as_of_dt, as_of_iso, linked_ids,
+        # ``collected`` lets the caller reuse the public collection it already
+        # performed while checking observer entitlement; the public projection
+        # itself is unchanged and still the only source for this view.
+        public = (
+            collected
+            if collected is not None
+            else _collect_public(
+                self._attestation, subject, linked_profiles, statuses, events_by_sid,
+                as_of_dt, as_of_iso, linked_ids,
+            )
         )
         public_g = _build_guarantees(
             subject=subject,
@@ -403,6 +411,7 @@ class CreditHistoryService:
                 as_of_basis=as_of_basis,
                 limit=limit_value,
                 offset=offset_value,
+                collected=public,
             )
 
         merged: dict[str, dict[str, Any]] = {}
@@ -497,19 +506,34 @@ class CreditHistoryService:
             self._attestation, subject, linked_profiles, statuses, events_by_sid,
             as_of_dt, as_of_iso, linked_ids,
         )
-        auth = _collect_authorized(
-            self._attestation,
-            observer_id,
-            subject,
-            linked_profiles,
-            statuses,
-            events_by_sid,
-            as_of_dt,
-            as_of_iso,
-            linked_service_ids=linked_ids,
-            restrict_case_ids=restrict,
-            include_contracts=False,
-        )
+        if public_observer:
+            # A ``public`` observer is never an entitled private case/contract
+            # reader; the public grant layer collected above is the whole
+            # selection.  Skipping the authorised walk avoids enumerating every
+            # case/contract only to deny it (output is identical).
+            auth = {
+                "has_entitlement": False,
+                "guarantee_cases": [],
+                "bond_capacity": [],
+                "contract_count": 0,
+                "operator_view": False,
+                "readable_cases": [],
+                "is_self_or_operator": False,
+            }
+        else:
+            auth = _collect_authorized(
+                self._attestation,
+                observer_id,
+                subject,
+                linked_profiles,
+                statuses,
+                events_by_sid,
+                as_of_dt,
+                as_of_iso,
+                linked_service_ids=linked_ids,
+                restrict_case_ids=restrict,
+                include_contracts=False,
+            )
         entitled = bool(auth["has_entitlement"])
         if case_ids is not None and not entitled:
             raise CreditHistoryNotFoundError(GENERIC_NOT_FOUND)
