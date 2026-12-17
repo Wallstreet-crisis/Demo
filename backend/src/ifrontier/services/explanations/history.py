@@ -45,7 +45,10 @@ def explain_public_history(*, as_of: Any = None) -> Dict[str, Any]:
                 continue
             at_raw = entry.get("at")
             at_dt = _parse_dt(at_raw)
-            if as_of_dt is not None and (at_dt is None or at_dt > as_of_dt):
+            published = _parse_dt(entry.get("published_at", at_raw))
+            if as_of_dt is not None and (
+                at_dt is None or at_dt > as_of_dt or published is None or published > as_of_dt
+            ):
                 continue
             public_entries.append(
                 {

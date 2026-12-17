@@ -41,7 +41,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
-from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.db import get_connection, transaction
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.services import rights as rights_service
@@ -228,6 +228,13 @@ class BlueGoldScenarioService:
                 trigger_policy=_policy(),
                 contract_id=cid,
             )
+        elif creator == REPAYMENT_ACCOUNT and (
+            existing.creator_id != creator
+            or existing.required_signers != required_signers
+            or json.loads(existing.terms_json) != terms
+        ):
+            # Never sign a changed external payment on a resumed scenario.
+            raise ValueError("unexpected operating inflow contract")
         for signer in signers:
             current = get_contract_record(cid)
             if current is None:
@@ -392,33 +399,27 @@ class BlueGoldScenarioService:
         """Cash actually credited by rules of one contract (not current balance)."""
         if not contract_id:
             return 0.0
-        try:
-            conn = get_connection()
-            rows = conn.execute(
-                "SELECT payload_json FROM events WHERE contract_id = ? "
-                "AND lower(event_type) LIKE '%rule_executed%'",
-                (str(contract_id),),
-            ).fetchall()
-            settlement_ids = set()
-            for row in rows:
-                try:
-                    payload = json.loads(row["payload_json"] or "{}")
-                except Exception:
-                    continue
-                sid = payload.get("settlement_event_id")
-                if sid:
-                    settlement_ids.add(str(sid))
-            if not settlement_ids:
-                return 0.0
-            marks = ",".join("?" for _ in settlement_ids)
-            total = conn.execute(
-                f"SELECT COALESCE(SUM(delta), 0) AS total FROM ledger_entries "
-                f"WHERE account_id = ? AND asset_type = 'CASH' AND event_id IN ({marks})",
-                (str(account_id), *sorted(settlement_ids)),
-            ).fetchone()
-            return float(total["total"] or 0.0)
-        except Exception:
+        conn = get_connection()
+        rows = conn.execute(
+            "SELECT payload_json FROM events WHERE contract_id = ? "
+            "AND lower(event_type) LIKE '%rule_executed%'",
+            (str(contract_id),),
+        ).fetchall()
+        settlement_ids = set()
+        for row in rows:
+            payload = json.loads(row["payload_json"] or "{}")
+            sid = payload.get("settlement_event_id")
+            if sid:
+                settlement_ids.add(str(sid))
+        if not settlement_ids:
             return 0.0
+        marks = ",".join("?" for _ in settlement_ids)
+        total = conn.execute(
+            f"SELECT COALESCE(SUM(delta), 0) AS total FROM ledger_entries "
+            f"WHERE account_id = ? AND asset_type = 'CASH' AND event_id IN ({marks})",
+            (str(account_id), *sorted(settlement_ids)),
+        ).fetchone()
+        return float(total["total"] or 0.0)
 
     # -- start -------------------------------------------------------------
 
@@ -824,9 +825,22 @@ class BlueGoldScenarioService:
                     signers=[ACTORS["bank"]],
                     contract_id=loan_id,
                 )
+            # A status reference needs a real target even before D3. Only the
+            # external payer can sign the draft, at next_day settlement.
+            inflow_id = self._create_contract(
+                title="次日经营回款（外部结算）",
+                terms=next_day_inflow_terms(),
+                parties=[REPAYMENT_ACCOUNT],
+                required_signers=[REPAYMENT_ACCOUNT],
+                creator=REPAYMENT_ACCOUNT,
+                signers=[],
+                contract_id=scenario_contract_id(seed, "next_day_inflow"),
+            )
             repayment_id = self._create_contract(
                 title="项目借款次日偿还（公民银行 / 蓝金）",
-                terms=repayment_contract_terms(funding_contract_id=funding_contract_id),
+                terms=repayment_contract_terms(
+                    funding_contract_id=funding_contract_id, inflow_contract_id=inflow_id,
+                ),
                 parties=[ACTORS["bank"], ACTORS["bluegold"]],
                 required_signers=[ACTORS["bank"], ACTORS["bluegold"]],
                 creator=ACTORS["bank"],
@@ -987,11 +1001,16 @@ class BlueGoldScenarioService:
             "seller_received": seller_received,
         }
 
+        independent_paid = self._contract_cash_received(contracts.get("loan"), PROJECT_ACCOUNTS["bluegold"])
+        outcome["independent_loan_received"] = independent_paid
         if succeeded:
             # 1) External next-day operating inflow (real contract + ledger).
+            expected_id = scenario_contract_id(state["seed"], "next_day_inflow")
             inflow_id = contracts.get("next_day_inflow") or steps.get("next_day_inflow")
+            if inflow_id and inflow_id != expected_id:
+                raise ValueError("unexpected operating inflow identity")
             if not inflow_id:
-                inflow_id = scenario_contract_id(state["seed"], "next_day_inflow")
+                inflow_id = expected_id
                 steps["next_day_inflow"] = inflow_id
                 self._save_state(state)
             # Stable step identity is persisted before any external transfer;
@@ -999,7 +1018,7 @@ class BlueGoldScenarioService:
             inflow_id = self._create_and_run_external(
                 title="次日经营回款（外部结算）",
                 terms=next_day_inflow_terms(),
-                parties=[REPAYMENT_ACCOUNT, ACTORS["bluegold"]],
+                parties=[REPAYMENT_ACCOUNT],
                 required_signers=[REPAYMENT_ACCOUNT],
                 creator=REPAYMENT_ACCOUNT,
                 signers=[REPAYMENT_ACCOUNT],
@@ -1010,52 +1029,30 @@ class BlueGoldScenarioService:
             state["contracts"] = contracts
             self._save_state(state)
 
-            # 2) The conditional repayment obligation becomes due now.  The
-            #    contract was signed by the player before closing; the host
-            #    settles it as the bank (any party may trigger).
-            if repayment_id and self._contract_status(repayment_id) == "ACTIVE":
+            # A failed inflow must not trigger repayment, even for legacy terms.
+            inflow = self._contract_cash_received(inflow_id, PROJECT_ACCOUNTS["bluegold"])
+            if inflow >= NEXT_DAY_INFLOW and repayment_id and self._contract_status(repayment_id) == "ACTIVE":
                 self._contracts.run_rules(contract_id=repayment_id, actor_id=ACTORS["bank"])
             repayment_status = self._contract_status(repayment_id)
             outcome.update(
                 {
-                    "seller_paid": SELLER_PRICE,
-                    "next_day_inflow": NEXT_DAY_INFLOW,
+                    "seller_paid": seller_received,
+                    "next_day_inflow": inflow,
                     "next_day_inflow_contract_id": inflow_id,
-                    "loan_repaid": (
-                        LOAN_REPAYMENT if repayment_status == "SETTLED" else 0.0
-                    ),
+                    "loan_repaid": self._contract_cash_received(repayment_id, PROJECT_ACCOUNTS["bank"]),
                     "repayment_contract_status": repayment_status,
                 }
             )
             fact_time = self._last_contract_event_time(closing_id, times["deadline"])
-            result_card, result_variant = self._public_news(
-                kind="MAJOR_EVENT",
-                text=PUBLIC_RESULT_SUCCESS,
-                actor_id="system",
-                at=fact_time,
-                card_key="result",
-                state=state,
-            )
-            self._chronicle(
-                state["chronicle"],
-                at=fact_time,
-                kind="closing",
-                text=PUBLIC_RESULT_SUCCESS,
-                news_card_id=result_card,
-                news_variant_id=result_variant,
-                public=True,
-            )
-            self._chronicle(
-                state["chronicle"],
-                at=now_dt,
-                kind="next_day",
-                text=PUBLIC_NEXT_DAY_SUCCESS,
-                public=True,
-            )
+            result_text = PUBLIC_RESULT_SUCCESS
+            if inflow == NEXT_DAY_INFLOW and outcome["loan_repaid"] == LOAN_REPAYMENT:
+                next_text = PUBLIC_NEXT_DAY_SUCCESS
+            elif not inflow:
+                next_text = "次日，蓝金已完成交割，指定经营回款尚未到账。"
+            else:
+                next_text = "次日，蓝金收到经营回款，尚未确认全部清偿。"
         else:
-            # Project failed: settle the bank's old-business loss externally
-            # (never as bluegold's debt), and terminate active but unexecuted
-            # conditional obligations.  Unsigned intents stay as history.
+            # A failed purchase cannot cancel a separately funded loan.
             old_loss_id = contracts.get("old_project_loss") or steps.get("old_project_loss")
             if not old_loss_id:
                 old_loss_id = scenario_contract_id(state["seed"], "old_project_loss")
@@ -1077,6 +1074,8 @@ class BlueGoldScenarioService:
             old_loss_status = self._contract_status(old_loss_id)
             terminated: List[str] = []
             for key in ("closing", "repayment"):
+                if key == "repayment" and independent_paid > 0:
+                    continue
                 cid = contracts.get(key)
                 if cid and self._contract_status(cid) in {"ACTIVE", "SIGNED"}:
                     self._contracts.terminate_contract(
@@ -1105,48 +1104,45 @@ class BlueGoldScenarioService:
                 if defaulted_closing
                 else times["deadline"]
             )
+            result_text = failure_text
+            next_text = PUBLIC_NEXT_DAY_FAILURE
+
+        # The public and private deliveries and the final marker commit together.
+        # Contract transfers have their own durable receipts before this point.
+        with transaction():
+            latest = self._require_state()
+            if latest.get("phase") == "finalized":
+                return latest
             result_card, result_variant = self._public_news(
-                kind="MAJOR_EVENT",
-                text=failure_text,
+                kind="MAJOR_EVENT", text=result_text, actor_id="system",
+                at=now_dt, card_key="result", state=state,
+            )
+            self._chronicle(
+                state["chronicle"], at=fact_time, published_at=_iso(now_dt),
+                kind="closing", text=result_text, news_card_id=result_card,
+                news_variant_id=result_variant, public=True,
+            )
+            self._chronicle(
+                state["chronicle"], at=now_dt, kind="next_day",
+                text=next_text, public=True,
+            )
+            outcome["finalized_at"] = _iso(now_dt)
+            state["outcome"] = outcome
+
+            # 3) Private reviews / personal histories, only role-visible facts.
+            reviews, histories = build_personal_history(self, state, outcome, OLD_PROJECT_LOSS)
+            review_variants = self._private_news(
+                kind="ANALYST_REPORT",
+                card_key="review",
+                texts=reviews,
                 actor_id="system",
-                at=fact_time,
-                card_key="result",
-                state=state,
-            )
-            self._chronicle(
-                state["chronicle"],
-                at=fact_time,
-                kind="closing",
-                text=failure_text,
-                news_card_id=result_card,
-                news_variant_id=result_variant,
-                public=True,
-            )
-            self._chronicle(
-                state["chronicle"],
                 at=now_dt,
-                kind="next_day",
-                text=PUBLIC_NEXT_DAY_FAILURE,
-                public=True,
+                state=state,
+                delivery_reason="PERSONAL_REVIEW",
             )
-
-        outcome["finalized_at"] = _iso(now_dt)
-        state["outcome"] = outcome
-
-        # 3) Private reviews / personal histories, only role-visible facts.
-        reviews, histories = build_personal_history(self, state, outcome, OLD_PROJECT_LOSS)
-        review_variants = self._private_news(
-            kind="ANALYST_REPORT",
-            card_key="review",
-            texts=reviews,
-            actor_id="system",
-            at=now_dt,
-            state=state,
-            delivery_reason="PERSONAL_REVIEW",
-        )
-        for role in ROLES:
-            histories[role]["review_variant_id"] = review_variants.get(role)
-        state["personal_history"] = histories
-        state["phase"] = "finalized"
-        self._save_state(state)
-        return state
+            for role in ROLES:
+                histories[role]["review_variant_id"] = review_variants.get(role)
+            state["personal_history"] = histories
+            state["phase"] = "finalized"
+            self._save_state(state)
+            return state

@@ -6,6 +6,7 @@ from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
 from ifrontier.infra.sqlite.ledger import get_snapshot
 from .bluegold_rules import (
     ACTORS,
+    INFO_FEE,
     OLD_PROJECT_ACCOUNT,
     PROJECT_ACCOUNTS,
     _wan,
@@ -18,16 +19,10 @@ def build_personal_history(
     contracts = state.get("contracts", {})
     info_id = contracts.get("info")
     closing_id = contracts.get("closing")
-    repayment_id = contracts.get("repayment")
     sale_id = contracts.get("ordinary_sale")
-    inflow_id = contracts.get("next_day_inflow")
     old_loss_id = contracts.get("old_project_loss")
-    info_status = service._contract_status(info_id)
     closing_status = service._contract_status(closing_id)
-    repayment_status = service._contract_status(repayment_id)
     sale_status = service._contract_status(sale_id)
-    inflow_status = service._contract_status(inflow_id)
-    old_loss_status = service._contract_status(old_loss_id)
     old_loss_received = (
         service._contract_cash_received(old_loss_id, OLD_PROJECT_ACCOUNT)
         if old_loss_id
@@ -40,7 +35,7 @@ def build_personal_history(
     log_resolve = (decisions.get("resolve") or {}).get("logistics") or {}
     bank_resolve = (decisions.get("resolve") or {}).get("bank") or {}
     warning_delivered = bool(state.get("news", {}).get("warning_variant"))
-    info_paid = info_status == "SETTLED"
+    info_paid = service._contract_cash_received(info_id, PROJECT_ACCOUNTS["broker"]) == INFO_FEE
 
     def final(account_id: str) -> float:
         return float(get_snapshot(account_id).cash)
@@ -94,19 +89,28 @@ def build_personal_history(
 
     # ---- bluegold ----
     bg_refused: List[str] = []
+    info_text = "银行已支付情报费 1 万。" if info_paid else "未确认情报费支付。"
+    independent = outcome["independent_loan_received"]
+    funding = f"独立放款 {_wan(independent)} 万已到账。" if independent else ""
     if succeeded:
+        proceeds = _wan(outcome["next_day_inflow"])
+        repayment = _wan(outcome["loan_repaid"])
         bg_review = (
-            "【蓝金私人复盘】你方项目账户开局 62 万信用点。你依据公开招标与独立经纪人的"
-            "第七航次中断预警，签署了情报、借款偿还与一揽子交割合约，并按约触发交割："
-            "银行放款 18 万并代付运力费 2 万、情报费 1 万；卖方收到 80 万；次日经营回款 88 万，"
-            "其中 20 万按约偿还银行。"
+            f"【蓝金私人复盘】你方项目账户开局 62 万信用点。{info_text}{funding}"
+            f"卖方收到 80 万。次日经营回款 {proceeds} 万，实际偿还银行 {repayment} 万。"
+            f"项目账户最终 {_wan(bg_final)} 万（较开局 {_wan(bg_delta)} 万）。"
+        )
+    elif independent:
+        bg_refused.append("独立放款后交割未完成")
+        bg_review = (
+            f"【蓝金私人复盘】{info_text}{funding}交割未完成。"
             f"项目账户最终 {_wan(bg_final)} 万（较开局 {_wan(bg_delta)} 万）。"
         )
     elif closing_status == "DEFAULTED":
         bg_refused.append("交割违约：未发生放款、运力费或卖方付款")
         bg_review = (
-            "【蓝金私人复盘】你方项目账户开局 62 万信用点。你签署了情报、借款偿还与一揽子交割合约，"
-            "但在交割时备用船期已失效或资金不足，一揽子交割违约，未发生放款、运力费或卖方付款；"
+            "【蓝金私人复盘】你方项目账户开局 62 万信用点。"
+            "交割时备用船期已失效或资金不足，一揽子交割违约，未发生放款、运力费或卖方付款；"
             "项目未成交。"
             f"项目账户最终 {_wan(bg_final)} 万（较开局 {_wan(bg_delta)} 万）。"
         )
@@ -122,7 +126,7 @@ def build_personal_history(
             reason = "你未在截止前签齐并激活借款与交割合约"
         bg_review = (
             "【蓝金私人复盘】你方项目账户开局 62 万信用点。你依据公开招标与独立经纪人的预警，"
-            f"签署了情报合约（情报费 1 万由银行支付）。{reason}；你未取得备用船期，项目未成交。"
+            f"{info_text}{reason}；你未取得备用船期，项目未成交。"
             f"项目账户最终 {_wan(bg_final)} 万（较开局 {_wan(bg_delta)} 万）。"
         )
     bg_knows = [
@@ -143,12 +147,13 @@ def build_personal_history(
     bg_history = {
         "role": "bluegold",
         "knows": bg_knows,
-        "signed": signed_entries(ACTORS["bluegold"], ("info", "repayment", "closing")),
+        "signed": signed_entries(ACTORS["bluegold"], ("info", "loan", "repayment", "closing")),
         "refused": bg_refused,
         "contracts": [
             entry
             for entry in (
                 contract_entry(ACTORS["bluegold"], "info"),
+                contract_entry(ACTORS["bluegold"], "loan"),
                 contract_entry(ACTORS["bluegold"], "repayment"),
                 contract_entry(ACTORS["bluegold"], "closing"),
             )
@@ -172,16 +177,23 @@ def build_personal_history(
         old_loss_sentence = "旧项目外部损失未从项目账户支付，不计入蓝金债务。"
     if succeeded:
         bank_review = (
-            "【公民银行私人复盘】你方项目账户开局 22 万信用点。你先支付情报费 1 万；"
-            "核验备用船期有效且物流同意让渡后，放款 18 万并代付运力费 2 万；次日收回 20 万。"
-            f"本次资金净流出 {_wan(-bank_delta)} 万（较开局 {_wan(bank_delta)} 万）。"
+            f"【公民银行私人复盘】你方项目账户开局 22 万信用点。{info_text}{funding}"
+            f"交割完成。实际收回 {repayment} 万。"
+            f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
             f"你避免了旧项目可能承担的 {_wan(old_loss)} 万损失。"
+        )
+    elif independent:
+        bank_refused.append("独立放款后交割未完成")
+        bank_review = (
+            f"【公民银行私人复盘】{info_text}{funding}交割未完成。"
+            + old_loss_sentence
+            + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
         )
     else:
         if closing_status == "DEFAULTED":
             bank_refused.append("交割违约：未放款、未支付运力费")
             bank_review = (
-                "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万；"
+                f"【公民银行私人复盘】你方项目账户开局 22 万信用点。{info_text}"
                 "一揽子交割违约（备用船期失效或资金不足），你未放款、未支付运力费。"
                 + old_loss_sentence
                 + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
@@ -192,7 +204,7 @@ def build_personal_history(
                 "港区全线暂停，两个时段均停用" if branch == "C" else "物流拒绝让渡备用时段，未收到可转让的运力证明"
             )
             bank_review = (
-                "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万；"
+                f"【公民银行私人复盘】你方项目账户开局 22 万信用点。{info_text}"
                 f"{reason}，你拒绝放款，未签署借款或运力费合约。"
                 + old_loss_sentence
                 + f"项目账户最终 {_wan(bank_final)} 万（较开局 {_wan(bank_delta)} 万）。"
@@ -200,7 +212,7 @@ def build_personal_history(
         else:
             bank_refused.append("未放款：借款人未在截止前签齐并激活合约")
             bank_review = (
-                "【公民银行私人复盘】你方项目账户开局 22 万信用点。你支付情报费 1 万，"
+                f"【公民银行私人复盘】你方项目账户开局 22 万信用点。{info_text}"
                 "并已预签借款偿还合约与一揽子交割合约；但借款人未在截止前签齐并激活合约，"
                 "未发生放款与运力费支付。"
                 + old_loss_sentence
@@ -231,12 +243,13 @@ def build_personal_history(
     bank_history = {
         "role": "bank",
         "knows": bank_knows,
-        "signed": signed_entries(ACTORS["bank"], ("info", "closing", "repayment")),
+        "signed": signed_entries(ACTORS["bank"], ("info", "loan", "closing", "repayment")),
         "refused": bank_refused,
         "contracts": [
             entry
             for entry in (
                 contract_entry(ACTORS["bank"], "info"),
+                contract_entry(ACTORS["bank"], "loan"),
                 contract_entry(ACTORS["bank"], "repayment"),
                 contract_entry(ACTORS["bank"], "closing"),
             )

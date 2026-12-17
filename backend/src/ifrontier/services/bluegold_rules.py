@@ -545,12 +545,12 @@ def info_contract_terms(*, seed: int) -> Dict[str, Any]:
     }
 
 
-def repayment_contract_terms(*, funding_contract_id: str) -> Dict[str, Any]:
+def repayment_contract_terms(*, funding_contract_id: str, inflow_contract_id: str) -> Dict[str, Any]:
     """Repay only after the loan/financing contract actually settled."""
     return {
         "memo": (
             "蓝金项目账户在融资实际成立（融资合约 SETTLED）且收到次日经营回款后，"
-            "向公民银行偿还 20 万；融资未成立或回款未到时不产生付款。"
+            "向公民银行偿还 20 万；指定回款合约须结算且余额至少 88 万，未满足时不付款。"
         ),
         "rules": [
             {
@@ -562,6 +562,11 @@ def repayment_contract_terms(*, funding_contract_id: str) -> Dict[str, Any]:
                         {
                             "op": "==",
                             "left": {"var": f"contract.status:{funding_contract_id}"},
+                            "right": "SETTLED",
+                        },
+                        {
+                            "op": "==",
+                            "left": {"var": f"contract.status:{inflow_contract_id}"},
                             "right": "SETTLED",
                         },
                         {
