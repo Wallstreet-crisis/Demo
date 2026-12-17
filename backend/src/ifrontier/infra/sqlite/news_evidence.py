@@ -229,30 +229,43 @@ CREATE INDEX IF NOT EXISTS idx_news_evidence_submissions_pack
 # keep the original full-scan plan and return identical results.  The
 # statements are applied lazily on the first schema check of a connection, so
 # old rooms pick them up without touching ``schema.py``.
+#
+# Every expression index is partial on ``json_valid(payload_json)``.  SQLite
+# validates expression indexes when rows are inserted/updated, so an
+# unpredicated ``json_extract`` index would reject legacy/corrupt event rows
+# (``malformed JSON``) as soon as ``init_schema()`` prebuilds it.  The predicate
+# keeps malformed rows out of the index (and lets old rooms with corrupt rows
+# migrate safely); read paths keep their original scan/error fallback.
 _EVENT_INDEX_MIGRATIONS = {
     "idx_events_news_variant_id": (
         "CREATE INDEX IF NOT EXISTS idx_events_news_variant_id "
-        "ON events(json_extract(payload_json, '$.variant_id'))"
+        "ON events(json_extract(payload_json, '$.variant_id')) "
+        "WHERE json_valid(payload_json)"
     ),
     "idx_events_news_card_id": (
         "CREATE INDEX IF NOT EXISTS idx_events_news_card_id "
-        "ON events(json_extract(payload_json, '$.card_id'))"
+        "ON events(json_extract(payload_json, '$.card_id')) "
+        "WHERE json_valid(payload_json)"
     ),
     "idx_events_news_delivery_id": (
         "CREATE INDEX IF NOT EXISTS idx_events_news_delivery_id "
-        "ON events(json_extract(payload_json, '$.delivery_id'))"
+        "ON events(json_extract(payload_json, '$.delivery_id')) "
+        "WHERE json_valid(payload_json)"
     ),
     "idx_events_news_new_variant_id": (
         "CREATE INDEX IF NOT EXISTS idx_events_news_new_variant_id "
-        "ON events(json_extract(payload_json, '$.new_variant_id'))"
+        "ON events(json_extract(payload_json, '$.new_variant_id')) "
+        "WHERE json_valid(payload_json)"
     ),
     "idx_events_news_disclosure_id": (
         "CREATE INDEX IF NOT EXISTS idx_events_news_disclosure_id "
-        "ON events(json_extract(payload_json, '$.disclosure_id'))"
+        "ON events(json_extract(payload_json, '$.disclosure_id')) "
+        "WHERE json_valid(payload_json)"
     ),
     "idx_events_settlement_event_key": (
         "CREATE INDEX IF NOT EXISTS idx_events_settlement_event_key "
-        "ON events(json_extract(payload_json, '$.settlement_event_id'))"
+        "ON events(json_extract(payload_json, '$.settlement_event_id')) "
+        "WHERE json_valid(payload_json)"
     ),
 }
 

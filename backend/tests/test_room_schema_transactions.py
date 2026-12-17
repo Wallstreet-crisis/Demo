@@ -955,3 +955,114 @@ def test_close_connection_legacy_only_closes_current_thread_and_transactions_sti
             assert sqlite_db.close_room_connections(room) >= 2
             assert new_main.closed is True
             assert worker_conn.closed is True
+
+
+# ---------------------------------------------------------------------------
+# Malformed event payloads and the additive JSON expression indexes
+# ---------------------------------------------------------------------------
+
+
+NEWS_EVENT_INDEXES = (
+    "idx_events_news_variant_id",
+    "idx_events_news_card_id",
+    "idx_events_news_delivery_id",
+    "idx_events_news_new_variant_id",
+    "idx_events_news_disclosure_id",
+    "idx_events_settlement_event_key",
+)
+
+
+def _insert_raw_event(event_id: str, event_type: str, payload_json: str) -> None:
+    raw = _raw(get_connection())
+    raw.execute(
+        "INSERT INTO events(event_id, event_type, occurred_at, payload_json, actor_json) "
+        "VALUES (?, ?, '2026-12-17T09:00:00+00:00', ?, '{}')",
+        (event_id, event_type, payload_json),
+    )
+    raw.commit()
+
+
+def test_init_schema_json_indexes_allow_malformed_event_payloads_and_valid_reads(room):
+    """Prebuilt expression indexes must not reject legacy/corrupt JSON rows."""
+    schema_module.init_schema()
+    assert set(NEWS_EVENT_INDEXES) <= _indexes()
+    assert "idx_events_event_type" in _indexes()  # non-JSON event_type index unaffected
+    assert _count("events") == 0
+
+    # Malformed payloads must still be writable/updatable after init_schema
+    # prebuilt the expression indexes (design 23 §1A follow-up regression).
+    _insert_raw_event("e-malformed", "EventType.CONTRACT_RULE_EXECUTED", "not-json{")
+    raw = _raw(get_connection())
+    raw.execute(
+        "UPDATE events SET payload_json = ? WHERE event_id = ?",
+        ("still-not-json[", "e-malformed"),
+    )
+    raw.commit()
+    assert _count("events") == 1
+
+    # A normal JSON news event is indexed/readable alongside the corrupt row.
+    _insert_raw_event(
+        "e-valid",
+        "news.broadcasted",
+        '{"variant_id": "v1", "card_id": "c1", "delivery_id": "d1"}',
+    )
+    assert _count("events") == 2
+    row = raw.execute(
+        "SELECT json_extract(payload_json, '$.variant_id') AS variant_id "
+        "FROM events WHERE event_type = 'news.broadcasted'"
+    ).fetchone()
+    assert row["variant_id"] == "v1"
+    # The partial index excludes the malformed row; the read path can still
+    # ask for JSON values on valid rows explicitly.
+    valid_ids = [
+        r["event_id"]
+        for r in raw.execute(
+            "SELECT event_id FROM events WHERE json_valid(payload_json) "
+            "AND json_extract(payload_json, '$.card_id') = 'c1'"
+        ).fetchall()
+    ]
+    assert valid_ids == ["e-valid"]
+
+
+def test_old_room_with_malformed_event_rows_migrates_json_indexes_safely(room):
+    """ensure_schema/init_schema over one old room that already has corrupt rows."""
+    _seed_legacy_room()
+    _insert_raw_event("e-bad-1", "EventType.CONTRACT_RULE_EXECUTED", "not-json{")
+    _insert_raw_event("e-valid-1", "news.delivered", '{"delivery_id": "d1"}')
+    _insert_raw_event("e-bad-2", "EventType.CONTRACT_RULE_EXECUTED", "[1, 2]")
+    assert _count("events") == 3
+    assert not (set(NEWS_EVENT_INDEXES) & _indexes())
+
+    # Lazy old-room migration: creating the partial indexes over existing
+    # malformed rows must succeed and keep all rows.
+    evidence_db.ensure_schema()
+    assert set(NEWS_EVENT_INDEXES) <= _indexes()
+    assert _count("events") == 3
+    assert evidence_db.schema_ready() is True
+
+    # Old room with news tables but missing the additive event indexes (and a
+    # new corrupt row inserted while the indexes were absent): explicit
+    # init_schema() force-repairs them without failing on the corrupt rows.
+    raw = _raw(get_connection())
+    for index in NEWS_EVENT_INDEXES:
+        raw.execute(f"DROP INDEX IF EXISTS {index}")
+    raw.commit()
+    assert not (set(NEWS_EVENT_INDEXES) & _indexes())
+    _insert_raw_event("e-bad-3", "EventType.CONTRACT_RULE_EXECUTED", "not-json{")
+    schema_module.init_schema()
+    assert set(NEWS_EVENT_INDEXES) <= _indexes()
+    assert "idx_events_event_type" in _indexes()
+    assert _count("events") == 4
+    assert [r["event_id"] for r in raw.execute(
+        "SELECT event_id FROM events WHERE json_valid(payload_json) "
+        "AND json_extract(payload_json, '$.delivery_id') = 'd1'"
+    ).fetchall()] == ["e-valid-1"]
+
+    # Per-module explicit migration follows the same safe path.
+    for index in NEWS_EVENT_INDEXES:
+        raw.execute(f"DROP INDEX IF EXISTS {index}")
+    raw.commit()
+    evidence_db.init_news_evidence_schema()
+    assert set(NEWS_EVENT_INDEXES) <= _indexes()
+    assert _count("events") == 4
+    assert _count("news_evidence_packs") == 0
