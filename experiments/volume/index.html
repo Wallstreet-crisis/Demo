@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>信息边境 · 潮汐剧场 · 3D</title>
+<link rel="stylesheet" href="../shift/style.css"><link rel="stylesheet" href="volume.css">
+<body>
+<main>
+<div id="vista"></div><div id="room">
+
+
+
+<div id="hello">
+<div class="kicker">07   /   TIDAL THEATRE</div>
+<h1>早啊，搭档<span>。</span></h1>
+<p id="greeting">我在查今天的船期。你呢，睡醒了没？</p>
+<div id="topics"><button data-say="你是谁">你是谁？</button><button data-say="账户">家底有多少？</button></div>
+<button class="primary" id="enter">和我去交易室　 ↗</button>
+</div>
+</div>
+<div id="terminal" inert>
+<section id="news">
+<h2>港城快讯 <small>WIRE / 07</small></h2>
+<div id="picture"></div>
+<div id="feed"></div>
+<div id="story"></div>
+<button id="latest">回到最新</button>
+</section>
+<section id="market">
+<div class="spread"><div><button class="symbol selected" data-stock="0">AXI 安克索</button><button class="symbol" data-stock="1">TID 潮汐能源</button></div><strong id="status"></strong></div>
+<div class="quote"><b id="price"></b><em id="change"></em><span id="at"></span></div>
+<svg id="chart" width="680" height="224" viewBox="0 0 680 224"></svg>
+<div class="spread"><button id="freeze">Ⅱ　停在此刻</button><span id="position"></span></div>
+<div id="ledge"></div>
+</section>
+<section id="trade">
+<h2>委托席 <small id="ticker">AXI</small></h2>
+<div id="book"></div>
+<form id="order">
+<label>限价<input id="limit" type="number" min="1" max="9999" step="0.01" value="50" required></label>
+<label>股数<input id="qty" type="number" min="1" max="500" step="1" value="10" required></label>
+<button value="buy" class="primary">买入</button><button value="sell" class="dark">卖出</button>
+</form>
+<div id="pending"></div>
+</section>
+<section id="contract">
+<h2>条件合约 <small id="ver"></small><span id="expiry"></span></h2>
+<div id="editor"><pre>01
+02
+03
+04
+05
+06
+07</pre><textarea id="draft" spellcheck="false" aria-label="可编辑合约" wrap="off">标的 AXI
+价格 最新成交
+条件 跌破 40
+动作 买入 10
+限价 40
+次数 一次
+期限 300 秒</textarea></div>
+<div><div id="explain"></div><button id="sign" class="dark">核对并签署</button><button id="refresh">取最新版本</button></div>
+</section>
+<section id="account"><h2>我的账本 <small>CR</small></h2><div id="balance"></div><div id="ledger"></div></section>
+</div>
+<div id="safety" hidden></div><div id="flash"></div><div id="impact"></div>
+<canvas id="actor" width="1440" height="900"></canvas>
+<div id="bubble"></div>
+<header><b><i>◢</i> 信息边境</b><small>IF / 03</small><span id="clock"></span><nav>
+<button id="desk" hidden>看板</button><button id="intel" hidden>情报</button><button id="assets" hidden>资产</button><button id="back" hidden>↙ 休息室</button><button id="lab">实验台</button><button id="quiet">动态</button><button id="sound">♪ 有声</button>
+</nav></header>
+<div id="controls" hidden>
+<b>本地实验　 /　3D</b><br><button id="debug">显示碰撞体</button><button id="bump">下沉支点</button><button id="depth">抽走支点</button><button id="again">重放入场</button>
+<p>市场独立计时。注入只改变模拟数据。</p>
+<button data-inject="story">供应商公告</button><button data-inject="drop">急跌</button><button data-inject="rise">反弹</button><button data-inject="rev">对方换版</button><button data-inject="both">并发压力</button><button data-inject="calm">回归平静</button>
+<hr><button id="hide">收起角色</button><button id="skip">跳过镜头</button><button id="hold">暂停镜头</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="入场进度">
+<div id="why"></div></div>
+<form id="chat"><b>PATCH <i>●</i></b><input id="msg" placeholder="和 PATCH 说句话…" autocomplete="off" aria-label="和 PATCH 交谈"><button>发送 ↵</button><button type="button" id="log">记录</button></form>
+<div id="history" hidden></div>
+<aside id="sheet" hidden><h2 id="heading"></h2><div id="content"></div></aside>
+<div id="meter" hidden></div><div id="side" hidden>侧视　深度 →<i id="sideFoot"></i><i id="sideDeck"></i></div>
+<div id="fallback" hidden>此实验需要 WebGL 2。请开启硬件加速，或打开 <a href="../shift/index.html">二维实验</a>。</div></main>
+<script src="three.min.js"></script><script src="../shift/market.js"></script><script src="model.js"></script><script src="simulation.js"></script><script src="stage.js"></script>
+</body></html>
