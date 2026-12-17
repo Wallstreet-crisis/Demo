@@ -40,6 +40,8 @@ SLOT = f"slot-{uuid4().hex[:8]}"
 LOGISTICS = "project:logistics"
 BLUEGOLD = "project:bluegold"
 BANK = "project:bank"
+LOGISTICS_CONTROLLER = "user:logistics"
+BLUEGOLD_CONTROLLER = "user:bluegold"
 
 
 @pytest.fixture
@@ -358,13 +360,15 @@ def test_contract_can_exchange_cash_and_shipping_right_atomically(
         kind="RULES",
         title="buy backup slot",
         terms=terms,
-        parties=[BLUEGOLD, LOGISTICS],
-        required_signers=[BLUEGOLD, LOGISTICS],
+        parties=[BLUEGOLD, LOGISTICS, BLUEGOLD_CONTROLLER, LOGISTICS_CONTROLLER],
+        required_signers=[BLUEGOLD, LOGISTICS, BLUEGOLD_CONTROLLER, LOGISTICS_CONTROLLER],
         actor_id=BLUEGOLD,
         trigger_policy={"run_rules": {"actor_scope": "ANY_PARTY", "execution_mode": "MANUAL"}},
     )
     service.sign_contract(contract_id=contract_id, signer=BLUEGOLD)
     service.sign_contract(contract_id=contract_id, signer=LOGISTICS)
+    service.sign_contract(contract_id=contract_id, signer=BLUEGOLD_CONTROLLER)
+    service.sign_contract(contract_id=contract_id, signer=LOGISTICS_CONTROLLER)
     service.activate_contract(contract_id=contract_id, actor_id=BLUEGOLD)
     service.run_rules(contract_id=contract_id, actor_id=BLUEGOLD)
 
@@ -387,13 +391,15 @@ def test_contract_can_exchange_cash_and_shipping_right_atomically(
         kind="RULES",
         title="stale slot sale",
         terms=terms,
-        parties=[BLUEGOLD, LOGISTICS],
-        required_signers=[BLUEGOLD, LOGISTICS],
+        parties=[BLUEGOLD, LOGISTICS, BLUEGOLD_CONTROLLER, LOGISTICS_CONTROLLER],
+        required_signers=[BLUEGOLD, LOGISTICS, BLUEGOLD_CONTROLLER, LOGISTICS_CONTROLLER],
         actor_id=BLUEGOLD,
         trigger_policy={"run_rules": {"actor_scope": "ANY_PARTY", "execution_mode": "MANUAL"}},
     )
     service.sign_contract(contract_id=stale_contract, signer=BLUEGOLD)
     service.sign_contract(contract_id=stale_contract, signer=LOGISTICS)
+    service.sign_contract(contract_id=stale_contract, signer=BLUEGOLD_CONTROLLER)
+    service.sign_contract(contract_id=stale_contract, signer=LOGISTICS_CONTROLLER)
     service.activate_contract(contract_id=stale_contract, actor_id=BLUEGOLD)
     service.run_rules(contract_id=stale_contract, actor_id=BLUEGOLD)
     assert get_snapshot(BLUEGOLD).cash == pytest.approx(99_920.0)

@@ -60,6 +60,7 @@ from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.infra.sqlite.rights import list_right_events
 from ifrontier.services import rights as rights_service
+from ifrontier.services.account_authority import account_controller_actors
 from ifrontier.services.bluegold import (
     ACTORS,
     CURRENCY,
@@ -1829,6 +1830,16 @@ def _legal_transfer(
     """A real contract settlement used to move funds for a counterexample."""
     with env.use_room(room):
         service = ContractService(SqliteEventStore())
+        # The fixture's `actor` signs as a party, and every payer account's
+        # controller also signs its own outgoing leg (project:* -> user:*,
+        # external:* -> itself) so the transfer is a lawful authorized payment.
+        parties = [actor]
+        required_signers = [actor]
+        for controller in sorted(account_controller_actors(from_account)):
+            if controller not in parties:
+                parties.append(controller)
+            if controller not in required_signers:
+                required_signers.append(controller)
         cid = service.create_contract(
             kind="CUSTOM",
             title=title,
@@ -1843,11 +1854,12 @@ def _legal_transfer(
                     }
                 ]
             },
-            parties=[actor],
-            required_signers=[actor],
+            parties=parties,
+            required_signers=required_signers,
             actor_id=actor,
         )
-        service.sign_contract(contract_id=cid, signer=actor)
+        for signer in required_signers:
+            service.sign_contract(contract_id=cid, signer=signer)
         service.activate_contract(contract_id=cid, actor_id=actor)
         service.settle_contract(contract_id=cid, actor_id=actor)
     return cid

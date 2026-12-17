@@ -113,6 +113,8 @@ def _make_active_rule_contract(
     rules: list[dict] | None = None,
     amount: float = 4000.0,
     title: str = "atomic rules",
+    parties: list[str] | None = None,
+    required_signers: list[str] | None = None,
 ) -> str:
     if rules is None:
         rules = [
@@ -133,16 +135,18 @@ def _make_active_rule_contract(
                 },
             }
         ]
+    parties = list(parties or ["user:alice", "user:bob"])
+    required_signers = list(required_signers or ["user:alice", "user:bob"])
     contract_id = service.create_contract(
         kind="RULES",
         title=title,
         terms={"rules": rules},
-        parties=["user:alice", "user:bob"],
-        required_signers=["user:alice", "user:bob"],
+        parties=parties,
+        required_signers=required_signers,
         actor_id="user:alice",
     )
-    service.sign_contract(contract_id=contract_id, signer="user:alice")
-    service.sign_contract(contract_id=contract_id, signer="user:bob")
+    for signer in required_signers:
+        service.sign_contract(contract_id=contract_id, signer=signer)
     service.activate_contract(contract_id=contract_id, actor_id="user:alice")
     assert get_contract(contract_id).status == "ACTIVE"
     return contract_id
@@ -473,7 +477,16 @@ def test_second_rule_failure_rolls_back_first_rule_as_one_transaction(
             },
         },
     ]
-    contract_id = _make_active_rule_contract(service, rules=rules)
+    contract_id = _make_active_rule_contract(
+        service,
+        rules=rules,
+        parties=["user:alice", "user:bob", "user:ghost"],
+        # user:ghost is the unsigned payer in the old fixture; sign it as the
+        # controller of its own leg so activation passes and the second rule
+        # still fails economically (missing account) as this test intends.
+        required_signers=["user:alice", "user:bob", "user:ghost"],
+        title="second rule rollback",
+    )
     events_before = _contract_events(contract_id)
 
     with pytest.raises(ValueError):

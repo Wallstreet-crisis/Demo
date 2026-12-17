@@ -265,11 +265,13 @@ def _repayment_contract(service: ContractService) -> str:
         kind="RULES",
         title="bluegold next-day repayment",
         terms=terms,
-        parties=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR],
-        required_signers=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR],
+        # The external repayment account is the payer of r_inflow and must
+        # sign as its own controller; the personal actor stays a party.
+        parties=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR, REPAYMENT],
+        required_signers=[REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR, REPAYMENT],
         actor_id=BANK_ACTOR,
     )
-    for signer in (REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR):
+    for signer in (REPAYMENT_ACTOR, BLUEGOLD_ACTOR, BANK_ACTOR, REPAYMENT):
         service.sign_contract(contract_id=contract_id, signer=signer)
     service.activate_contract(contract_id=contract_id, actor_id=BANK_ACTOR)
     return contract_id

@@ -43,6 +43,7 @@ from ifrontier.infra.sqlite.ledger import ContractTransfer, apply_contract_trans
 from ifrontier.infra.sqlite.db import get_connection, is_transaction_active, savepoint, transaction
 from ifrontier.core.logger import get_logger
 from ifrontier.services.victory import VictoryService
+from ifrontier.services.contract_authority import assert_terms_debits_authorized
 from ifrontier.services.contract_rules import eval_condition, parse_transfers, should_run
 from ifrontier.services.game_time import economic_now, parse_time_utc
 
@@ -268,6 +269,36 @@ class ContractService:
             if scope == "ANY_SIGNER":
                 raise ValueError("only a required signer can trigger this action")
             raise ValueError("you are not allowed to trigger this action")
+
+    def _assert_contract_debit_authorized(
+        self,
+        contract: ContractRecord,
+        *,
+        terms: Any | None = None,
+    ) -> None:
+        """Require a signed controller for every outgoing economic leg.
+
+        Covers top-level settlement transfers and every rule's
+        ``actions.transfers``.  Only the contract's recorded ``signed_parties``
+        can authorize a debit (creator/trigger/invited/required status alone
+        is insufficient).  A missing authorization is a hard ValueError and
+        must be raised before any ledger, right, event or status mutation; it
+        is never treated as an economic default.
+        """
+        if terms is None:
+            raw = contract.terms_json
+            if not raw:
+                return
+            try:
+                terms = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                # Malformed terms cannot execute any leg; the existing
+                # settle/run validation reports them.  Do not turn an old
+                # malformed contract into an authorization/default change.
+                return
+        if not isinstance(terms, dict):
+            return
+        assert_terms_debits_authorized(terms, contract.signed_parties)
 
     @staticmethod
     def _normalize_var_in_expr(v: Any, *, contract_id: str) -> Any:
@@ -881,6 +912,10 @@ class ContractService:
             raise ValueError("contract not found or not signed")
         self._assert_trigger_authorized(contract, actor_id=actor_id, action="activate")
         self._assert_actor_may_initiate(actor_id, action="activate a contract")
+        # Reject unsigned payer legs before the contract can become ACTIVE,
+        # even if the clause was stored via update_contract_terms/AMEND or
+        # predates this authorization rule.
+        self._assert_contract_debit_authorized(contract)
 
         sqlite_update_contract_status(contract_id, "ACTIVE", now=now, activated_at=now)
 
@@ -940,6 +975,11 @@ class ContractService:
                 terms = json.loads(terms_json)
             except json.JSONDecodeError as exc:
                 raise ValueError("invalid contract terms") from exc
+
+            # Re-check every outgoing leg before any ledger/status/event write;
+            # this also blocks old ACTIVE contracts or terms changed after
+            # signing.  Authorization failure is not an economic default.
+            self._assert_contract_debit_authorized(contract, terms=terms)
 
             transfers_raw = terms.get("transfers")
             if not isinstance(transfers_raw, list) or not transfers_raw:
@@ -1030,6 +1070,12 @@ class ContractService:
                 terms = json.loads(terms_json)
             except json.JSONDecodeError as exc:
                 raise ValueError("invalid contract terms") from exc
+
+            # Re-check every outgoing leg (top-level and all rules) before any
+            # rule executes.  A legacy/tampered ACTIVE contract with an
+            # unsigned payer is rejected with zero side effects and is not
+            # marked DEFAULTED.
+            self._assert_contract_debit_authorized(contract, terms=terms)
 
             rules_raw = terms.get("rules")
             if rules_raw is None:

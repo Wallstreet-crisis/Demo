@@ -159,6 +159,7 @@ from ifrontier.infra.sqlite.event_store import SqliteEventStore, init_event_stor
 from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.infra.sqlite.market import init_market_schema, record_trade
 from ifrontier.infra.sqlite.rights import get_right_row, init_rights_schema, list_right_events
+from ifrontier.services.account_authority import account_controller_actors
 from ifrontier.services.contract_rules import resolve_var, should_run
 from ifrontier.services.contracts import ContractService, trusted_system_execution
 from ifrontier.services.rights import (
@@ -353,18 +354,25 @@ def _create_active(
     if default_policy is not None:
         terms["default_policy"] = default_policy
     actor = creator or parties[0]
+    # Project accounts are controlled by their user:<name> identity; add the
+    # controller signers so every outgoing leg has a signed controller.
+    signers = list(parties)
+    for party in parties:
+        for controller in sorted(account_controller_actors(party)):
+            if controller not in signers:
+                signers.append(controller)
     cid = service.create_contract(
         kind="RULES",
         title=title,
         terms=terms,
         parties=list(parties),
-        required_signers=list(parties),
+        required_signers=signers,
         actor_id=actor,
         trigger_policy=trigger_policy
         or {"run_rules": {"actor_scope": "ANY_PARTY", "execution_mode": "MANUAL"}},
     )
-    for party in parties:
-        service.sign_contract(contract_id=cid, signer=party)
+    for signer in signers:
+        service.sign_contract(contract_id=cid, signer=signer)
     service.activate_contract(contract_id=cid, actor_id=actor)
     return cid
 

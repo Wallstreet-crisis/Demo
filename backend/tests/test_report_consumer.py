@@ -339,11 +339,14 @@ def _confirmed_inflow(service: ContractService, *, amount: float = 20_000.0) -> 
                 }
             ]
         },
-        parties=[REPAYMENT_ACTOR, BANK_ACTOR],
-        required_signers=[REPAYMENT_ACTOR],
+        # The external repayment account is the payer; it signs as its own
+        # controller while the personal actor remains the creating party.
+        parties=[REPAYMENT_ACTOR, BANK_ACTOR, REPAYMENT],
+        required_signers=[REPAYMENT_ACTOR, REPAYMENT],
         actor_id=REPAYMENT_ACTOR,
     )
     service.sign_contract(contract_id=contract_id, signer=REPAYMENT_ACTOR)
+    service.sign_contract(contract_id=contract_id, signer=REPAYMENT)
     service.activate_contract(contract_id=contract_id, actor_id=REPAYMENT_ACTOR)
     service.settle_contract(contract_id=contract_id, actor_id=REPAYMENT_ACTOR)
     assert contracts_db.get_contract(contract_id).status == "SETTLED"
