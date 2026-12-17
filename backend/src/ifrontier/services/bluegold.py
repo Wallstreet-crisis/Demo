@@ -160,6 +160,21 @@ def _scenario_room_locked(fn):
     return wrapper
 
 
+def _is_restricted_actor_error(exc: Exception) -> bool:
+    """Whether the contract layer refused an actor because its account is read-only.
+
+    ``ContractService._assert_actor_may_initiate`` raises a plain ``ValueError``
+    with a ``PLAYER_BANKRUPT:`` / ``PLAYER_SPECTATOR:`` prefix for a restricted
+    account.  The scenario only treats that explicit refusal as "the external
+    party could not act"; every other exception (including authorization and
+    changed-terms errors) must propagate unchanged.
+    """
+    text = str(exc)
+    return (
+        text.startswith("PLAYER_BANKRUPT:") or text.startswith("PLAYER_SPECTATOR:")
+    ) and "read-only account cannot" in text
+
+
 class BlueGoldScenarioService:
     """One blue-gold replay per room, persisted under ``game_meta``."""
 
@@ -1339,16 +1354,28 @@ class BlueGoldScenarioService:
                 self._save_state(state)
             # Stable step identity is persisted before any external transfer;
             # retries resume the same contract/receipt instead of paying twice.
-            inflow_id = self._create_and_run_external(
-                title="次日经营回款（外部结算）",
-                terms=next_day_inflow_terms(),
-                parties=[REPAYMENT_ACCOUNT],
-                required_signers=[REPAYMENT_ACCOUNT],
-                creator=REPAYMENT_ACCOUNT,
-                signers=[REPAYMENT_ACCOUNT],
-                runner=REPAYMENT_ACCOUNT,
-                contract_id=inflow_id,
-            )
+            try:
+                inflow_id = self._create_and_run_external(
+                    title="次日经营回款（外部结算）",
+                    terms=next_day_inflow_terms(),
+                    parties=[REPAYMENT_ACCOUNT],
+                    required_signers=[REPAYMENT_ACCOUNT],
+                    creator=REPAYMENT_ACCOUNT,
+                    signers=[REPAYMENT_ACCOUNT],
+                    runner=REPAYMENT_ACCOUNT,
+                    contract_id=inflow_id,
+                )
+            except ValueError as exc:
+                if not _is_restricted_actor_error(exc):
+                    raise
+                # The external payer's account is read-only (BANKRUPT/SPECTATOR)
+                # after its funds were withdrawn.  The contract layer refuses
+                # to sign/activate its pre-created inflow contract.  That is
+                # "the designated operating inflow did not happen / cannot be
+                # executed now", not an economic default: keep the pre-created
+                # contract as-is (normally DRAFT), move no cash, do not trigger
+                # repayment, and let the normal no-inflow settlement below
+                # finalize the day.
             contracts["next_day_inflow"] = inflow_id
             state["contracts"] = contracts
             self._save_state(state)
