@@ -27,7 +27,7 @@
 
 | 记录 | 内容 |
 |---|---|
-| `perf-service-attestation.md` | `tools/bench_information_economy.py --only attestation,structure --scales 500,1000 --repeats 1`（HEAD `d790fdc`）：500 案 idle 175.8ms / due_pass 2.17s / periodic 4.73s；1000 案 idle 317.9ms / due_pass 4.20s / periodic 8.88s；全部 checks PASS；源码 54 文件 27,586 行，测试/夹具 20 文件 13,485 行，>1200 行仅既有 `services/contracts.py` 1595 与 `test_fact_verification.py` 1210；无 services 直接双向 import。 |
+| `perf-service-attestation.md` | `tools/bench_information_economy.py --only attestation,structure --scales 500,1000 --repeats 1`（HEAD `d790fdc`）：500 案 idle 175.8ms / due_pass 2.17s / periodic 4.73s；1000 案 idle 317.9ms / due_pass 4.20s / periodic 8.88s；全部 checks PASS；P7 固定扫描清单内源码 54 文件 27,586 行、测试/夹具 20 文件 13,485 行，>1200 行仅既有 `services/contracts.py` 1595 与 `test_fact_verification.py` 1210；无 services 直接双向 import；本轮新增/拆分文件另审全部 ≤1200。 |
 | `perf-room-scheduler.md` | `tools/bench_room_information.py`：真实 `ContractRuleScheduler(attestation_service=...)` 单房/两房。1000 案 idle 周期约 0.18s；1000 案到期 NO_OBJECTION 约 3.2s；1000 案到期 PERIODIC 约 7.8s；繁忙房 1000 案 tick（7.67s）进行中，另一房（1 案）首个 tick 约 38.5ms 完成并继续推进 139 个后续周期，无错误。 |
 
 ## 测试与提交索引
