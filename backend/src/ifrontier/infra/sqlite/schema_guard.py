@@ -242,7 +242,10 @@ def atomic_ddl(conn: Any) -> Iterator[Any]:
         else:
             conn.execute(f"RELEASE SAVEPOINT {name}")
     else:
-        conn.execute("BEGIN")
+        # Acquire the write lock up front: DDL may be attempted while room
+        # schedulers or HTTP writers are active, and a deferred read-to-write
+        # upgrade would surface SQLITE_BUSY immediately instead of waiting.
+        conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
         except BaseException:

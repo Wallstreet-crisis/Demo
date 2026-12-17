@@ -38,10 +38,20 @@ def is_transaction_active() -> bool:
 
 @contextmanager
 def transaction():
-    """开始一个统一事务。内部 DB 函数可通过 is_transaction_active() 判断并跳过自己的 with conn。"""
+    """开始一个统一写事务。内部 DB 函数可通过 is_transaction_active() 判断并跳过自己的 with conn。
+
+    Uses ``BEGIN IMMEDIATE`` so the write lock is acquired up front.  A
+    deferred ``BEGIN`` that reads and then writes fails immediately with
+    ``SQLITE_BUSY`` if another connection (a room scheduler tick, news tick,
+    etc.) commits in between: SQLite cannot apply ``busy_timeout`` while
+    upgrading a read snapshot to a write transaction.  With IMMEDIATE every
+    room writer serializes through the busy timeout and read-then-write
+    transactions (for example HTTP information writes) can no longer deadlock
+    against production scheduler writes.
+    """
     conn = get_connection()
     token = _transaction_active.set(True)
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
         conn.commit()
