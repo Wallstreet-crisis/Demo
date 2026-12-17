@@ -33,5 +33,8 @@ from .explanations.history import (
     explain_public_history,
     explain_role_review,
 )
+from .explanations.counterfactual import (
+    simulate_contract_rule_choice,
+)
 
-__all__ = ['SCHEMA_VERSION', 'explain_contract_execution', 'explain_contract', 'explain_settlement_event', 'compare_account_paths', 'explain_account_period', 'explain_public_history', 'explain_role_review']
+__all__ = ['SCHEMA_VERSION', 'explain_contract_execution', 'explain_contract', 'explain_settlement_event', 'compare_account_paths', 'explain_account_period', 'explain_public_history', 'explain_role_review', 'simulate_contract_rule_choice']
