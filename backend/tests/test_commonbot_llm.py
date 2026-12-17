@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -12,19 +13,49 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 
-def test_commonbot_fallback_without_openrouter_key(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def real_llm_path():
+    """Run against the real commonbot decision path, not a process-level stub.
+
+    Offline integration runs install ``commonbot._llm_decide_from_news =
+    lambda **kw: None`` before pytest starts.  These tests verify the LLM
+    decision path itself, so reload the module for the duration of the test and
+    put the offline substitute back afterwards (the reload keeps the same
+    module object, so existing imports keep working).
+    """
+    from ifrontier.services import commonbot as module
+
+    offline = module._llm_decide_from_news
+    importlib.reload(module)
+    module._LLM_ANALYSIS_CACHE.clear()
+    module._LLM_CALL_WINDOW.clear()
+    try:
+        yield module
+    finally:
+        module._llm_decide_from_news = offline
+        module._LLM_ANALYSIS_CACHE.clear()
+        module._LLM_CALL_WINDOW.clear()
+
+
+def test_commonbot_fallback_without_openrouter_key(
+    monkeypatch: pytest.MonkeyPatch, real_llm_path
+) -> None:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("IF_OPENROUTER_API_KEY", raising=False)
+    from ifrontier.services import app_settings
 
-    from ifrontier.services.commonbot import run_commonbot_for_earnings
+    # A developer's stored runtime config must not leak a key into this case.
+    monkeypatch.setattr(app_settings, "load_secure_llm_config", lambda: {})
 
-    decision, trade = run_commonbot_for_earnings(
+    decision, trade = real_llm_path.run_commonbot_for_earnings(
         symbol="BLUEGOLD",
         visual_truth="PROFIT",
         price_series=[10.0, 10.5],
         bot_id="commonbot:test",
         correlation_id=uuid4(),
-        news_text="headline",
+        news_text="headline: bluegold earnings beat expectations",
         use_llm=True,
+        llm_policy={"force_level": "HARD"},
     )
 
     from ifrontier.domain.events.types import EventType
@@ -48,9 +79,14 @@ def test_commonbot_fallback_without_openrouter_key(monkeypatch: pytest.MonkeyPat
         }
 
 
-def test_commonbot_llm_parses_openrouter_response(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_commonbot_llm_parses_openrouter_response(
+    monkeypatch: pytest.MonkeyPatch, real_llm_path
+) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("OPENROUTER_MODEL", "google/gemini-2.5-flash")
+    # This path is now behind the LLM policy gate: force it so the request
+    # actually reaches the provider client; the fixture starts from a clean
+    # cache/rate window so another test cannot satisfy the call from cache.
 
     # mock urllib.request.urlopen used in OpenRouterClient
     import io
@@ -73,16 +109,15 @@ def test_commonbot_llm_parses_openrouter_response(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(ureq, "urlopen", _fake_urlopen)
 
-    from ifrontier.services.commonbot import run_commonbot_for_earnings
-
-    decision, trade = run_commonbot_for_earnings(
+    decision, trade = real_llm_path.run_commonbot_for_earnings(
         symbol="BLUEGOLD",
         visual_truth="PROFIT",
         price_series=[10.0, 10.5],
         bot_id="commonbot:test",
         correlation_id=uuid4(),
-        news_text="headline",
+        news_text="headline: bluegold earnings beat expectations",
         use_llm=True,
+        llm_policy={"force_level": "HARD"},
     )
 
     payload = decision.payload or {}

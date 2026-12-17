@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -71,12 +70,11 @@ def test_e2e_forced_news_prefers_market_when_urgent(monkeypatch) -> None:
         called["limit"] += 1
         return "oid", _fake_match_list()
 
-    async def _fake_broadcast(channel, payload):
+    async def _fake_broadcast(payload):
         return None
 
     monkeypatch.setattr(emergency_module, "submit_market_order", _fake_market_order)
     monkeypatch.setattr(emergency_module, "submit_limit_order", _fake_limit_order)
-    monkeypatch.setattr(emergency_module.hub, "broadcast_json", _fake_broadcast)
 
     news = _FakeNewsService(
         {
@@ -99,10 +97,15 @@ def test_e2e_forced_news_prefers_market_when_urgent(monkeypatch) -> None:
         llm_preference=0.0,
     )
 
-    runner = CommonBotEmergencyRunner(news=news, event_store=MagicMock(), cohorts=[cohort])
+    runner = CommonBotEmergencyRunner(
+        news=news,
+        event_store=MagicMock(),
+        cohorts=[cohort],
+        broadcaster=_fake_broadcast,
+    )
     ev = _make_broadcast_event("v-e2e-urgent")
 
-    emitted = asyncio.run(runner.maybe_react(broadcast_event=ev, force=True))
+    emitted = runner.maybe_react(broadcast_event=ev, force=True)
 
     assert len(emitted) >= 2  # decision + trade_intent
     assert called["market"] >= 1
@@ -123,12 +126,11 @@ def test_e2e_conflicting_news_falls_back_to_limit(monkeypatch) -> None:
         called["limit"] += 1
         return "oid", _fake_match_list()
 
-    async def _fake_broadcast(channel, payload):
+    async def _fake_broadcast(payload):
         return None
 
     monkeypatch.setattr(emergency_module, "submit_market_order", _fake_market_order)
     monkeypatch.setattr(emergency_module, "submit_limit_order", _fake_limit_order)
-    monkeypatch.setattr(emergency_module.hub, "broadcast_json", _fake_broadcast)
 
     news = _FakeNewsService(
         {
@@ -151,7 +153,12 @@ def test_e2e_conflicting_news_falls_back_to_limit(monkeypatch) -> None:
         llm_preference=0.0,
     )
 
-    runner = CommonBotEmergencyRunner(news=news, event_store=MagicMock(), cohorts=[cohort])
+    runner = CommonBotEmergencyRunner(
+        news=news,
+        event_store=MagicMock(),
+        cohorts=[cohort],
+        broadcaster=_fake_broadcast,
+    )
 
     # 为了稳定复现执行层分支，这里固定 high-conflict outlook。
     # 聚合引擎叠加/冲突行为已在 test_news_intelligence_engine.py 覆盖。
@@ -169,7 +176,7 @@ def test_e2e_conflicting_news_falls_back_to_limit(monkeypatch) -> None:
     )
 
     ev = _make_broadcast_event("v-e2e-conflict")
-    emitted = asyncio.run(runner.maybe_react(broadcast_event=ev, force=True))
+    emitted = runner.maybe_react(broadcast_event=ev, force=True)
 
     assert len(emitted) >= 2
     assert called["limit"] >= 1
@@ -195,12 +202,11 @@ def test_e2e_real_aggregation_loose_assertions(monkeypatch) -> None:
         called["limit"] += 1
         return "oid", _fake_match_list()
 
-    async def _fake_broadcast(channel, payload):
+    async def _fake_broadcast(payload):
         return None
 
     monkeypatch.setattr(emergency_module, "submit_market_order", _fake_market_order)
     monkeypatch.setattr(emergency_module, "submit_limit_order", _fake_limit_order)
-    monkeypatch.setattr(emergency_module.hub, "broadcast_json", _fake_broadcast)
 
     news = _FakeNewsService(
         {
@@ -223,7 +229,12 @@ def test_e2e_real_aggregation_loose_assertions(monkeypatch) -> None:
         llm_preference=0.0,
     )
 
-    runner = CommonBotEmergencyRunner(news=news, event_store=MagicMock(), cohorts=[cohort])
+    runner = CommonBotEmergencyRunner(
+        news=news,
+        event_store=MagicMock(),
+        cohorts=[cohort],
+        broadcaster=_fake_broadcast,
+    )
 
     # 注入一条反向弱信号，形成“真实聚合”的混合态（非强制覆盖）
     opposite = runner._intel.build_signal(
@@ -238,7 +249,7 @@ def test_e2e_real_aggregation_loose_assertions(monkeypatch) -> None:
     runner._intel.ingest(opposite)
 
     ev = _make_broadcast_event("v-e2e-real-agg")
-    emitted = asyncio.run(runner.maybe_react(broadcast_event=ev, force=True))
+    emitted = runner.maybe_react(broadcast_event=ev, force=True)
 
     assert len(emitted) >= 2
     assert called["market"] + called["limit"] == 1

@@ -25,8 +25,6 @@ def test_suppression_budget_reduces_omen_delivery() -> None:
     resp = client.post("/social/follow", json={"follower_id": u2, "followee_id": u1})
     assert resp.status_code == 200
 
-    start = datetime.now(timezone.utc)
-
     resp = client.post(
         "/news/chains/start",
         json={
@@ -54,21 +52,30 @@ def test_suppression_budget_reduces_omen_delivery() -> None:
     )
     assert resp.status_code == 200
 
+    # Tick slightly after the chain was created so its first omen round is due
+    # while the chain is still INCUBATING (well before T0).
+    tick_at = datetime.now(timezone.utc) + timedelta(seconds=1)
     resp = client.post(
         "/news/tick",
-        json={"now_iso": (start + timedelta(seconds=1)).isoformat(), "limit": 10},
+        json={"now_iso": tick_at.isoformat(), "limit": 10},
     )
     assert resp.status_code == 200
 
     chains = resp.json()["chains"]
-    assert chains
+    target = [ch for ch in chains if ch["chain_id"] == chain_id]
+    assert len(target) == 1
 
-    # At least one omen action exists; its delivered_to should be empty
-    delivered_counts = []
-    for ch in chains:
-        for action in ch.get("actions", []):
-            if action.get("type") == "omen_emitted":
-                delivered_counts.append(len(action.get("delivered_to") or []))
+    # The same tick also runs ``_periodic_spawn``, which may create unrelated
+    # system chains that deliver their own omens.  Only the chain whose
+    # propagation budget we paid for is under test here.
+    omen_actions = [
+        action
+        for action in target[0].get("actions", [])
+        if action.get("type") == "omen_emitted"
+    ]
+    assert omen_actions
 
-    assert delivered_counts
-    assert all(c == 0 for c in delivered_counts)
+    # The omen is still generated, but the paid suppression budget consumes the
+    # grant so nobody receives it.
+    assert all(int(action.get("suppressed") or 0) >= 1 for action in omen_actions)
+    assert all(len(action.get("delivered_to") or []) == 0 for action in omen_actions)

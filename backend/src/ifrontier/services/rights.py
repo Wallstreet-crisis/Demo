@@ -176,6 +176,60 @@ def _same_event(
     )
 
 
+def _same_issue_state(
+    existing: dict[str, Any] | None,
+    *,
+    kind: str,
+    issuer: str,
+    subject: str,
+    expires_iso: str | None,
+    metadata: dict[str, Any] | None,
+) -> bool:
+    """Whether the stored credential content matches an issue replay.
+
+    The ISSUED event row only carries actor/holder, so replaying an issue with
+    changed immutable content (kind, subject, expiry, metadata) must be caught
+    against the credential row.  Mutable state (holder/status/version) is
+    deliberately ignored: replaying the original issue after a transfer still
+    returns the original receipt.
+    """
+    if existing is None:
+        return True
+    if str(existing.get("kind") or "") != kind:
+        return False
+    if str(existing.get("issuer_id") or "") != issuer:
+        return False
+    if str(existing.get("subject_id") or "") != subject:
+        return False
+    if (existing.get("expires_at") or None) != expires_iso:
+        return False
+    try:
+        stored_metadata = json.loads(str(existing.get("metadata_json") or "{}"))
+        wanted_metadata = json.loads(json.dumps(metadata or {}, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return False
+    return stored_metadata == wanted_metadata
+
+
+def _prior_lock_expiry(prior: dict[str, Any]) -> tuple[bool, str | None]:
+    """Read the remembered lock expiry from a LOCKED event payload, if present.
+
+    Older rows predate the payload field; for those the expiry is unknown and
+    replay falls back to the actor/holder comparison only.
+    """
+    raw = prior.get("payload_json")
+    if not raw:
+        return False, None
+    try:
+        payload = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return False, None
+    if not isinstance(payload, dict) or "lock_expires_at" not in payload:
+        return False, None
+    value = payload.get("lock_expires_at")
+    return True, (str(value) if value is not None else None)
+
+
 def issue_credential(
     *,
     credential_id: str,
@@ -212,12 +266,11 @@ def issue_credential(
         if expires_at is not None
         else None
     )
-    if expires_iso is not None and parse_time_utc(expires_iso) <= now_dt:
-        raise RightError("credential already expired")
     with _atomic_write() as conn:
         conn.execute("UPDATE rights SET version = version WHERE credential_id = ?", (cid,))
         prior_event = rights_db.get_right_event(event_id)
         if prior_event is not None:
+            existing = rights_db.get_right_row(cid)
             if _same_event(
                 prior_event,
                 credential_id=cid,
@@ -225,9 +278,20 @@ def issue_credential(
                 actor_id=actor,
                 to_holder=holder,
                 holder_id=holder,
+            ) and _same_issue_state(
+                existing,
+                kind=kind_u,
+                issuer=issuer,
+                subject=subject,
+                expires_iso=expires_iso,
+                metadata=metadata,
             ):
                 return _event_receipt(prior_event, idempotent=True)
             raise RightConflictError("event_id already used with different semantics")
+        # Expiry is only validated for a new issue; an idempotent replay above
+        # must still return its receipt after the deadline has passed.
+        if expires_iso is not None and parse_time_utc(expires_iso) <= now_dt:
+            raise RightError("credential already expired")
         existing = rights_db.get_right_row(cid)
         if existing is not None:
             raise RightConflictError("credential already exists")
@@ -369,18 +433,28 @@ def lock_credential(
         row = rights_db.get_right_row(str(credential_id))
         if row is None:
             raise RightUnavailableError("credential not found")
+        prior = rights_db.get_right_event(event_id)
+        if prior is not None:
+            if not _same_event(
+                prior,
+                credential_id=str(credential_id),
+                event_type="LOCKED",
+                actor_id=locker,
+                holder_id=holder,
+            ):
+                raise RightConflictError("event_id already used with different semantics")
+            has_prior_expiry, prior_expiry = _prior_lock_expiry(prior)
+            if has_prior_expiry and prior_expiry != lock_exp_iso:
+                raise RightConflictError("event_id already used with different semantics")
+            # Replaying the lock event must not be rejected as "already locked"
+            # while the lock it created is still in force.
+            return _event_receipt(prior, idempotent=True)
         if str(row["status"]) == "LOCKED":
             lock_exp = _parse_event_time(row.get("lock_expires_at"))
             if lock_exp is not None and now_dt >= lock_exp:
                 row = _refresh_row(conn, row, now_dt)
             else:
                 raise RightUnavailableError("credential already locked")
-        prior = rights_db.get_right_event(event_id)
-        if prior is not None:
-            compare_from = str(row["holder_id"])
-            if _same_event(prior, credential_id=str(credential_id), event_type="LOCKED", actor_id=locker, holder_id=compare_from):
-                return _event_receipt(prior, idempotent=True)
-            raise RightConflictError("event_id already used with different semantics")
         row = _refresh_row(conn, row, now_dt)
         if str(row["holder_id"]) != holder:
             raise RightError("holder mismatch")
@@ -401,6 +475,7 @@ def lock_credential(
             occurred_at=now_dt.isoformat(),
             actor_id=locker,
             holder_id=holder,
+            payload_json=json.dumps({"lock_expires_at": lock_exp_iso}, ensure_ascii=False),
         )
         return _event_receipt(rights_db.get_right_event(event_id) or {})
 
@@ -575,7 +650,13 @@ def cancel_credential(
             raise RightUnavailableError("credential not found")
         prior = rights_db.get_right_event(event_id)
         if prior is not None:
-            if _same_event(prior, credential_id=cid, event_type="CANCELLED", actor_id=actor):
+            if _same_event(
+                prior,
+                credential_id=cid,
+                event_type="CANCELLED",
+                actor_id=actor,
+                holder_id=str(row["holder_id"]),
+            ):
                 return _event_receipt(prior, idempotent=True)
             raise RightConflictError("event_id already used with different semantics")
         row = _refresh_row(conn, row, now_dt)
