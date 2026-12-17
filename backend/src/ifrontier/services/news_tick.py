@@ -15,18 +15,35 @@ from ifrontier.domain.events.envelope import EventActor, EventEnvelope, EventEnv
 
 _log = get_logger(__name__)
 from ifrontier.domain.events.payloads import (
-    NewsChainAbortedPayload,
     NewsChainStartedPayload,
     NewsPropagationSuppressedPayload,
-    NewsTruthRevealedPayload,
     NewsVariantEmittedPayload,
 )
 from ifrontier.domain.events.types import EventType
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite import news_chain as news_chain_db
+from ifrontier.infra.sqlite.db import transaction
 from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
 from ifrontier.services.news import NewsService
 from ifrontier.services.game_time import economic_now, parse_time_utc
+from ifrontier.services.news_tick_recovery import (
+    CHAIN_BROADCAST_KINDS,
+    # Re-exported for existing callers/tests of this module.
+    CHAIN_FINALIZED_EVENT,
+    CHAIN_NOTIFIED_EVENT,
+    SCENARIO_SETTLED_EVENT,
+    _find_omen_round_card,
+    append_chain_notified,
+    append_scenario_settled,
+    chain_broadcast_correlation_id,
+    chain_finalized_event_id,
+    chain_notified_event_id,
+    emit_scenario_failure,
+    finalize_chain_round,
+    recover_chains,
+    recover_scenario_cards,
+    scenario_settled_event_id,
+)
 
 
 def _accepts_now(fn: Any) -> bool:
@@ -285,6 +302,16 @@ class NewsTickEngine:
             results: List[Dict[str, Any]] = []
             for c in chains:
                 results.append(await self._tick_one_chain(now=now, chain=dict(c)))
+
+            # 0.8) 补齐已终局但中断在广播/机器人反应之前的新闻链（不重复发卡或扣配额）
+            chain_recovery_events = await recover_chains(
+                news=self._news,
+                event_store=self._event_store,
+                runner=self._commonbot_emergency_runner,
+                now_kwargs=self._news_now_kwargs,
+                now=now,
+            )
+            spawn_events.extend(chain_recovery_events)
 
             return {
                 "now": now.isoformat(), 
@@ -598,31 +625,30 @@ class NewsTickEngine:
                 return []
 
         async def _handle_failure(card: Any, decision: Any, *, now: datetime) -> None:
-            failure_text = decision.failure_text
-            if failure_text:
-                await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "FAILURE")
-                _variant_id, var_ev = await asyncio.to_thread(
-                    self._news.emit_variant,
-                    card_id=card.card_id,
-                    author_id=card.publisher_id or "system",
-                    text=failure_text,
-                    **self._news_now_kwargs(self._news.emit_variant, now),
+            events.extend(
+                await emit_scenario_failure(
+                    news=self._news,
+                    event_store=self._event_store,
+                    now_kwargs=self._news_now_kwargs,
+                    card=card,
+                    failure_text=decision.failure_text,
+                    reason=decision.reason,
+                    now=now,
                 )
-                events.append(var_ev.model_dump(mode="json"))
-                # Publish the alternative report without triggering the success reaction.
-                if card.kind in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS"}:
-                    _, report = await asyncio.to_thread(
-                        self._news.broadcast_variant, variant_id=_variant_id,
-                        channel="GLOBAL_MANDATORY", visibility_level="NORMAL", actor_id="system",
-                        **self._news_now_kwargs(self._news.broadcast_variant, now),
-                    )
-                    events.append(report.model_dump(mode="json"))
-            else:
-                await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "SUPPRESSED")
-                await asyncio.to_thread(
-                    news_db.suppress_news, card.card_id, decision.reason or "SCENARIO_FAILED"
-                )
-            _log.info("Scenario Card %s failed: %s", card.card_id, decision.reason)
+            )
+
+        # 0) Converge decisions interrupted by a crash/restart before fetching
+        #    new candidates.  Stale claims are released for a clean retry.
+        events.extend(
+            await recover_scenario_cards(
+                news=self._news,
+                event_store=self._event_store,
+                runner=self._commonbot_emergency_runner,
+                now_kwargs=self._news_now_kwargs,
+                now=now,
+                limit=limit,
+            )
+        )
 
         while acted < limit:
             pending = await _fetch_pending(cursor)
@@ -672,6 +698,14 @@ class NewsTickEngine:
                         card.card_id,
                         prereq.reason or "PARENT_FAILED",
                     )
+                    await asyncio.to_thread(
+                        append_scenario_settled,
+                        self._event_store,
+                        card.card_id,
+                        "SUPPRESSED",
+                        None,
+                        now,
+                    )
                     acted += 1
                     continue
 
@@ -681,9 +715,10 @@ class NewsTickEngine:
                         await _handle_failure(card, decision, now=now)
                     except Exception:
                         _log.exception("Scenario Card %s failure emission error", card.card_id)
-                        await asyncio.to_thread(
-                            news_db.suppress_news, card.card_id, "FAILURE_EMIT_ERROR"
-                        )
+                        # The FAILURE outcome (or at least the claimed row) is
+                        # already persisted; leave the card for the recovery
+                        # pass instead of silently suppressing a report that
+                        # may only have failed to broadcast.
                     acted += 1
                     continue
 
@@ -728,6 +763,14 @@ class NewsTickEngine:
                             )
                             for eev in emergency_events:
                                 events.append(eev.model_dump(mode="json"))
+                await asyncio.to_thread(
+                    append_scenario_settled,
+                    self._event_store,
+                    card.card_id,
+                    "SUCCESS",
+                    variant_id,
+                    now,
+                )
                 acted += 1
 
             last = pending[-1]
@@ -741,6 +784,120 @@ class NewsTickEngine:
 
         return events
 
+
+    def _create_omen_round(
+        self,
+        *,
+        chain_id: str,
+        round_at: datetime,
+        t0_at: datetime,
+        now: datetime,
+        kind: str,
+        symbols: List[str],
+        signal_class: str,
+        signal_strength: int,
+        chain_impact_map: Dict[str, Any],
+        requested: int,
+        omen_interval_seconds: int,
+    ) -> Dict[str, Any]:
+        """Atomically create one omen round and consume suppression quota once.
+
+        The OMEN card carries ``omen_round`` (the persisted next-omen timestamp)
+        and ``omen_suppressed``.  A retry after a crash finds the same round,
+        reuses its card/version, does not consume quota again, and only fills
+        missing deliveries.  The schedule is advanced by the caller *after*
+        deliveries so an interrupted round stays due until it is delivered.
+        """
+        from ifrontier.infra.sqlite.db import transaction
+
+        next_omen_at = now + timedelta(seconds=int(omen_interval_seconds))
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE news_chains SET grant_count = grant_count WHERE chain_id = ?",
+                (chain_id,),
+            )
+            existing = _find_omen_round_card(chain_id, round_at)
+            if existing is not None:
+                variant_id = existing.get("variant_id")
+                variant_event = None
+                if not variant_id:
+                    # Card survived without its version (partial legacy state):
+                    # attach the version without consuming quota or a new card.
+                    omen_text = self._news.get_preset_template(kind="OMEN", symbols=symbols)
+                    variant_id, variant_event = self._news.emit_variant(
+                        card_id=existing["card_id"],
+                        author_id="system",
+                        text=omen_text,
+                        parent_variant_id=None,
+                        influence_cost=0.0,
+                        risk_roll=None,
+                        correlation_id=None,
+                        **self._news_now_kwargs(self._news.emit_variant, now),
+                    )
+                record = news_chain_db.get_news_chain(chain_id)
+                return {
+                    "created": False,
+                    "card_id": existing["card_id"],
+                    "variant_id": variant_id,
+                    "suppressed": int(existing["truth"].get("omen_suppressed") or 0),
+                    "suppression_left": float(record.suppression_budget_grants if record else 0),
+                    "next_omen_at": str(
+                        existing["truth"].get("omen_next_at") or next_omen_at.isoformat()
+                    ),
+                    "card_event": None,
+                    "variant_event": variant_event,
+                }
+
+            suppressed, suppression_left = news_chain_db.consume_suppression_budget(
+                chain_id=chain_id, requested=int(requested)
+            )
+            omen_truth = {
+                "chain_id": chain_id,
+                "kind": "OMEN",
+                "system_spawn": True,
+                "signal_class": signal_class,
+                "signal_strength": int(signal_strength),
+                "t_minus_seconds": int((t0_at - now).total_seconds()),  # 后台可见，文本不可见
+                "omen_round": round_at.isoformat(),
+                "omen_suppressed": int(suppressed),
+                "omen_next_at": next_omen_at.isoformat(),
+            }
+            omen_truth.update(self._news.get_preset_news_params(kind="OMEN"))
+            if chain_impact_map:
+                omen_truth["impact_map"] = chain_impact_map
+
+            omen_card_id, omen_card_event = self._news.create_card(
+                kind="OMEN",
+                image_anchor_id=None,
+                image_uri=None,
+                truth_payload=omen_truth,
+                symbols=symbols,
+                tags=["omen"],
+                actor_id="system",
+                correlation_id=None,
+                **self._news_now_kwargs(self._news.create_card, now),
+            )
+            omen_text = self._news.get_preset_template(kind="OMEN", symbols=symbols)
+            omen_variant_id, omen_variant_event = self._news.emit_variant(
+                card_id=omen_card_id,
+                author_id="system",
+                text=omen_text,
+                parent_variant_id=None,
+                influence_cost=0.0,
+                risk_roll=None,
+                correlation_id=None,
+                **self._news_now_kwargs(self._news.emit_variant, now),
+            )
+        return {
+            "created": True,
+            "card_id": omen_card_id,
+            "variant_id": omen_variant_id,
+            "suppressed": int(suppressed),
+            "suppression_left": float(suppression_left),
+            "next_omen_at": next_omen_at.isoformat(),
+            "card_event": omen_card_event,
+            "variant_event": omen_variant_event,
+        }
 
     async def _tick_one_chain(self, *, now: datetime, chain: Dict[str, Any]) -> Dict[str, Any]:
         chain_id = str(chain["chain_id"])
@@ -771,6 +928,7 @@ class NewsTickEngine:
 
         # 1) Emit omen(s) up to now, but do not advance beyond T0
         if now >= next_omen_at and now < t0_at:
+            round_at = next_omen_at
             signal_class = rnd.choice(["DIPLOMACY", "MOBILIZATION", "LOGISTICS"])
             candidates: List[str] = []
             if grant_count > 0:
@@ -779,57 +937,33 @@ class NewsTickEngine:
                 rnd.shuffle(candidates)
 
             requested = min(len(candidates), grant_count) if grant_count > 0 else 0
-            suppressed, suppression_left = await self._consume_suppression_budget(
+            signal_strength = int(rnd.randint(1, 3))
+            round_state = await asyncio.to_thread(
+                self._create_omen_round,
                 chain_id=chain_id,
-                signal_class=signal_class,
-                requested=int(requested),
-            )
-            effective_grant_count = max(0, int(requested) - int(suppressed))
-            
-            # 从链的真相中提取针对各标的的冲击方向，传递给预兆
-            # 这允许内幕机器人通过预兆提前布局
-            chain_impact_map = chain.get("impact_map") or {}
-            
-            # 增强 OMEN 真真负载，标识为系统生成的预兆
-            omen_truth = {
-                "chain_id": chain_id,
-                "kind": "OMEN",
-                "system_spawn": True,
-                "signal_class": signal_class,
-                "signal_strength": int(rnd.randint(1, 3)),
-                "t_minus_seconds": int((t0_at - now).total_seconds()), # 后台可见，文本不可见
-            }
-            omen_truth.update(self._news.get_preset_news_params(kind="OMEN"))
-            if chain_impact_map:
-                omen_truth["impact_map"] = chain_impact_map
-
-            omen_card_id, omen_card_event = await asyncio.to_thread(
-                self._news.create_card,
-                kind="OMEN",
-                image_anchor_id=None,
-                image_uri=None,
-                truth_payload=omen_truth,
+                round_at=round_at,
+                t0_at=t0_at,
+                now=now,
+                kind=kind,
                 symbols=symbols,
-                tags=["omen"],
-                actor_id="system",
-                correlation_id=None,
-                **self._news_now_kwargs(self._news.create_card, now),
+                signal_class=signal_class,
+                signal_strength=signal_strength,
+                chain_impact_map=chain.get("impact_map") or {},
+                requested=int(requested),
+                omen_interval_seconds=omen_interval_seconds,
             )
-
-            omen_text = self._news.get_preset_template(kind="OMEN", symbols=symbols)
-            omen_variant_id, omen_variant_event = await asyncio.to_thread(
-                self._news.emit_variant,
-                card_id=omen_card_id,
-                author_id="system",
-                text=omen_text,
-                parent_variant_id=None,
-                influence_cost=0.0,
-                risk_roll=None,
-                correlation_id=None,
-                **self._news_now_kwargs(self._news.emit_variant, now),
-            )
+            omen_card_id = str(round_state["card_id"])
+            omen_variant_id = str(round_state["variant_id"])
+            suppressed = int(round_state["suppressed"])
+            suppression_left = float(round_state["suppression_left"])
+            effective_grant_count = max(0, int(requested) - int(suppressed))
 
             delivered_to: List[str] = []
+            omen_events: List[Dict[str, Any]] = []
+            if round_state.get("card_event") is not None:
+                omen_events.append(round_state["card_event"].model_dump(mode="json"))
+            if round_state.get("variant_event") is not None:
+                omen_events.append(round_state["variant_event"].model_dump(mode="json"))
             if effective_grant_count > 0:
                 for to_player_id in candidates[:effective_grant_count]:
                     _deliv_id, deliv_ev = await asyncio.to_thread(
@@ -843,15 +977,18 @@ class NewsTickEngine:
                         **self._news_now_kwargs(self._news.deliver_variant, now),
                     )
                     delivered_to.append(to_player_id)
-                    
+                    if deliv_ev is not None:
+                        omen_events.append(deliv_ev.model_dump(mode="json"))
                     # 立即触发机器人对该投递的反应（如果是机器人）
-                    await self._commonbot_emergency_runner.react_to_delivery(delivery_event=deliv_ev)
+                    if deliv_ev is not None:
+                        await self._commonbot_emergency_runner.react_to_delivery(
+                            delivery_event=deliv_ev
+                        )
 
-            next_omen_at2 = now + timedelta(seconds=omen_interval_seconds)
             await asyncio.to_thread(
                 news_chain_db.update_next_omen,
                 chain_id=chain_id,
-                next_omen_at=next_omen_at2.isoformat()
+                next_omen_at=str(round_state["next_omen_at"]),
             )
 
             out["actions"].append(
@@ -862,92 +999,56 @@ class NewsTickEngine:
                     "delivered_to": delivered_to,
                     "suppressed": int(suppressed),
                     "suppression_left": float(suppression_left),
-                    "events": [
-                        omen_card_event.model_dump(mode="json"),
-                        omen_variant_event.model_dump(mode="json"),
-                    ],
+                    "events": omen_events,
                 }
             )
 
         # 2) Resolve at T0
         if now >= t0_at:
             aborted = rnd.random() < abort_probability
-            outcome = "ABORTED" if aborted else "RESOLVED"
-
             if not aborted:
                 final_text = self._news.get_preset_template(kind=kind, symbols=symbols)
             else:
                 final_text = f"计划中的 {kind} 事件由于未知干扰已流产。"
 
-            final_variant_id, final_variant_event = await asyncio.to_thread(
-                self._news.emit_variant,
-                card_id=major_card_id,
-                author_id="system",
-                text=final_text,
-                parent_variant_id=None,
-                influence_cost=0.0,
-                risk_roll={"abort_probability": abort_probability, "aborted": aborted},
-                correlation_id=None,
-                **self._news_now_kwargs(self._news.emit_variant, now),
-            )
-
-            # 更新链状态
-            await asyncio.to_thread(news_chain_db.resolve_chain, chain_id=chain_id, phase=outcome)
-
-            # 记录 truth_revealed 与 chain_aborted 事件
-            final_truth = {
-                "chain_id": chain_id, 
-                "kind": kind,
-                "system_spawn": True,
-                "outcome": outcome
-            }
-            if chain.get("theme"):
-                final_truth["theme"] = chain["theme"]
-            if chain.get("impact_map"):
-                final_truth["impact_map"] = chain["impact_map"]
-
-            truth_payload = NewsTruthRevealedPayload(
-                card_id=major_card_id,
+            final = await asyncio.to_thread(
+                finalize_chain_round,
+                news=self._news,
+                event_store=self._event_store,
+                now_kwargs=self._news_now_kwargs,
                 chain_id=chain_id,
-                outcome=outcome,
-                image_anchor_id=None,
-                image_uri=None,
-                truth_payload=final_truth,
-                revealed_at=now,
+                major_card_id=major_card_id,
+                kind=kind,
+                now=now,
+                abort_probability=abort_probability,
+                aborted=aborted,
+                final_text=final_text,
+                theme=chain.get("theme") or None,
+                impact_map=chain.get("impact_map") or None,
             )
-            truth_env = EventEnvelope[NewsTruthRevealedPayload](
-                event_type=EventType.NEWS_TRUTH_REVEALED,
-                occurred_at=now,
-                correlation_id=uuid4(),
-                actor=EventActor(user_id="system"),
-                payload=truth_payload,
-            )
-            truth_event_json = EventEnvelopeJson.from_envelope(truth_env)
-            self._event_store.append(truth_event_json)
-
-            aborted_event_json: EventEnvelopeJson | None = None
-            if aborted:
-                aborted_payload = NewsChainAbortedPayload(
-                    chain_id=chain_id,
-                    major_card_id=major_card_id,
-                    abort_reason="probabilistic_abort",
-                    aborted_at=now,
+            outcome = str(final.get("outcome") or ("ABORTED" if aborted else "RESOLVED"))
+            if final.get("already_finalized"):
+                out["actions"].append(
+                    {
+                        "type": "resolved",
+                        "outcome": outcome,
+                        "already_finalized": True,
+                        "events": [],
+                    }
                 )
-                aborted_env = EventEnvelope[NewsChainAbortedPayload](
-                    event_type=EventType.NEWS_CHAIN_ABORTED,
-                    occurred_at=now,
-                    correlation_id=uuid4(),
-                    actor=EventActor(user_id="system"),
-                    payload=aborted_payload,
-                )
-                aborted_event_json = EventEnvelopeJson.from_envelope(aborted_env)
-                self._event_store.append(aborted_event_json)
+                return out
+            final_variant_id = str(final.get("final_variant_id") or "")
+            final_event_dicts = [
+                event.model_dump(mode="json")
+                for event in (final.get("events") or [])
+                if event is not None
+            ]
 
             broadcasted = 0
             broadcast_event: EventEnvelopeJson | None = None
             emergency_events: List[EventEnvelopeJson] = []
             # v0：重大事件在 T0 强制全局广播（内容一致）
-            if kind in {"MAJOR_EVENT", "EARNINGS", "DISCLOSURE", "WORLD_EVENT"}:
+            if kind in CHAIN_BROADCAST_KINDS and hasattr(self._news, "broadcast_variant"):
                 broadcasted, broadcast_event = await asyncio.to_thread(
                     self._news.broadcast_variant,
                     variant_id=final_variant_id,
@@ -955,7 +1056,7 @@ class NewsTickEngine:
                     visibility_level="NORMAL",
                     actor_id="system",
                     limit_users=5000,
-                    correlation_id=None,
+                    correlation_id=chain_broadcast_correlation_id(chain_id),
                     **self._news_now_kwargs(self._news.broadcast_variant, now),
                 )
                 if broadcast_event is not None:
@@ -963,6 +1064,9 @@ class NewsTickEngine:
                         broadcast_event=broadcast_event,
                         force=True,
                     )
+            # Mark the notification step complete so a restart cannot announce
+            # the same event or run its bots a second time.
+            await asyncio.to_thread(append_chain_notified, self._event_store, chain_id, now)
 
             out["actions"].append(
                 {
@@ -971,9 +1075,7 @@ class NewsTickEngine:
                     "final_variant_id": final_variant_id,
                     "broadcasted": broadcasted,
                     "events": [
-                        final_variant_event.model_dump(mode="json"),
-                        truth_event_json.model_dump(mode="json"),
-                        aborted_event_json.model_dump(mode="json") if aborted_event_json else None,
+                        *final_event_dicts,
                         broadcast_event.model_dump(mode="json") if broadcast_event else None,
                     ],
                     "emergency_events": [e.model_dump(mode="json") for e in emergency_events],

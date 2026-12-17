@@ -163,6 +163,41 @@ def card_was_broadcast(card_id: str, *, now: datetime | None = None) -> bool:
     return False
 
 
+def _card_success_state(card_id: str) -> bool:
+    """Whether a scenario card's own resolution allows its broadcast to count.
+
+    A failed public decision still broadcasts an *alternative* report (for
+    example "the auction was cancelled") under the same ``card_id``.  That
+    report is evidence that the card's success event did **not** happen, so it
+    must not satisfy ``requires_broadcast_card`` or trigger
+    ``excludes_broadcast_card``.  Legacy broadcast events that have no scenario
+    main-card row (old data and direct event fixtures) are still accepted.
+    """
+    from ifrontier.infra.sqlite import news as news_db
+
+    try:
+        state = news_db.get_scenario_state(str(card_id))
+    except Exception:
+        return True
+    if state is None:
+        return True
+    if state.get("is_suppressed"):
+        return False
+    outcome = str(state.get("scenario_outcome") or "").upper()
+    if outcome in {"FAILURE", "SUPPRESSED"}:
+        return False
+    return True
+
+
+def card_was_successfully_broadcast(
+    card_id: str, *, now: datetime | None = None
+) -> bool:
+    """True only when the card itself succeeded and its success variant was broadcast."""
+    if not _card_success_state(card_id):
+        return False
+    return card_was_broadcast(card_id, now=now)
+
+
 def get_parent_success_state(parent_card_id: str) -> str:
     """返回 success / pending / failed；失败父节点不能开启任何成功子节点。"""
     from ifrontier.infra.sqlite import news as news_db
@@ -228,6 +263,15 @@ def _failure_text(card: Any) -> Optional[str]:
     return None
 
 
+def failure_text_for_card(card: Any) -> Optional[str]:
+    """Public view of the authored alternative report (``failure_outcome.text``).
+
+    Used by crash recovery to finish a failed decision without re-evaluating
+    its world conditions (the decision was already reached and persisted).
+    """
+    return _failure_text(card)
+
+
 def _evaluate_conditions(
     world: Dict[str, Any], *, now: datetime, parent_card_id: Optional[str]
 ) -> tuple[bool, str]:
@@ -285,14 +329,14 @@ def _evaluate_conditions(
         card_id = world["requires_broadcast_card"]
         if not isinstance(card_id, str) or not card_id.strip():
             raise ScenarioConditionError("invalid requires_broadcast_card")
-        if not card_was_broadcast(card_id.strip(), now=now):
+        if not card_was_successfully_broadcast(card_id.strip(), now=now):
             return False, "REQUIRED_BROADCAST_MISSING"
 
     if "excludes_broadcast_card" in world:
         card_id = world["excludes_broadcast_card"]
         if not isinstance(card_id, str) or not card_id.strip():
             raise ScenarioConditionError("invalid excludes_broadcast_card")
-        if card_was_broadcast(card_id.strip(), now=now):
+        if card_was_successfully_broadcast(card_id.strip(), now=now):
             return False, "EXCLUDED_BROADCAST_PRESENT"
     return True, ""
 
