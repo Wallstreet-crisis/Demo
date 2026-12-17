@@ -31,6 +31,27 @@ def _resolve_now(now: datetime | str | None = None) -> datetime:
     return parse_time_utc(now, name="now")
 
 
+def _event_json_from_stored_row(row: Dict[str, Any]) -> EventEnvelopeJson:
+    """Rebuild the replayable envelope of a previously persisted event row."""
+    try:
+        actor = json.loads(row.get("actor_json") or "{}")
+    except (TypeError, ValueError):
+        actor = None
+    try:
+        payload = json.loads(row.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    return EventEnvelopeJson(
+        event_id=row["event_id"],
+        event_type=str(row.get("event_type") or ""),
+        occurred_at=row["occurred_at"],
+        correlation_id=row.get("correlation_id"),
+        causation_id=row.get("causation_id"),
+        actor=actor if isinstance(actor, dict) else None,
+        payload=payload if isinstance(payload, dict) else {},
+    )
+
+
 class NewsService:
     _REPEATABLE_DELIVERY_REASONS = {
         "PURCHASED",
@@ -568,7 +589,60 @@ class NewsService:
         correlation_id: UUID | None = None,
         now: datetime | str | None = None,
     ) -> tuple[int, EventEnvelopeJson]:
+        """Broadcast a variant once per stable ``correlation_id``.
+
+        A retry carrying the same correlation id as an already persisted
+        ``news.broadcasted`` event returns that first event and its recorded
+        ``delivered_count`` without adding deliveries, another event, or
+        moving the public feed time.  A different correlation id is a
+        legitimate replay of the broadcast.  Calls without a correlation id
+        keep the historical behaviour: each call generates a fresh
+        correlation id and therefore broadcasts again (deliveries still
+        follow the per-recipient ``BROADCAST`` non-repeatable rule).
+
+        Use :meth:`broadcast_variant_once` when the caller must also know
+        whether this call was a no-op replay (for example to skip a
+        WebSocket re-publish and bot reaction).
+        """
+        delivered, event_json, _replayed = self.broadcast_variant_once(
+            variant_id=variant_id,
+            channel=channel,
+            visibility_level=visibility_level,
+            actor_id=actor_id,
+            limit_users=limit_users,
+            correlation_id=correlation_id,
+            now=now,
+        )
+        return delivered, event_json
+
+    def broadcast_variant_once(
+        self,
+        *,
+        variant_id: str,
+        channel: str,
+        visibility_level: str,
+        actor_id: str,
+        limit_users: int = 5000,
+        correlation_id: UUID | None = None,
+        now: datetime | str | None = None,
+    ) -> tuple[int, EventEnvelopeJson, bool]:
+        """Like :meth:`broadcast_variant`, also returning ``replayed``.
+
+        ``replayed`` is True only when a prior ``news.broadcasted`` event with
+        the same correlation id was found and the whole broadcast was skipped.
+        """
         now = _resolve_now(now)
+        if correlation_id is not None:
+            existing = news_db.find_broadcast_event_by_correlation(str(correlation_id))
+            if existing is not None:
+                event_json = _event_json_from_stored_row(existing)
+                recorded = (event_json.payload or {}).get("delivered_count")
+                try:
+                    delivered_count = int(recorded or 0)
+                except (TypeError, ValueError):
+                    delivered_count = 0
+                return delivered_count, event_json, True
+
         broadcast_id = str(uuid4())
         corr = correlation_id or uuid4()
         users = news_db.list_all_users(limit=int(limit_users))
@@ -607,7 +681,7 @@ class NewsService:
         )
         event_json = EventEnvelopeJson.from_envelope(envelope)
         self._event_store.append(event_json)
-        return count, event_json
+        return count, event_json, False
 
     def list_inbox(self, *, player_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         return news_db.list_inbox(user_id=player_id, limit=int(limit))

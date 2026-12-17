@@ -392,6 +392,36 @@ def list_news(limit: int = 50, offset: int = 0) -> List[NewsRecord]:
     return [NewsRecord.from_row(r) for r in rows]
 
 
+BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
+
+
+def find_broadcast_event_by_correlation(correlation_id: str) -> Optional[Dict[str, Any]]:
+    """Return the first persisted ``news.broadcasted`` event for one correlation.
+
+    ``NewsService.broadcast_variant`` uses this to make a stable correlation
+    id idempotent: retrying it must not add deliveries, another broadcast
+    event or move the public feed timestamp.  The lookup matches either event
+    type spelling used by older writers and degrades to ``None`` when the
+    event store table has not been initialised yet.
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT event_id, event_type, occurred_at, correlation_id,
+                   causation_id, actor_json, payload_json
+            FROM events
+            WHERE correlation_id = ? AND event_type IN (?, ?)
+            ORDER BY occurred_at ASC, event_id ASC
+            LIMIT 1
+            """,
+            (str(correlation_id), *BROADCAST_EVENT_TYPES),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row is not None else None
+
+
 def claim_scenario_card(card_id: str) -> bool:
     conn = get_connection()
     now = datetime.now(timezone.utc).isoformat()
@@ -938,4 +968,3 @@ def list_deliveries_by_user(user_id: str, limit: int = 50) -> List[Dict[str, Any
         d["text"] = r["text"] if r["text"] else ""
         result.append(d)
     return result
-
