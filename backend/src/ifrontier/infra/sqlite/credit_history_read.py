@@ -100,7 +100,15 @@ def logical_event_type(raw: Any) -> str:
     if not text:
         return ""
     if text.startswith("EventType."):
-        return text[len("EventType.") :].lower().replace("_", ".")
+        # Enum names are stored as ``EventType.CONTRACT_RULE_EXECUTED`` while
+        # their values are ``contract.rule_executed``: only the first segment
+        # separator becomes a dot; later underscores belong to the event name.
+        # The old ``replace("_", ".")`` turned multi-word contract events into
+        # ``contract.rule.executed`` and silently dropped them from replay.
+        name = text[len("EventType.") :].upper()
+        if name.startswith("CONTRACT_"):
+            return "contract." + name[len("CONTRACT_") :].lower()
+        return name.lower().replace("_", ".")
     return text.lower() if "." in text else text
 
 
