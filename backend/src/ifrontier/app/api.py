@@ -15,7 +15,7 @@ from ifrontier.core.logger import get_logger
 _log = get_logger(__name__)
 
 from fastapi.concurrency import run_in_threadpool
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, RootModel
 
 from ifrontier.app.ws import hub
@@ -2514,7 +2514,7 @@ class ContractRuleEventsResponse(BaseModel):
 
 
 @router.get("/contracts/{contract_id}/rule_events")
-async def contract_rule_events(contract_id: str, limit: int = 200) -> ContractRuleEventsResponse:
+async def contract_rule_events(contract_id: str, request: Request, limit: int = 200) -> ContractRuleEventsResponse:
     try:
         events = _event_store.list_by_contract_id_and_type(
             contract_id=str(contract_id),
@@ -2524,13 +2524,26 @@ async def contract_rule_events(contract_id: str, limit: int = 200) -> ContractRu
     except Exception:
         return ContractRuleEventsResponse(items=[])
 
+    # Resolve the observer from the authenticated session token.  In strict
+    # auth mode the middleware has already verified the token and the contract
+    # parties; in compatibility mode without a token we still redact private
+    # account readings (observer=None withholds every private account value).
+    from ifrontier.services.auth import token_from_headers, verify_token
+    from ifrontier.services.explanations.access import redact_rule_executed_payload
+    from ifrontier.infra.sqlite.db import room_id_var
+
+    token = token_from_headers(dict(request.headers))
+    observer = verify_token(token, room_id_var.get()) if token else None
+
     return ContractRuleEventsResponse(
         items=[
             ContractRuleEventItem(
                 event_id=e.event_id,
                 occurred_at=e.occurred_at,
                 actor=e.actor,
-                payload=e.payload,
+                payload=redact_rule_executed_payload(
+                    e.payload, observer, contract_id=str(contract_id)
+                ),
             )
             for e in events
         ]
