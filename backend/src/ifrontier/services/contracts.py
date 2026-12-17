@@ -301,6 +301,31 @@ class ContractService:
             return
         assert_terms_debits_authorized(terms, contract.signed_parties)
 
+    @classmethod
+    def _validate_attestation_terms(cls, terms: Any, *, contract_id: str) -> Any:
+        """Validate restricted attestation references in contract terms.
+
+        The P3 prototype allows a rule condition to compare a declared,
+        digest-matched attestation result with a status string.  This check is
+        called before activation and before any rule executes; it rejects
+        malformed/duplicate bindings, unbound references, arithmetic/amount use
+        and over-budget conditions with a ``ValueError`` (no side effects).
+        Legacy terms without bindings or ``attestation:`` references return an
+        empty spec without importing or reading anything from attestation
+        modules.  Bindings are covered by the existing terms digest, so no new
+        event type or event field is introduced.
+        """
+
+        from ifrontier.services import attestation_contract_refs as attestation_refs
+
+        return attestation_refs.validate_contract_terms(
+            terms,
+            contract_id=contract_id,
+            normalize_condition=lambda expr: cls._normalize_condition_expr(
+                expr, contract_id=contract_id
+            ),
+        )
+
     @staticmethod
     def _normalize_var_in_expr(v: Any, *, contract_id: str) -> Any:
         if not isinstance(v, str):
@@ -1015,6 +1040,17 @@ class ContractService:
         # even if the clause was stored via update_contract_terms/AMEND or
         # predates this authorization rule.
         self._assert_contract_debit_authorized(contract)
+        # Restricted attestation references (if any) must be well-formed before
+        # activation.  Contracts without them are unaffected; malformed bindings,
+        # duplicate digests or unbound/illegal references raise before the
+        # status change and event below.
+        try:
+            activation_terms: Any = (
+                json.loads(contract.terms_json) if contract.terms_json else {}
+            )
+        except (TypeError, json.JSONDecodeError):
+            activation_terms = {}
+        self._validate_attestation_terms(activation_terms, contract_id=contract_id)
 
         sqlite_update_contract_status(contract_id, "ACTIVE", now=now, activated_at=now)
 
@@ -1188,6 +1224,14 @@ class ContractService:
             # unsigned payer is rejected with zero side effects and is not
             # marked DEFAULTED.
             self._assert_contract_debit_authorized(contract, terms=terms)
+            # Validate the restricted attestation surface before any rule runs.
+            # Any malformed binding, duplicate digest, unbound reference,
+            # arithmetic/quantity use or over-budget condition raises here, so
+            # the transaction (ledger, rights, events, rule state) rolls back
+            # with no payment or status change.  Legacy terms are a no-op.
+            attestation_spec = self._validate_attestation_terms(
+                terms, contract_id=contract_id
+            )
 
             rules_raw = terms.get("rules")
             if rules_raw is None:
@@ -1267,7 +1311,18 @@ class ContractService:
                 condition = rule.get("condition", True)
                 condition_norm = self._normalize_condition_expr(condition, contract_id=contract_id)
                 cond_trace: Dict[str, Any] = {}
-                cond_ok = bool(eval_condition(condition_norm, trace=cond_trace))
+                # Fresh per-condition read context (budget is per condition).
+                # None for legacy contracts so their evaluation path is unchanged.
+                attestation_ctx = (
+                    attestation_spec.new_context(contract_id=contract_id, as_of=now)
+                    if attestation_spec.has_attestation
+                    else None
+                )
+                cond_ok = bool(
+                    eval_condition(
+                        condition_norm, trace=cond_trace, attestation=attestation_ctx
+                    )
+                )
                 condition_evidence: Dict[str, Any] = {"result": bool(cond_ok), **cond_trace}
                 if not cond_ok:
                     if not scheduled_actor:

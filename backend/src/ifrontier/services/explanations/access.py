@@ -20,6 +20,9 @@ does not become a side channel for the withheld values:
   ``ratio``, the original reason code/label and (when it was derived from a
   withheld read) ``required``;
 * ``shortfall_by_from`` amounts are ``None`` for withheld payers;
+* a restricted ``attestation:<digest>`` condition read only exposes its
+  status string (never a claim, case, material or working paper) to readers
+  of the contract; non-readers keep ``insufficient_permission``;
 * old events without evidence stay on the explicit ``unknown`` path - missing
   evidence is never turned into a fabricated redaction or value.
 """
@@ -44,6 +47,7 @@ _REDACTED_REASON_LABEL = "权限不足，未披露可用量原因"
 _PUBLIC_REF_PREFIXES = ("price:",)
 _CONTRACT_STATUS_PREFIX = "contract.status:"
 _CONTRACT_RUNS_PREFIX = "contract.runs:"
+_ATTESTATION_REF_PREFIX = "attestation:"
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +186,12 @@ def _ref_parts(ref: Any) -> Tuple[str, Optional[str], Optional[str]]:
             return "contract.runs", None, None
         cid, rule_id = rest.split(":", 1)
         return "contract.runs", cid, rule_id
+    if text.startswith(_ATTESTATION_REF_PREFIX):
+        # Restricted attestation result status (design 18 E01 §5): the value
+        # recorded in condition evidence is only ACCEPTED / NOT_* — a status
+        # for the contract's own declared binding, never the statement itself.
+        rest = text[len(_ATTESTATION_REF_PREFIX) :]
+        return "attestation", rest, None
     if _PUBLIC_REF_PREFIXES and any(text.startswith(prefix) for prefix in _PUBLIC_REF_PREFIXES):
         return "public", text, None
     return "unknown", None, None
@@ -317,6 +327,12 @@ class EvidenceAccess:
             allowed = self.account_authorized(first)
         elif kind in {"contract.status", "contract.runs"}:
             allowed = self.contract_authorized(first) if first else False
+        elif kind == "attestation":
+            # Contract parties (readers of this contract) may see the condition
+            # status and comparison; everyone else keeps the existing
+            # insufficient_permission redaction.  No working-paper or claim
+            # lookup happens here.
+            allowed = self.contract_authorized(self.contract_id) if self.contract_id else False
         elif kind == "public":
             allowed = True
         else:

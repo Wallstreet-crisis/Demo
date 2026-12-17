@@ -42,6 +42,15 @@ def resolve_var(var: str, trace: Dict[str, Any] | None = None) -> float:
     if not isinstance(var, str) or ":" not in var:
         raise ValueError("invalid var")
 
+    # Restricted attestation result references are read-only *strings* and are
+    # handled only as direct ==/!= operands in eval_condition.  Any other use
+    # (arithmetic, quantity, ordering, ...) must fail closed, never become 0.
+    if var.startswith("attestation:"):
+        raise ValueError(
+            "attestation references are read-only strings; use them only as direct "
+            "==/!= operands in a rule condition"
+        )
+
     # 特判 contract.* 变量（使用点号命名空间）：
     # - contract.status:<contract_id>
     # - contract.runs:<contract_id>:<rule_id>
@@ -115,7 +124,53 @@ def resolve_var(var: str, trace: Dict[str, Any] | None = None) -> float:
     raise ValueError("invalid var")
 
 
-def eval_condition(expr: Any, trace: Dict[str, Any] | None = None) -> bool:
+def _attestation_ref_of_operand(operand: Any) -> str | None:
+    """Return ``attestation:<digest>`` if the operand is such a variable.
+
+    Mirrors ``attestation_contract_refs.attestation_ref_of_operand`` without
+    importing the attestation modules: legacy conditions keep their old import
+    footprint and evaluation path.
+    """
+
+    if not isinstance(operand, dict):
+        return None
+    if "var" in operand:
+        raw = operand.get("var")
+        if isinstance(raw, str) and raw.startswith("attestation:"):
+            return raw
+        return None
+    if operand.get("op") == "var":
+        args = operand.get("args")
+        raw_text: str | None = None
+        if isinstance(args, str):
+            raw_text = args
+        elif isinstance(args, list) and len(args) == 1 and isinstance(args[0], str):
+            raw_text = args[0]
+        elif isinstance(args, dict) and isinstance(args.get("var"), str):
+            raw_text = args["var"]
+        if raw_text is not None and raw_text.startswith("attestation:"):
+            return raw_text
+    return None
+
+
+def _contains_attestation_ref(node: Any) -> bool:
+    """Whether an operand/expression nests an attestation reference anywhere."""
+
+    if _attestation_ref_of_operand(node) is not None:
+        return True
+    if isinstance(node, dict):
+        return any(_contains_attestation_ref(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_contains_attestation_ref(item) for item in node)
+    return False
+
+
+def eval_condition(
+    expr: Any,
+    trace: Dict[str, Any] | None = None,
+    *,
+    attestation: Any = None,
+) -> bool:
     """Evaluate a JSON condition expression.
 
     Grammar (subset):
@@ -127,6 +182,14 @@ def eval_condition(expr: Any, trace: Dict[str, Any] | None = None) -> bool:
     Value:
     - {"var": "cash:user:alice"} or {"var": "pos:user:alice:BLUEGOLD"}
     - number
+
+    Restricted extension (design 18 E01 §5): a read-only string variable
+    ``{"var": "attestation:<binding_digest>"}`` may appear only as a direct
+    operand of ``==`` / ``!=``, compared with a string constant or another
+    attestation variable.  ``attestation`` must be an
+    ``AttestationEvaluationContext`` supplied by the contract rule runner; it
+    resolves declared bindings read-only as of the execution's economic time.
+    Any arithmetic/ordering/amount use raises ``ValueError`` (fail closed).
     """
 
     if isinstance(expr, bool):
@@ -141,15 +204,70 @@ def eval_condition(expr: Any, trace: Dict[str, Any] | None = None) -> bool:
         args = expr.get("args")
         if not isinstance(args, list) or not args:
             raise ValueError("invalid args")
-        vals = [eval_condition(a, trace) for a in args]
+        vals = [eval_condition(a, trace, attestation=attestation) for a in args]
         return all(vals) if op == "and" else any(vals)
 
     if op == "not":
-        return not eval_condition(expr.get("arg"), trace)
+        return not eval_condition(expr.get("arg"), trace, attestation=attestation)
 
     if op in {"==", "!=", ">", ">=", "<", "<="}:
         left_raw = expr.get("left")
         right_raw = expr.get("right")
+
+        # Restricted attestation result comparison: string equality only, with
+        # a string constant or another attestation variable as the other side.
+        left_att = _attestation_ref_of_operand(left_raw)
+        right_att = _attestation_ref_of_operand(right_raw)
+        if left_att is not None or right_att is not None:
+            if op not in {"==", "!="}:
+                raise ValueError(
+                    "attestation references only support == or != comparisons"
+                )
+            if attestation is None:
+                raise ValueError(
+                    "attestation reference requires the contract execution context"
+                )
+            from ifrontier.services import attestation_contract_refs as attestation_refs
+
+            if left_att is not None:
+                left_val = attestation_refs.evaluate_ref(left_att, attestation)
+                _trace_read(trace, left_att, left_val)
+            else:
+                if not isinstance(left_raw, str):
+                    raise ValueError(
+                        "attestation comparisons only allow a string constant or "
+                        "another attestation variable on the other side"
+                    )
+                left_val = left_raw
+            if right_att is not None:
+                right_val = attestation_refs.evaluate_ref(right_att, attestation)
+                _trace_read(trace, right_att, right_val)
+            else:
+                if not isinstance(right_raw, str):
+                    raise ValueError(
+                        "attestation comparisons only allow a string constant or "
+                        "another attestation variable on the other side"
+                    )
+                right_val = right_raw
+            # Status strings are plain strings; only ==/!= can reach here.
+            result = left_val == right_val if op == "==" else left_val != right_val
+            if trace is not None:
+                trace.setdefault("comparisons", []).append(
+                    {
+                        "op": op,
+                        "left": left_raw,
+                        "right": right_raw,
+                        "left_value": left_val,
+                        "right_value": right_val,
+                        "result": bool(result),
+                    }
+                )
+            return bool(result)
+        if _contains_attestation_ref(left_raw) or _contains_attestation_ref(right_raw):
+            raise ValueError(
+                "attestation references are only allowed as direct ==/!= operands; "
+                "arithmetic, ordering and computed operands are not allowed"
+            )
 
         # 特判字符串比较（例如 contract.status）
         if isinstance(left_raw, dict) and "var" in left_raw and str(left_raw["var"]).startswith("contract.status:"):
