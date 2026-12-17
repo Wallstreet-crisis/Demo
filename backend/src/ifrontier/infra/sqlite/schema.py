@@ -55,6 +55,16 @@ def init_schema() -> None:
             FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
         );
 
+        -- Read-only explanation paths look up ledger rows by settlement/event
+        -- id (WHERE event_id = ?) and by account (WHERE account_id = ?).
+        -- Additive, idempotent indexes only: no table data, history or
+        -- permissions are changed; old rooms get them on the next
+        -- init_schema() call.
+        CREATE INDEX IF NOT EXISTS idx_ledger_entries_event_id
+            ON ledger_entries(event_id);
+        CREATE INDEX IF NOT EXISTS idx_ledger_entries_account_id
+            ON ledger_entries(account_id);
+
         CREATE TABLE IF NOT EXISTS game_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL

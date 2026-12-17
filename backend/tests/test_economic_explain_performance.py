@@ -15,9 +15,14 @@ The full benchmark lives in ``backend/tools/bench_economic_explain.py``
 * every read is SELECT-only: a deep logical fingerprint of the room is
   identical before/after all calls (including ``total_changes`` and
   ``PRAGMA data_version``);
-* the documented full-scan paths actually exist at 1k (events scan,
-  right_events scan, unindexed ledger scan) and the wall-clock upper bounds
-  are generous enough for a normal CI machine.
+* the expected scan profile exists at 1k: events / right_events / contracts
+  are still full scans, while ``_ledger_entries_for_event`` and
+  ``_ledger_entries_for_account`` use the new ledger indexes (no
+  ``ledger_entries`` full scan); ``init_schema`` idempotently adds those
+  indexes to an older room without touching data;
+* flows keep their first-appearance / ledger-order semantics after replacing
+  the O(flows x entries) sort;
+* the wall-clock upper bounds are generous enough for a normal CI machine.
 
 No model, no network, no real ``backend/data`` or player room is touched.
 """
@@ -41,6 +46,8 @@ for _path in (SRC, TOOLS):
         sys.path.insert(0, str(_path))
 
 import bench_economic_explain as bench  # noqa: E402
+from ifrontier.infra.sqlite.db import get_connection  # noqa: E402
+from ifrontier.infra.sqlite.schema import init_schema  # noqa: E402
 from ifrontier.services.economic_explain import (  # noqa: E402
     compare_account_paths,
     explain_account_period,
@@ -66,6 +73,33 @@ def _median_call(fn, repeats: int = 3):
 
 def _room(base: Path, prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:10]}"
+
+
+def _assert_flow_order(period: dict) -> None:
+    """Flows stay ordered by first appearance in the already-sorted entries.
+
+    The previous implementation sorted flows by ``min(order_key(entry))`` over
+    every included entry; because ``entries`` is ordered by the same
+    ``order_key``, that key is exactly the first-appearance order.  Replacing
+    the O(F x N) rescan must keep this contract (including same-event multi-leg
+    grouping and per-flow entry order).
+    """
+
+    first_seen: list[str] = []
+    seen: set[str] = set()
+    for entry in period["entries"]:
+        event_id = entry["event_id"]
+        if event_id not in seen:
+            seen.add(event_id)
+            first_seen.append(event_id)
+    assert [flow["event_id"] for flow in period["flows"]] == first_seen
+    for flow in period["flows"]:
+        matching = [entry for entry in period["entries"] if entry["event_id"] == flow["event_id"]]
+        assert flow["entry_ids"] == [entry["entry_id"] for entry in matching]
+        assert flow["entry_count"] == len(matching)
+        assert flow["delta_cash"] == pytest.approx(
+            sum(entry["delta"] for entry in matching if entry["asset_type"] == "CASH")
+        )
 
 
 def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
@@ -190,6 +224,7 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert len(full["rights"]["events"]) == 4
         assert full["claims"]["can_claim_cash_delta"] is True
         assert full["claims"]["can_claim_still_owed"] is False
+        _assert_flow_order(full)
 
         win = explain_account_period(
             payer, observer=observer, from_at=m["window_from"], to_at=m["window_to"]
@@ -202,6 +237,7 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert win["reconciliation"]["closing_from_current_snapshot"] is False
         assert win["coverage"]["degraded"] is True
         assert "closing_balance_at_cutoff_unknown" in win["coverage"]["missing"]
+        _assert_flow_order(win)
 
         # Another observer cannot read this account's period (generic denial).
         denied_period = explain_account_period(payer, observer="user:mallory")
@@ -262,7 +298,8 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         after = bench.read_only_state(base, room, deep=True)
         assert after == before, "reads must not change any row, cash, right or game_meta"
 
-        # --- 9. documented full-scan paths at 1k ---------------------------
+        # --- 9. scan profile at 1k: events/contracts/right_events full ------
+        #         scans remain; ledger lookups must use the new indexes.
         stats_load = bench.run_stats(base, room, bench._load_all_events, table_counts=info["table_counts"])
         assert stats_load["rows_fetched"] == info["event_count"] + 1  # +1 for _table_exists
         assert stats_load["rows_examined_est"] == info["event_count"] + 1
@@ -282,8 +319,18 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
             table_counts=info["table_counts"],
         )
         assert stats_ledger["rows_fetched"] == 5  # 1 for _table_exists + 4 ledger rows
-        assert stats_ledger["rows_examined_est"] == info["ledger_count"] + 1
-        assert stats_ledger["full_scan_tables"]["ledger_entries"]["scans"] == 1
+        assert stats_ledger["full_scan_tables"] == {}
+        assert stats_ledger["rows_examined_est"] == stats_ledger["rows_fetched"]
+
+        stats_ledger_account = bench.run_stats(
+            base,
+            room,
+            lambda: bench._ledger_entries_for_account(payer),
+            table_counts=info["table_counts"],
+        )
+        assert stats_ledger_account["rows_fetched"] == m["expected_entries_full"] + 1 == 7
+        assert stats_ledger_account["full_scan_tables"] == {}
+        assert stats_ledger_account["rows_examined_est"] == stats_ledger_account["rows_fetched"]
 
         stats_exec = bench.run_stats(
             base,
@@ -291,7 +338,9 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
             lambda: explain_contract_execution(cid, observer=observer, rule_id="r1"),
             table_counts=info["table_counts"],
         )
-        assert "ledger_entries" in stats_exec["full_scan_tables"]
+        assert "ledger_entries" not in stats_exec["full_scan_tables"]
+        assert stats_exec["full_scan_tables"] == {}
+        assert stats_exec["rows_examined_est"] == stats_exec["rows_fetched"]
         assert stats_exec["sql_selects"] >= 8
         assert stats_exec["unproxied_selects"] == 0
         assert stats_exec["memory_mode"] == "rss"
@@ -306,8 +355,11 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert "events" in stats_period["full_scan_tables"]
         assert "contracts" in stats_period["full_scan_tables"]
         assert "right_events" in stats_period["full_scan_tables"]
-        assert "ledger_entries" in stats_period["full_scan_tables"]
-        assert stats_period["rows_examined_est"] > stats_period["rows_fetched"]
+        assert "ledger_entries" not in stats_period["full_scan_tables"]
+        # Before the ledger indexes this was 4,818 at 1k (5 ledger full scans,
+        # 626 rows each).  With indexes it must stay below one extra ledger
+        # table's worth of examined rows over the fetched rows.
+        assert stats_period["rows_examined_est"] < stats_period["rows_fetched"] + info["ledger_count"]
 
         # The instrumented runs themselves are read-only.
         assert bench.read_only_state(base, room, deep=True) == before
@@ -360,6 +412,7 @@ def test_hub_account_period_flow_path_is_read_only(tmp_path):
         assert period["status"] == "ok"
         assert len(period["entries"]) == 160
         assert len(period["flows"]) == 80
+        _assert_flow_order(period)
         assert len(period["rights"]["by_credential"]) == 80
         assert period["reconciliation"]["cash_closing"] == pytest.approx(3000.0)
         assert period["reconciliation"]["cash_opening_implied"] == pytest.approx(
@@ -368,3 +421,31 @@ def test_hub_account_period_flow_path_is_read_only(tmp_path):
         assert period["reconciliation"]["cash_identity_holds"] is True
         assert period["obligations"]["pending_rules"] == []
         assert bench.read_only_state(base, room, deep=True) == before
+
+
+def test_ledger_indexes_are_created_idempotently_on_existing_db(tmp_path):
+    """Existing rooms get the two ledger indexes via a data-preserving init."""
+
+    base = tmp_path / "rooms"
+    room = _room(base, "perf-index")
+    with bench.isolated_env(base, room, bench.REFERENCE_NOW):
+        bench.build_benchmark_room(base, room, 1000)
+        conn = get_connection()
+
+        def _index_names() -> set[str]:
+            return {str(row["name"]) for row in conn.execute("PRAGMA index_list(ledger_entries)")}
+
+        expected = {"idx_ledger_entries_event_id", "idx_ledger_entries_account_id"}
+        assert expected <= _index_names()
+
+        # Simulate an older room created before these indexes existed.
+        conn.execute("DROP INDEX IF EXISTS idx_ledger_entries_event_id")
+        conn.execute("DROP INDEX IF EXISTS idx_ledger_entries_account_id")
+        conn.commit()
+        assert not (expected & _index_names())
+
+        before = bench.fingerprint_room(base, room, deep=True)
+        init_schema()  # must only (re)create schema objects, not rewrite history
+        after = bench.fingerprint_room(base, room, deep=True)
+        assert expected <= _index_names()
+        assert after == before, "re-running init_schema must not change rows, balances or rights"

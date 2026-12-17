@@ -308,9 +308,16 @@ def explain_account_period(
 
     # Flows grouped by settlement/event id, maintaining ledger/commit order.
     flows_map: Dict[str, Dict[str, Any]] = {}
+    # Earliest order key per event_id.  ``included`` is already sorted by
+    # ``order_key``, so the first time an event appears is its minimum; we
+    # still track the minimum explicitly so the final ordering is exactly the
+    # previous ``min(order_key(entry) for entry in included if ...)`` key
+    # without rescanning ``included`` for every flow (O(N + F log F)).
+    first_order: Dict[str, Tuple[datetime, int]] = {}
     for entry in included:
         key = str(entry.get("event_id") or "")
         flow = flows_map.get(key)
+        entry_order = order_key(entry)
         if flow is None:
             flow = {
                 "event_id": key,
@@ -323,6 +330,9 @@ def explain_account_period(
                 "_last_order": entry.get("ledger_order"),
             }
             flows_map[key] = flow
+            first_order[key] = entry_order
+        elif entry_order < first_order[key]:
+            first_order[key] = entry_order
         flow["delta_cash"] += float(entry["delta"]) if entry["asset_type"] == "CASH" else 0.0
         asset_key = entry["asset_type"] if entry["asset_type"] == "CASH" else f"{entry['asset_type']}:{entry['symbol']}"
         flow["delta_by_asset"][asset_key] = flow["delta_by_asset"].get(asset_key, 0.0) + float(entry["delta"])
@@ -347,16 +357,12 @@ def explain_account_period(
                 "balance_after_cash": balance_after,
             }
         )
+    # Stable order: each flow sits at its earliest entry's order_key, exactly
+    # as before, but from the precomputed map rather than an O(F x N) rescan.
     flows.sort(
-        key=lambda flow: (
-            min(
-                (
-                    order_key(entry)
-                    for entry in included
-                    if entry["entry_id"] in set(flow["entry_ids"])
-                ),
-                default=(datetime.min.replace(tzinfo=timezone.utc), 0),
-            ),
+        key=lambda flow: first_order.get(
+            flow["event_id"],
+            (datetime.min.replace(tzinfo=timezone.utc), 0),
         )
     )
 
