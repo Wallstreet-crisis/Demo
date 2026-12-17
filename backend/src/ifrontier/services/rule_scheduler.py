@@ -19,6 +19,7 @@ class ContractRuleScheduler:
         self,
         *,
         contract_service: ContractService,
+        attestation_service: Any | None = None,
         tick_interval_seconds: float = 1.0,
         batch_size: int = 50,
         max_concurrency: int = 5,
@@ -27,6 +28,14 @@ class ContractRuleScheduler:
         bypass_human_gate: bool = False,
     ) -> None:
         self._contract_service = contract_service
+        # When wired by a room engine, this scheduler is the single economic
+        # cycle driver for the room: at each cycle it first commits due
+        # attestation work (periodic reports, challenges/reviews, deferred
+        # rulings and settlements) and only then selects and executes contract
+        # rule batches.  Contracts therefore evaluate against the versions
+        # committed in that same cycle, never against whichever of two
+        # independent background tasks happened to wake first.
+        self._attestation_service = attestation_service
         self._tick_interval_seconds = float(tick_interval_seconds)
         self._batch_size = int(batch_size)
         self._max_concurrency = int(max_concurrency)
@@ -38,10 +47,15 @@ class ContractRuleScheduler:
         self._task: Optional[asyncio.Task[None]] = None
         self._bypass_human_gate = bool(bypass_human_gate)
         self.last_tick_stats: dict[str, Any] = {}
+        self.last_attestation_stats: dict[str, Any] = {}
 
     def start(self) -> None:
-        if self._task is not None:
+        if self._task is not None and not self._task.done():
             return
+        # A scheduler that was stopped may be started again (for example a
+        # room reactivated without rebuilding its engine).  Each run owns a
+        # fresh stop event; a running start() is idempotent.
+        self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
@@ -73,17 +87,81 @@ class ContractRuleScheduler:
                     except asyncio.TimeoutError:
                         pass
                     continue
+            attestation_result = await self._run_attestation_cycle()
             try:
                 contract_ids = await asyncio.to_thread(self._fetch_active_contracts_with_rules, limit=self._batch_size)
             except Exception:
                 contract_ids = []
 
-            await self._run_batch(contract_ids, sem)
+            if attestation_result is not None and not attestation_result.get("ok"):
+                # Do not execute contracts while the attestation cycle failed
+                # before committing: a rule that reads a due statement or
+                # review result must not pay (or default) on a half-observed
+                # state.  The next cycle retries the idempotent attestation
+                # tick before running any contract batch.
+                self.last_tick_stats = {
+                    "candidates": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "duration_seconds": 0.0,
+                    "skipped_contracts": True,
+                    "attestation": attestation_result,
+                }
+            else:
+                stats = await self._run_batch(contract_ids, sem)
+                if attestation_result is not None:
+                    stats["attestation"] = attestation_result
 
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self._tick_interval_seconds)
             except asyncio.TimeoutError:
                 pass
+
+    async def _run_attestation_cycle(self) -> dict[str, Any] | None:
+        """Commit due attestation work before this cycle's contract batch.
+
+        The call runs in a worker thread so one room's large batch of due
+        periodic cases cannot block the event loop that serves other rooms.
+        It uses the room economic clock (``now=None``); no wall clock or
+        caller supplied instant is introduced here.  A failure is recorded and
+        causes the contract batch for this cycle to be skipped; the next cycle
+        retries the same idempotent tick.
+        """
+        if self._attestation_service is None:
+            return None
+        started = time.monotonic()
+        try:
+            report = await asyncio.to_thread(self._attestation_service.tick, now=None)
+        except Exception as exc:  # noqa: BLE001 - one room must not kill its loop
+            _log.warning("attestation tick failed before contract batch: %s: %s", type(exc).__name__, exc)
+            self.last_attestation_stats = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "duration_seconds": time.monotonic() - started,
+            }
+            return dict(self.last_attestation_stats)
+        if isinstance(report, dict):
+            self.last_attestation_stats = {
+                "ok": True,
+                "duration_seconds": time.monotonic() - started,
+                "now": report.get("now"),
+                "reports_issued": len(report.get("reports_issued") or []),
+                "exception_reports": len(report.get("exception_reports") or []),
+                "missing_reports": len(report.get("missing_reports") or []),
+                "no_objection_passes": len(report.get("no_objection_passes") or []),
+                "challenges_reviewed": len(report.get("challenges_reviewed") or []),
+                "challenges_finalized": len(report.get("challenges_finalized") or []),
+                "cases_closed": len(report.get("cases_closed") or []),
+                "adapter_calls": report.get("adapter_calls", 0),
+                "errors": len(report.get("errors") or []),
+            }
+        else:
+            self.last_attestation_stats = {
+                "ok": True,
+                "duration_seconds": time.monotonic() - started,
+                "now": None,
+            }
+        return dict(self.last_attestation_stats)
 
     async def _run_batch(
         self, contract_ids: List[str], sem: asyncio.Semaphore
