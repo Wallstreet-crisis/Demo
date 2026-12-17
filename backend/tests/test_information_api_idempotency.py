@@ -21,8 +21,6 @@ from information_api_support import (
     BASE_CASH,
     BOND_FUNDING,
     C,
-    C_BOND,
-    C_OPERATING,
     CERT_FEE,
     CHALLENGE_DEPOSIT,
     D0,
@@ -30,14 +28,12 @@ from information_api_support import (
     D40,
     JIA,
     MALLORY,
-    YI,
     count,
     info_env,  # noqa: F401 - pytest fixture
     monitoring_request,
     rows,
     setup_monitoring_case,
     source_grounds,
-    zero_money_request,
 )
 
 GENERIC_NOT_FOUND = "resource not found or not accessible"
@@ -400,6 +396,7 @@ def test_challenge_replay_conflict_and_no_duplicate_deposit(info_env):
     # Client-supplied material_ids / adjudication fields are refused outright.
     for extra in (
         {"material_ids": ["m-1"]},
+        {"item_ids": ["i-1"]},
         {"decision": "OVERTURNED"},
         {"ruling": "OVERTURNED"},
         {"conclusion": "FOUND"},

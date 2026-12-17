@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import json
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Mapping
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -484,7 +484,9 @@ _FORBIDDEN_WRITE_KEYS = frozenset(
     {"ruling", "conclusion", "adjudication", "verdict", "review_result", "tick", "tick_at"}
 )
 _SERVICE_FORBIDDEN_KEYS = frozenset({"bond_account", "operating_account", "adapter_id"})
-_CHALLENGE_FORBIDDEN_KEYS = frozenset({"decision", "material_ids", "reviewer_id"})
+_CHALLENGE_FORBIDDEN_KEYS = frozenset(
+    {"decision", "material_ids", "item_ids", "reviewer_id"}
+)
 
 
 def parse_model(model: type[BaseModel], raw: dict[str, Any]) -> Any:
@@ -622,6 +624,11 @@ class ServiceRegisterRequest(BaseModel):
     request_key: str | None = None
 
 
+class ServiceExitRequest(BaseModel):
+    note: str = ""
+    request_key: str | None = None
+
+
 class AttestationRequestCreate(BaseModel):
     service_id: str
     request: dict[str, Any]
@@ -644,7 +651,6 @@ class ChallengeCreateRequest(BaseModel):
     claim_id: str | None = None
     pack_id: str | None = None
     materials: list[dict[str, Any]] | None = None
-    item_ids: list[str] | None = None
     adapter_signals: dict[str, list[str]] | None = None
     appeal_of: str | None = None
     request_key: str | None = None
@@ -740,6 +746,7 @@ __all__ = [
     "_SERVICE_FORBIDDEN_KEYS",
     "_CHALLENGE_FORBIDDEN_KEYS",
     "ServiceRegisterRequest",
+    "ServiceExitRequest",
     "AttestationRequestCreate",
     "AttestationRespondRequest",
     "AttestationAcceptRequest",

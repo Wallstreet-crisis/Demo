@@ -35,10 +35,9 @@ from ifrontier.app.information_support import (
     EvidencePackSubmitRequest,
     EvidenceReferenceRequest,
     GENERIC_NOT_FOUND,
-    MaterialSubmitRequest,
     ServiceRegisterRequest,
+    ServiceExitRequest,
     _CHALLENGE_FORBIDDEN_KEYS,
-    _FORBIDDEN_WRITE_KEYS,
     _SERVICE_FORBIDDEN_KEYS,
     attestation_ready as _attestation_ready,
     call_read,
@@ -64,6 +63,11 @@ from ifrontier.services.credit_history import CreditHistoryService
 from ifrontier.services.game_time import parse_time_utc
 
 router = APIRouter()
+
+_EXIT_FORBIDDEN_FIELDS = frozenset(
+    {"status", "result", "service_status", "idempotent", "exiting", "terminated"}
+)
+
 
 # ---------------------------------------------------------------------------
 # Attestation services (read-only listing + player agency registration)
@@ -135,6 +139,66 @@ async def register_attestation_service(
         request=request,
         actor=actor,
         endpoint="POST /information/attestation/services",
+        payload=raw,
+        required_schema=("attestation",),
+        fn=_run,
+    )
+
+
+def _exit_response(result: dict[str, Any]) -> dict[str, Any]:
+    profile = result["service"]
+    return {
+        "service": profile,
+        "result": {"service_id": profile["service_id"], "status": profile["status"]},
+        "status": profile["status"],
+        "idempotent": bool(result.get("idempotent")),
+    }
+
+
+@router.post("/information/attestation/services/{service_id}/begin-exit")
+async def begin_service_exit(
+    service_id: str, request: Request, raw: dict[str, Any] = Depends(raw_json_body)
+) -> Any:
+    """Stop a player-run service from accepting new orders (controller only)."""
+    actor = _prepare_write(request, raw, extra_forbidden=_EXIT_FORBIDDEN_FIELDS)
+    req = _parse(ServiceExitRequest, raw)
+
+    def _run(now: Any, _key: str) -> dict[str, Any]:
+        attestation, _evidence = room_services()
+        result = attestation.begin_exit(
+            service_id=service_id, operator_id=actor, note=req.note or "", now=now
+        )
+        return _exit_response(result)
+
+    return run_write(
+        request=request,
+        actor=actor,
+        endpoint=f"POST /information/attestation/services/{service_id}/begin-exit",
+        payload=raw,
+        required_schema=("attestation",),
+        fn=_run,
+    )
+
+
+@router.post("/information/attestation/services/{service_id}/complete-exit")
+async def complete_service_exit(
+    service_id: str, request: Request, raw: dict[str, Any] = Depends(raw_json_body)
+) -> Any:
+    """Terminate a player-run service (controller only; repeat calls are idempotent)."""
+    actor = _prepare_write(request, raw, extra_forbidden=_EXIT_FORBIDDEN_FIELDS)
+    req = _parse(ServiceExitRequest, raw)
+
+    def _run(now: Any, _key: str) -> dict[str, Any]:
+        attestation, _evidence = room_services()
+        result = attestation.complete_exit(
+            service_id=service_id, operator_id=actor, note=req.note or "", now=now
+        )
+        return _exit_response(result)
+
+    return run_write(
+        request=request,
+        actor=actor,
+        endpoint=f"POST /information/attestation/services/{service_id}/complete-exit",
         payload=raw,
         required_schema=("attestation",),
         fn=_run,
@@ -343,76 +407,6 @@ async def get_attestation_challenge(challenge_id: str, request: Request) -> dict
     return {"challenge": challenge}
 
 
-@router.get("/information/attestation/cases/{case_id}/materials")
-async def list_case_materials(
-    case_id: str, request: Request, include_content: bool = False
-) -> dict[str, Any]:
-    """List working papers the token observer may read (metadata by default).
-
-    The service enforces case-reader and per-material visibility: a non-reader
-    gets the same generic 404 as a missing case, and reviewer-only/private/
-    revoked working papers never appear for an unauthorised observer.
-    """
-    actor = _prepare_read(request)
-    if not _attestation_ready():
-        raise HTTPException(status_code=404, detail=GENERIC_NOT_FOUND)
-    attestation, _evidence = room_services()
-    materials = call_read(
-        lambda: attestation.list_materials(actor, case_id, include_content=include_content)
-    )
-    return {"items": materials}
-
-
-@router.get("/information/attestation/materials/{material_id}")
-async def get_attestation_material(material_id: str, request: Request) -> dict[str, Any]:
-    """Read one working paper the token observer is authorised to see."""
-    actor = _prepare_read(request)
-    if not _attestation_ready():
-        raise HTTPException(status_code=404, detail=GENERIC_NOT_FOUND)
-    attestation, _evidence = room_services()
-    material = call_read(lambda: attestation.get_material(actor, material_id))
-    return {"material": material}
-
-
-@router.post("/information/attestation/cases/{case_id}/materials")
-async def submit_case_material(
-    case_id: str, request: Request, raw: dict[str, Any] = Depends(raw_json_body)
-) -> Any:
-    """Submit one versioned working paper as the token actor (authorised submitter)."""
-    actor = _prepare_write(request, raw)
-    req = _parse(MaterialSubmitRequest, raw)
-
-    def _run(now: Any, key: str) -> dict[str, Any]:
-        attestation, _evidence = room_services()
-        result = attestation.submit_material(
-            case_id=case_id,
-            actor_id=actor,
-            title=req.title,
-            text=req.text or "",
-            content=req.content,
-            visibility=req.visibility,
-            authorized_readers=req.authorized_readers,
-            replaces_material_id=req.replaces_material_id,
-            request_key=key,
-            now=now,
-        )
-        return {
-            "material_id": result["material_id"],
-            "status": result["status"],
-            "material": result["material"],
-            "idempotent": bool(result.get("idempotent")),
-        }
-
-    return run_write(
-        request=request,
-        actor=actor,
-        endpoint=f"POST /information/attestation/cases/{case_id}/materials",
-        payload=raw,
-        required_schema=("attestation",),
-        fn=_run,
-    )
-
-
 @router.post("/information/attestation/cases/{case_id}/challenges")
 async def create_attestation_challenge(
     case_id: str, request: Request, raw: dict[str, Any] = Depends(raw_json_body)
@@ -423,8 +417,6 @@ async def create_attestation_challenge(
     req = _parse(ChallengeCreateRequest, raw)
     if req.pack_id and req.materials is not None:
         raise HTTPException(status_code=400, detail="provide either pack_id or inline materials, not both")
-    if req.item_ids is not None and not req.pack_id:
-        raise HTTPException(status_code=400, detail="item_ids requires pack_id")
     if req.adapter_signals is not None and not req.pack_id:
         raise HTTPException(status_code=400, detail="adapter_signals requires pack_id")
 
@@ -444,7 +436,6 @@ async def create_attestation_challenge(
                 req.pack_id,
                 case_id=case_id,
                 actor_id=actor,
-                item_ids=req.item_ids,
                 adapter_signals=req.adapter_signals,
                 request_key=f"challenge-pack:{digest}",
                 now=now,

@@ -11,6 +11,7 @@ from ifrontier.app.authz import AuthzMiddleware, router as auth_router
 from ifrontier.app.clock_api import router as clock_router
 from ifrontier.app.bluegold_api import router as bluegold_router
 from ifrontier.app.information_api import router as information_router
+from ifrontier.app.information_materials_api import router as information_materials_router
 from ifrontier.infra.sqlite.db import room_id_var
 from ifrontier.app.room_engine import room_manager
 from ifrontier.app.room_meta import room_exists
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(clock_router)
     app.include_router(bluegold_router)
     app.include_router(information_router)
+    app.include_router(information_materials_router)
     app.add_middleware(AuthzMiddleware)
     return app
 
