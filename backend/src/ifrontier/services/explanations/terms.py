@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -46,6 +47,33 @@ def _terms_without_memo(terms: Any) -> Any:
     if isinstance(terms, dict):
         return {key: value for key, value in terms.items() if key != "memo"}
     return terms
+
+
+_DIGEST_CANONICALIZATION = "json.dumps(terms, sort_keys=True, ensure_ascii=False, separators=(',', ':'))"
+
+
+def _terms_digest(terms: Any) -> Optional[str]:
+    """Stable SHA-256 (hex) of the canonical terms object.
+
+    Must match ``contracts.ContractService._terms_digest``.  A missing or
+    malformed terms object yields ``None`` (never a fabricated digest).
+    """
+
+    if not isinstance(terms, dict):
+        return None
+    canonical = _canonical(terms)
+    if not canonical:
+        return None
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _terms_rules_count(terms: Any) -> Optional[int]:
+    if not isinstance(terms, dict):
+        return None
+    rules = terms.get("rules")
+    if not isinstance(rules, list):
+        return 0
+    return sum(1 for rule in rules if isinstance(rule, dict))
 
 
 def _build_terms_timeline(

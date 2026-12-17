@@ -77,6 +77,11 @@ _VOLATILE_KEYS = {
     "ledger_order",
     "from_ledger_order",
     "to_ledger_order",
+    # terms_digest is a deterministic hash of the contract's terms, and these
+    # two worlds embed a random referenced-contract UUID inside the terms.
+    # The digest difference comes from that UUID, not from the referenced
+    # contract's private ACTIVE/SETTLED state (all readings stay withheld).
+    "terms_digest",
 }
 
 

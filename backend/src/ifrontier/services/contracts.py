@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -514,6 +515,104 @@ class ContractService:
             )
         return scaled, float(global_ratio), shortfall_by_from
 
+    @staticmethod
+    def _terms_digest(terms: Any) -> str | None:
+        """Stable SHA-256 (hex) of the canonical execution-time terms.
+
+        Only the digest is recorded on execution events; the full terms body is
+        never copied into each event.  Canonicalisation matches
+        ``explanations.sources._canonical`` so the explanation service can
+        recompute the digest of a clause snapshot and compare it.
+        """
+
+        if not isinstance(terms, dict):
+            return None
+        try:
+            canonical = json.dumps(
+                terms, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            )
+        except (TypeError, ValueError):
+            return None
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _terms_rules_count(terms: Any) -> int:
+        if not isinstance(terms, dict):
+            return 0
+        rules = terms.get("rules")
+        if not isinstance(rules, list):
+            return 0
+        return sum(1 for rule in rules if isinstance(rule, dict))
+
+    @classmethod
+    def _terms_evidence_fields(cls, terms: Any) -> Dict[str, Any]:
+        return {
+            "terms_digest": cls._terms_digest(terms),
+            "terms_rules_count": cls._terms_rules_count(terms),
+        }
+
+    @classmethod
+    def _plan_transfers(
+        cls,
+        raw_transfers: Any,
+        *,
+        default_policy: Dict[str, Any] | None,
+        now: Any,
+    ) -> tuple[List[ContractTransfer], float, Dict[str, Any], Dict[str, Any]]:
+        """Parse + scale one transfer list and record execution evidence.
+
+        Shared by manual ``settle_contract`` and ``run_rules`` so both entry
+        points produce the same ``transfer_evidence`` (quantity_reads,
+        availability, shortfall, scaled_legs, fill ratios) for the same clause
+        structure.  It never applies transfers; callers commit the ledger and
+        events inside their own transaction.
+        """
+
+        quantity_traces: List[Dict[str, Any]] = []
+        transfers = parse_transfers(raw_transfers, traces=quantity_traces)
+        fill_diagnostics: Dict[str, Any] = {}
+        scaled, fill_ratio, shortfall_by_from = cls._apply_default_partial_fill(
+            transfers=transfers,
+            default_policy=default_policy if isinstance(default_policy, dict) else None,
+            now=now,
+            diagnostics=fill_diagnostics,
+        )
+        evidence: Dict[str, Any] = {"quantity_reads": quantity_traces, **fill_diagnostics}
+        return scaled, fill_ratio, shortfall_by_from, evidence
+
+    @staticmethod
+    def _all_rules_exhausted(rules_raw: Any, rule_state: Dict[str, Any]) -> bool:
+        """Mirror the end-of-run exhaustion check used to mark SETTLED."""
+
+        if not isinstance(rules_raw, list):
+            return False
+        for rule in rules_raw:
+            if not isinstance(rule, dict):
+                continue
+            rule_id = str(rule.get("rule_id") or "")
+            if not rule_id:
+                return False
+            schedule = rule.get("schedule") or {"type": "once"}
+            if not isinstance(schedule, dict):
+                return False
+            st = rule_state.get(rule_id) or {}
+            if not isinstance(st, dict):
+                return False
+            stype = str(schedule.get("type") or "once")
+            runs_now = int(st.get("runs") or 0)
+            if stype == "once":
+                if runs_now < 1:
+                    return False
+            elif stype == "interval":
+                max_runs = schedule.get("max_runs")
+                if max_runs is None:
+                    return False
+                if runs_now < int(max_runs):
+                    return False
+            else:
+                return False
+        return True
+
     def __init__(self, event_store: SqliteEventStore) -> None:
         self._event_store = event_store
 
@@ -985,11 +1084,9 @@ class ContractService:
             if not isinstance(transfers_raw, list) or not transfers_raw:
                 raise ValueError("contract transfers missing")
 
-            transfers = parse_transfers(transfers_raw)
-
             default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
-            scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
-                transfers=transfers,
+            scaled, fill_ratio, shortfall_by_from, transfer_evidence = self._plan_transfers(
+                transfers_raw,
                 default_policy=default_policy if isinstance(default_policy, dict) else None,
                 now=now,
             )
@@ -1009,6 +1106,19 @@ class ContractService:
             )
             sqlite_update_contract_status(contract_id, new_status, now=now)
 
+            # Same evidence shape as run_rules (quantity_reads / availability /
+            # shortfall / scaled_legs) plus the clause-version digest and the
+            # deterministic completion basis.  Manual settlements have no rule
+            # runs: runs_before/runs_after stay None; the single top-level
+            # settlement identity is this event's settlement_event_id.
+            settlement_evidence: Dict[str, Any] = {
+                **self._terms_evidence_fields(terms),
+                "transfer_evidence": transfer_evidence,
+                "runs_before": None,
+                "runs_after": None,
+                "completes_contract": bool(new_status == ContractStatus.SETTLED.value),
+            }
+
             if new_status == ContractStatus.DEFAULTED.value:
                 payload = ContractDefaultedPayload(
                     contract_id=contract_id,
@@ -1016,6 +1126,7 @@ class ContractService:
                     fill_ratio=float(fill_ratio),
                     shortfall_by_from=shortfall_by_from,
                     defaulted_at=now,
+                    **settlement_evidence,
                 )
                 env = EventEnvelope[ContractDefaultedPayload](
                     event_type=EventType.CONTRACT_DEFAULTED,
@@ -1030,6 +1141,7 @@ class ContractService:
                 contract_id=contract_id,
                 settlement_event_id=settlement_event_id,
                 settled_at=now,
+                **settlement_evidence,
             )
             env = EventEnvelope[ContractSettledPayload](
                 event_type=EventType.CONTRACT_SETTLED,
@@ -1088,6 +1200,7 @@ class ContractService:
                 sqlite_set_contract_has_rules(contract_id, False)
                 return
 
+            terms_evidence_fields = self._terms_evidence_fields(terms)
             rule_state_json = contract.rule_state_json
             try:
                 rule_state = json.loads(rule_state_json) if rule_state_json else {}
@@ -1127,6 +1240,7 @@ class ContractService:
                     # not-yet-due rules must not grow the event log.  A player
                     # manually triggering the rule still gets a readable reason.
                     if not scheduled_actor:
+                        runs_unchanged = int(st.get("runs") or 0)
                         payload = ContractRuleExecutedPayload(
                             contract_id=contract_id,
                             rule_id=rule_id,
@@ -1135,6 +1249,10 @@ class ContractService:
                             reason="schedule blocked",
                             settlement_event_id=None,
                             executed_at=now,
+                            **terms_evidence_fields,
+                            runs_before=runs_unchanged,
+                            runs_after=runs_unchanged,
+                            completes_contract=None,
                         )
                         env = EventEnvelope[ContractRuleExecutedPayload](
                             event_type=EventType.CONTRACT_RULE_EXECUTED,
@@ -1153,6 +1271,7 @@ class ContractService:
                 condition_evidence: Dict[str, Any] = {"result": bool(cond_ok), **cond_trace}
                 if not cond_ok:
                     if not scheduled_actor:
+                        runs_unchanged = int(st.get("runs") or 0)
                         payload = ContractRuleExecutedPayload(
                             contract_id=contract_id,
                             rule_id=rule_id,
@@ -1162,6 +1281,10 @@ class ContractService:
                             settlement_event_id=None,
                             executed_at=now,
                             condition_evidence=condition_evidence,
+                            **terms_evidence_fields,
+                            runs_before=runs_unchanged,
+                            runs_after=runs_unchanged,
+                            completes_contract=None,
                         )
                         env = EventEnvelope[ContractRuleExecutedPayload](
                             event_type=EventType.CONTRACT_RULE_EXECUTED,
@@ -1177,22 +1300,12 @@ class ContractService:
                 if not isinstance(actions, dict):
                     raise ValueError("invalid actions")
 
-                quantity_traces: List[Dict[str, Any]] = []
-                transfers = parse_transfers(
-                    actions.get("transfers"), traces=quantity_traces
-                )
                 default_policy = terms.get("default_policy") if isinstance(terms, dict) else None
-                fill_diagnostics: Dict[str, Any] = {}
-                scaled, fill_ratio, shortfall_by_from = self._apply_default_partial_fill(
-                    transfers=transfers,
+                scaled, fill_ratio, shortfall_by_from, transfer_evidence = self._plan_transfers(
+                    actions.get("transfers"),
                     default_policy=default_policy if isinstance(default_policy, dict) else None,
                     now=now,
-                    diagnostics=fill_diagnostics,
                 )
-                transfer_evidence: Dict[str, Any] = {
-                    "quantity_reads": quantity_traces,
-                    **fill_diagnostics,
-                }
 
                 settlement_event_id = str(uuid4())
                 if scaled:
@@ -1205,7 +1318,8 @@ class ContractService:
                 if fill_ratio < 1.0 - 1e-9:
                     defaulted = True
 
-                runs = int(st.get("runs") or 0) + 1
+                runs_before = int(st.get("runs") or 0)
+                runs = runs_before + 1
                 st["runs"] = runs
                 st["last_run_at"] = now.isoformat()
                 rule_state[rule_id] = st
@@ -1215,6 +1329,16 @@ class ContractService:
                 # visible to them while a failures still roll everything back.
                 sqlite_save_contract_rule_state(contract_id, rule_state)
 
+                # Deterministic completion basis: only an execution that leaves
+                # every rule exhausted (and did not default) can make the
+                # contract SETTLED.  A defaulted or still-unexhausted run is
+                # recorded as False; non-executed attempts record None above.
+                rule_defaulted = fill_ratio < 1.0 - 1e-9
+                completes_contract = (
+                    False
+                    if rule_defaulted
+                    else self._all_rules_exhausted(rules_raw, rule_state)
+                )
                 payload = ContractRuleExecutedPayload(
                     contract_id=contract_id,
                     rule_id=rule_id,
@@ -1225,6 +1349,10 @@ class ContractService:
                     executed_at=now,
                     condition_evidence=condition_evidence,
                     transfer_evidence=transfer_evidence,
+                    **terms_evidence_fields,
+                    runs_before=runs_before,
+                    runs_after=runs,
+                    completes_contract=completes_contract,
                 )
                 env = EventEnvelope[ContractRuleExecutedPayload](
                     event_type=EventType.CONTRACT_RULE_EXECUTED,
@@ -1258,44 +1386,7 @@ class ContractService:
                     contract_id, ContractStatus.DEFAULTED.value, now=now
                 )
             else:
-                all_exhausted = True
-                for rule in rules_raw:
-                    if not isinstance(rule, dict):
-                        continue
-                    rule_id = str(rule.get("rule_id") or "")
-                    if not rule_id:
-                        all_exhausted = False
-                        break
-
-                    schedule = rule.get("schedule") or {"type": "once"}
-                    if not isinstance(schedule, dict):
-                        all_exhausted = False
-                        break
-
-                    st = rule_state.get(rule_id) or {}
-                    if not isinstance(st, dict):
-                        all_exhausted = False
-                        break
-
-                    stype = str(schedule.get("type") or "once")
-                    runs_now = int(st.get("runs") or 0)
-                    if stype == "once":
-                        if runs_now < 1:
-                            all_exhausted = False
-                            break
-                    elif stype == "interval":
-                        max_runs = schedule.get("max_runs")
-                        if max_runs is None:
-                            all_exhausted = False
-                            break
-                        if runs_now < int(max_runs):
-                            all_exhausted = False
-                            break
-                    else:
-                        all_exhausted = False
-                        break
-
-                if all_exhausted:
+                if self._all_rules_exhausted(rules_raw, rule_state):
                     sqlite_update_contract_status(
                         contract_id, ContractStatus.SETTLED.value, now=now
                     )

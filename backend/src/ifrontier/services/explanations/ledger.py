@@ -327,7 +327,11 @@ def _execution_summary(
     parts.append(
         f"合约读取时状态：{settlement.get('contract_status_current')}；"
         "合约状态与 runs 本身不证明款项已支付，实付以账本分录为准；"
-        "run_rules 的成功路径不写 CONTRACT_SETTLED 事件。"
+        + (
+            "run_rules 的成功路径不写 CONTRACT_SETTLED 事件。"
+            if execution.get("kind") == "rule"
+            else "手动结算由 CONTRACT_SETTLED 事件记录；同一 settlement_event_id 的多腿分录只汇总一次。"
+        )
     )
     if terms_selection.get("status") != "proven":
         parts.append("条款版本不可证明，条款相关结论已降级。")

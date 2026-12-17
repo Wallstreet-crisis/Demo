@@ -1138,11 +1138,23 @@ def redact_formula(
 
     # Legs in a redacted group may still carry a group-derived quantity (e.g.
     # old event default recovered from shortfall_by_from).
-    if isinstance(legs, list) and redacted_groups:
+    if isinstance(legs, list) and (redacted_groups or redacted_leg_indices):
         for index, leg in enumerate(legs):
             if not isinstance(leg, dict):
                 continue
             group = tuple(str(part) if part is not None else "" for part in leg.get("group") or ())
+            # A leg's ``group_formula_total`` is the group obligation; when the
+            # group/leg depends on a withheld read it must be withheld too,
+            # otherwise the private required amount leaks next to the redacted
+            # formula_quantity.
+            if group in redacted_groups or index in redacted_leg_indices:
+                if leg.get("group_formula_total") is not None:
+                    leg["group_formula_total"] = None
+                    leg["group_formula_total_status"] = REDACTED
+                    leg["permission"] = REDACTED
+                    leg["redacted"] = True
+                    any_redaction = True
+                    access.mark_redacted()
             if group not in redacted_groups:
                 continue
             status = str(leg.get("formula_status") or "")

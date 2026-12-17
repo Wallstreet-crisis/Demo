@@ -291,6 +291,17 @@ class ContractSettledPayload(BaseModel):
     contract_id: str
     settlement_event_id: str
     settled_at: datetime
+    # Execution evidence / clause-version / completion basis for *manual*
+    # settlements (top-level ``terms.transfers``).  Old events lack these
+    # optional fields and explanations must keep them on the explicit unknown
+    # path; terms themselves are represented only by a stable digest, never
+    # copied into every event.
+    transfer_evidence: Dict[str, Any] | None = None
+    terms_digest: str | None = None
+    terms_rules_count: int | None = None
+    runs_before: int | None = None
+    runs_after: int | None = None
+    completes_contract: bool | None = None
 
 
 class ContractDefaultedPayload(BaseModel):
@@ -299,6 +310,12 @@ class ContractDefaultedPayload(BaseModel):
     fill_ratio: float
     shortfall_by_from: Dict[str, Any]
     defaulted_at: datetime
+    transfer_evidence: Dict[str, Any] | None = None
+    terms_digest: str | None = None
+    terms_rules_count: int | None = None
+    runs_before: int | None = None
+    runs_after: int | None = None
+    completes_contract: bool | None = None
 
 
 class ContractRuleExecutedPayload(BaseModel):
@@ -314,6 +331,14 @@ class ContractRuleExecutedPayload(BaseModel):
     # from later account state.
     condition_evidence: Dict[str, Any] | None = None
     transfer_evidence: Dict[str, Any] | None = None
+    # Clause version binding and execution-period/completion evidence.  The
+    # digest is a stable SHA-256 of the canonical execution-time
+    # ``terms_json``; the terms body is deliberately not copied here.
+    terms_digest: str | None = None
+    terms_rules_count: int | None = None
+    runs_before: int | None = None
+    runs_after: int | None = None
+    completes_contract: bool | None = None
 
 
 class ContractInvitedPayload(BaseModel):

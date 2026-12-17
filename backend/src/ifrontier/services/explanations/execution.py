@@ -23,6 +23,10 @@ from .terms import (
     _select_terms_for_execution,
     _terms_without_memo,
 )
+from .evidence_binding import (
+    _build_completion,
+    _build_terms_binding,
+)
 from .conditions import (
     _analyze_condition,
     _resolve_condition_reads,
@@ -171,7 +175,39 @@ def _build_execution(
     # Terms version in force at execution.
     timeline = _build_terms_timeline(contract_id, row, events)
     terms_selection = _select_terms_for_execution(timeline, target_event)
-    terms_proven = terms_selection.get("status") == "proven" and isinstance(terms_selection.get("terms"), dict)
+
+    binding_result = _build_terms_binding(
+        payload=payload,
+        terms_selection=terms_selection,
+        timeline=timeline,
+        target_event=target_event,
+        evidence_conflicts=evidence_conflicts,
+    )
+    terms_binding = binding_result["terms_binding"]
+    terms_verified = binding_result["terms_verified"]
+    terms_proven = binding_result["terms_proven"]
+    effective_terms_status = binding_result["effective_terms_status"]
+    selected_terms = binding_result["selected_terms"]
+    binding_status = binding_result["binding_status"]
+    binding_notes = binding_result["binding_notes"]
+    completion, completion_unrecorded = _build_completion(
+        payload=payload,
+        is_rule=is_rule,
+        executed=executed,
+        settlement_id=settlement_id,
+        run_index=run_index,
+        runs_before=runs_before,
+        runs_after=runs_after,
+        defaulted_event=defaulted_event,
+        fill_ratio=fill_ratio,
+        row=row,
+        events=events,
+        target_event=target_event,
+        terms_proven=terms_proven,
+        selected_terms=selected_terms,
+        evidence_conflicts=evidence_conflicts,
+    )
+
     rule: Optional[Dict[str, Any]] = None
     rule_found = False
     specs: List[Dict[str, Any]] = []
@@ -745,11 +781,17 @@ def _build_execution(
             + ", ".join(str(r) for r in refs_all)
             + "；解释只给出可由事件结果/执行路径证明的约束与金额，不用当前状态回填。",
         )
-    if is_rule and executed and transfer_evidence is None:
+    if executed and transfer_evidence is None:
         add_unknown(
             "transfer_evidence_not_recorded",
             "旧事件缺少 transfer_evidence；执行时的公式读值、缩放腿与可用量原因只能按账本、"
             "CONTRACT_DEFAULTED 与条款回退推断，无法核对执行记录。",
+        )
+    if completion_unrecorded:
+        add_unknown(
+            "completion_evidence_not_recorded",
+            "旧事件未记录 runs_before/runs_after/completes_contract；执行期次与完成依据只能按事件顺序派生，"
+            "不能当作已记录事实。",
         )
     default_case = defaulted_event is not None or (
         fill_ratio is not None and fill_ratio < 1.0 - _EPS
@@ -770,10 +812,11 @@ def _build_execution(
     for evidence_conflict in evidence_conflicts:
         code = str(evidence_conflict.get("code") or "evidence_conflict")
         add_unknown(code, str(evidence_conflict.get("note") or "执行证据不一致。"))
-    if terms_selection.get("status") != "proven":
+    if not terms_verified:
         add_unknown(
             "terms_version_unverified",
-            "无法证目标执行时的条款版本；条件表达式/阈值/静态金额分腿已降级，金额仅按执行路径给出。",
+            "无法证目标执行时的条款版本（缺少 digest、旧归档或摘要不一致）；"
+            "条件表达式/阈值/静态金额分腿已降级，金额仅按执行路径/执行记录给出。",
         )
     if row is None:
         add_unknown("contract_record_missing", "合约行缺失；状态、当前条款与触发策略只能依事件附件。")
@@ -808,7 +851,7 @@ def _build_execution(
             "手工结算目标事件之外未找到合约状态证据；状态以读取时合约行为准。",
         )
 
-    terms_ok = terms_selection.get("status") == "proven"
+    terms_ok = bool(terms_verified and selected_terms is not None)
     formula_ok = formula.get("status") in {"known", "not_incurred"}
     actual_ok = actual_state not in {
         "unknown",
@@ -824,8 +867,10 @@ def _build_execution(
         missing.append("actual_payment_not_fully_proven")
     if row is None:
         missing.append("contract_record_missing")
-    if is_rule and executed and transfer_evidence is None:
+    if executed and transfer_evidence is None:
         missing.append("transfer_evidence_not_recorded")
+    if completion_unrecorded:
+        missing.append("completion_evidence_not_recorded")
     for evidence_conflict in evidence_conflicts:
         code = str(evidence_conflict.get("code") or "evidence_conflict")
         if code not in missing:
@@ -839,7 +884,8 @@ def _build_execution(
         or not actual_ok
         or formula.get("status") == "conflict"
         or evidence_conflicts
-        or (is_rule and executed and transfer_evidence is None)
+        or (executed and transfer_evidence is None)
+        or completion_unrecorded
         or (default_case and not default_evidence.get("present"))
     )
     missing_reads = bool(condition_missing_refs) or bool(formula_missing)
@@ -849,6 +895,7 @@ def _build_execution(
         and row is not None
         and (not default_case or default_evidence.get("present"))
         and not evidence_conflicts
+        and not completion_unrecorded
         and actual_state not in {"unknown", "evidence_conflict", "executed_zero_paid_unverified"}
     )
     coverage = {
@@ -879,7 +926,14 @@ def _build_execution(
                 else []
             )
         )
-        + (["条款版本由事件顺序派生，数据库没有原生版本号。"] if terms_ok else []),
+        + (
+            [
+                "条款版本由事件顺序派生（数据库没有原生版本号），并与执行事件记录的 "
+                "terms_digest 核对一致（verified）；摘要只证明版本一致，不复制条款内容。"
+            ]
+            if terms_ok
+            else []
+        ),
     }
     if access.redacted:
         # Redaction is an observer-scope limitation, not fabricated evidence.
@@ -927,7 +981,15 @@ def _build_execution(
         "rule_executed_event": _event_summary(target_event) if is_rule else None,
         "settled_event": _event_summary(target_event) if not is_rule and target_event.get("logical_type") == _SETTLED_EVENT else None,
         "defaulted_event": _event_summary(defaulted_event) if defaulted_event is not None else None,
-        "note": "合约状态与 runs 本身不证明款项已支付；实付以账本分录为准。run_rules 的成功路径不写 CONTRACT_SETTLED 事件。",
+        "note": (
+            "合约状态与 runs 本身不证明款项已支付；实付以账本分录为准。"
+            + (
+                "run_rules 的成功路径不写 CONTRACT_SETTLED 事件。"
+                if is_rule
+                else "手动结算写入 CONTRACT_SETTLED（违约时同时写 CONTRACT_DEFAULTED）；"
+                "同一 settlement_event_id 的多腿账本分录只汇总一次。"
+            )
+        ),
     }
     if is_rule and not executed and current_status in {"SETTLED", "DEFAULTED"}:
         settlement["note"] += " 本次尝试未执行；合约读取时状态可能由其他执行造成，不能归属于本次尝试。"
@@ -980,6 +1042,8 @@ def _build_execution(
     if selection_extra:
         target_summary.update(selection_extra)
 
+    terms_summary_selection = dict(terms_selection)
+    terms_summary_selection["status"] = effective_terms_status
     summary = _execution_summary(
         target_event=target_event,
         execution=execution,
@@ -988,7 +1052,7 @@ def _build_execution(
         settlement=settlement,
         rights=rights,
         target=target_block,
-        terms_selection=terms_selection,
+        terms_selection=terms_summary_selection,
         notes=condition.get("notes", []) if isinstance(condition, dict) else [],
     )
     if default_case:
@@ -1052,7 +1116,7 @@ def _build_execution(
     transfer_evidence_block = {
         "present": transfer_evidence is not None,
         "source": (
-            "contract.rule_executed.transfer_evidence"
+            f"contract.{str(target_event.get('logical_type') or '').split('.')[-1]}.transfer_evidence"
             if transfer_evidence is not None
             else "not_recorded"
         ),
@@ -1133,20 +1197,27 @@ def _build_execution(
         "identity": identity,
         "timing": timing,
         "terms": {
-            "status": terms_selection.get("status"),
-            "version": terms_selection.get("version"),
-            "source": terms_selection.get("source"),
-            "rule": rule,
+            "status": effective_terms_status,
+            "selection_status": terms_selection.get("status"),
+            "verified": bool(terms_verified),
+            "binding_status": binding_status,
+            "version": terms_selection.get("version") if terms_proven else None,
+            "source": terms_selection.get("source") if terms_proven else None,
+            "rule": rule if terms_proven else None,
             "rule_found": rule_found if is_rule else None,
-            "snapshot": _terms_without_memo(terms_selection.get("terms")),
+            "snapshot": _terms_without_memo(terms_selection.get("terms"))
+            if terms_proven
+            else None,
             "candidates": [
                 {**candidate, "terms": _terms_without_memo(candidate.get("terms"))}
                 for candidate in (terms_selection.get("candidates") or [])
             ],
-            "notes": list(terms_selection.get("notes") or []),
+            "notes": list(terms_selection.get("notes") or []) + list(binding_notes),
             "timeline_status": timeline.get("status"),
             "unlogged_change_detected": timeline.get("unlogged_change_detected"),
         },
+        "terms_binding": terms_binding,
+        "completion": completion,
         "condition": condition,
         "formula": formula,
         "actual": actual,
