@@ -15,11 +15,16 @@ The full benchmark lives in ``backend/tools/bench_economic_explain.py``
 * every read is SELECT-only: a deep logical fingerprint of the room is
   identical before/after all calls (including ``total_changes`` and
   ``PRAGMA data_version``);
-* the expected scan profile exists at 1k: events / right_events / contracts
-  are still full scans, while ``_ledger_entries_for_event`` and
-  ``_ledger_entries_for_account`` use the new ledger indexes (no
-  ``ledger_entries`` full scan); ``init_schema`` idempotently adds those
-  indexes to an older room without touching data;
+* the expected scan profile exists at 1k: the legacy ``_load_all_events`` /
+  ``_all_right_events`` probes still scan, while the production explanation
+  paths no longer load all ``events`` / ``right_events``:
+  ``explain_settlement_event`` and ``explain_account_period`` are served by
+  targeted lookups (events settlement id, account ledger event ids, right
+  events by holder/actor) and the contracts raw-text SQL prefilter.  The
+  ``ledger_entries`` lookups keep using the ledger indexes and the contract
+  candidate scan remains an explicit SQL scan (no link table);
+  ``init_schema`` idempotently adds every explanation index to an older room
+  without touching data;
 * flows keep their first-appearance / ledger-order semantics after replacing
   the O(flows x entries) sort;
 * the wall-clock upper bounds are generous enough for a normal CI machine.
@@ -353,8 +358,9 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         after = bench.read_only_state(base, room, deep=True)
         assert after == before, "reads must not change any row, cash, right or game_meta"
 
-        # --- 9. scan profile at 1k: events/contracts/right_events full ------
-        #         scans remain; ledger lookups must use the new indexes.
+        # --- 9. scan profile at 1k ------------------------------------------
+        # Legacy probes still load whole tables; the production explanation
+        # paths must not.  Ledger lookups keep using the ledger indexes.
         stats_load = bench.run_stats(base, room, bench._load_all_events, table_counts=info["table_counts"])
         assert stats_load["rows_fetched"] == info["event_count"] + 1  # +1 for _table_exists
         assert stats_load["rows_examined_est"] == info["event_count"] + 1
@@ -407,14 +413,71 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
             lambda: explain_account_period(payer, observer=observer),
             table_counts=info["table_counts"],
         )
-        assert "events" in stats_period["full_scan_tables"]
+        # P0/P7: events and right_events are no longer loaded wholesale.  The
+        # remaining charged scans are the contracts SQL candidate prefilter
+        # plus the covering status-count scan, and the tiny/empty orders and
+        # securities tables read by the account report.
+        assert "events" not in stats_period["full_scan_tables"]
+        assert "right_events" not in stats_period["full_scan_tables"]
         assert "contracts" in stats_period["full_scan_tables"]
-        assert "right_events" in stats_period["full_scan_tables"]
         assert "ledger_entries" not in stats_period["full_scan_tables"]
-        # Before the ledger indexes this was 4,818 at 1k (5 ledger full scans,
-        # 626 rows each).  With indexes it must stay below one extra ledger
-        # table's worth of examined rows over the fetched rows.
-        assert stats_period["rows_examined_est"] < stats_period["rows_fetched"] + info["ledger_count"]
+        assert stats_period["rows_examined_est"] < info["event_count"]
+        assert stats_period["rows_fetched"] < info["event_count"]
+        assert stats_period["unproxied_selects"] == 0
+
+        # Targeted settlement lookup: one indexed event fetch (plus the
+        # _table_exists probe), no events scan.
+        stats_settle = bench.run_stats(
+            base,
+            room,
+            lambda: explain_settlement_event(sid, observer=observer),
+            table_counts=info["table_counts"],
+        )
+        assert "events" not in stats_settle["full_scan_tables"]
+        assert stats_settle["full_scan_tables"] == {}
+        assert stats_settle["rows_fetched"] < 100
+        assert stats_settle["unproxied_selects"] == 0
+
+        stats_lookup = bench.run_stats(
+            base,
+            room,
+            lambda: bench._query_events_by_settlement_event_id(sid),
+            table_counts=info["table_counts"],
+        )
+        assert stats_lookup["rows_fetched"] == 2  # _table_exists + one rule event
+        assert stats_lookup["full_scan_tables"] == {}
+        assert stats_lookup["rows_examined_est"] == stats_lookup["rows_fetched"]
+
+        stats_maps = bench.run_stats(
+            base,
+            room,
+            lambda: bench._event_economic_time_maps_for_event_ids(
+                [entry.get("event_id") for entry in bench._ledger_entries_for_account(payer)]
+            ),
+            table_counts=info["table_counts"],
+        )
+        assert stats_maps["full_scan_tables"] == {}
+        assert stats_maps["rows_fetched"] < 50
+
+        stats_rights_targeted = bench.run_stats(
+            base,
+            room,
+            lambda: bench._right_events_for_account(payer),
+            table_counts=info["table_counts"],
+        )
+        assert stats_rights_targeted["full_scan_tables"] == {}
+        assert stats_rights_targeted["rows_fetched"] < 50
+
+        # The contracts candidate prefilter is still a SQL scan (documented),
+        # but only the matching candidate rows are fetched and parsed.
+        stats_contracts_targeted = bench.run_stats(
+            base,
+            room,
+            lambda: bench._contracts_involving_account(payer),
+            table_counts=info["table_counts"],
+        )
+        assert set(stats_contracts_targeted["full_scan_tables"]) == {"contracts"}
+        assert stats_contracts_targeted["rows_fetched"] < info["event_count"]
 
         # The instrumented runs themselves are read-only.
         assert bench.read_only_state(base, room, deep=True) == before
@@ -477,33 +540,107 @@ def test_hub_account_period_flow_path_is_read_only(tmp_path):
         assert period["obligations"]["pending_rules"] == []
         assert bench.read_only_state(base, room, deep=True) == before
 
+        # Hub period also avoids events/right_events full loads.
+        stats_hub = bench.run_stats(
+            base,
+            room,
+            lambda: explain_account_period("user:hub", observer="user:hub"),
+            table_counts=info["table_counts"],
+        )
+        assert "events" not in stats_hub["full_scan_tables"]
+        assert "right_events" not in stats_hub["full_scan_tables"]
+        assert "ledger_entries" not in stats_hub["full_scan_tables"]
+
 
 def test_ledger_indexes_are_created_idempotently_on_existing_db(tmp_path):
-    """Existing rooms get the two ledger indexes via a data-preserving init."""
+    """Existing rooms get ledger + explanation indexes via a data-preserving init.
+
+    Dropping the new indexes must not change any explanation result (plain SQL
+    scan fallbacks); re-running ``init_schema`` restores them and leaves the
+    deep room fingerprint unchanged.
+    """
 
     base = tmp_path / "rooms"
     room = _room(base, "perf-index")
     with bench.isolated_env(base, room, bench.REFERENCE_NOW):
-        bench.build_benchmark_room(base, room, 1000)
+        info = bench.build_benchmark_room(base, room, 1000)
+        m = info["measured"]
+        payer = m["payer"]
+        sid = m["settlement_event_id"]
         conn = get_connection()
 
-        def _index_names() -> set[str]:
-            return {str(row["name"]) for row in conn.execute("PRAGMA index_list(ledger_entries)")}
+        def _index_names(table: str) -> set[str]:
+            return {str(row["name"]) for row in conn.execute(f"PRAGMA index_list({table})")}
 
-        expected = {"idx_ledger_entries_event_id", "idx_ledger_entries_account_id"}
-        assert expected <= _index_names()
+        expected_ledger = {"idx_ledger_entries_event_id", "idx_ledger_entries_account_id"}
+        expected_events = {"idx_events_settlement_event_id"}
+        expected_rights = {
+            "idx_right_events_from_holder_norm",
+            "idx_right_events_to_holder_norm",
+            "idx_right_events_holder_id_norm",
+            "idx_right_events_actor_id_norm",
+            "idx_right_events_non_ascii",
+        }
+        expected_contracts = {
+            "idx_contracts_party_json_errors",
+            "idx_contracts_party_json_escaped",
+        }
+        assert expected_ledger <= _index_names("ledger_entries")
+        assert expected_events <= _index_names("events")
+        assert expected_rights <= _index_names("right_events")
+        assert expected_contracts <= _index_names("contracts")
+
+        indexed_settle = explain_settlement_event(sid, observer=payer)
+        indexed_period = explain_account_period(payer, observer=payer)
+        indexed_cmp = compare_account_paths(
+            payer,
+            observer=payer,
+            baselines=[
+                {
+                    "label": "no deals",
+                    "opening_cash": m["expected_opening_cash"],
+                    "flows": [],
+                }
+            ],
+        )
 
         # Simulate an older room created before these indexes existed.
-        conn.execute("DROP INDEX IF EXISTS idx_ledger_entries_event_id")
-        conn.execute("DROP INDEX IF EXISTS idx_ledger_entries_account_id")
+        for index_name in expected_ledger | expected_events | expected_rights | expected_contracts:
+            conn.execute(f"DROP INDEX IF EXISTS {index_name}")
         conn.commit()
-        assert not (expected & _index_names())
+        assert not (expected_ledger & _index_names("ledger_entries"))
+        assert not (expected_events & _index_names("events"))
+        assert not (expected_rights & _index_names("right_events"))
+        assert not (expected_contracts & _index_names("contracts"))
+
+        # Missing indexes: results are identical through the scan fallbacks.
+        fallback_settle = explain_settlement_event(sid, observer=payer)
+        fallback_period = explain_account_period(payer, observer=payer)
+        fallback_cmp = compare_account_paths(
+            payer,
+            observer=payer,
+            baselines=[
+                {
+                    "label": "no deals",
+                    "opening_cash": m["expected_opening_cash"],
+                    "flows": [],
+                }
+            ],
+        )
+        assert fallback_settle == indexed_settle
+        assert fallback_period == indexed_period
+        assert fallback_cmp == indexed_cmp
 
         before = bench.fingerprint_room(base, room, deep=True)
         init_schema()  # must only (re)create schema objects, not rewrite history
         after = bench.fingerprint_room(base, room, deep=True)
-        assert expected <= _index_names()
+        assert expected_ledger <= _index_names("ledger_entries")
+        assert expected_events <= _index_names("events")
+        assert expected_rights <= _index_names("right_events")
+        assert expected_contracts <= _index_names("contracts")
         assert after == before, "re-running init_schema must not change rows, balances or rights"
+        assert explain_settlement_event(sid, observer=payer) == indexed_settle
+        assert explain_account_period(payer, observer=payer) == indexed_period
 
 
 def test_replicated_receipt_terms_digest_is_recomputed_for_rule_and_settle_shapes():

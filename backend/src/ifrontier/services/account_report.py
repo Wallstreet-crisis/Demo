@@ -426,20 +426,212 @@ def _parse_party_tokens(raw: Any) -> tuple[set[str], bool]:
     return tokens, False
 
 
-def _contract_inventory(conn: Any, account_id: str) -> Dict[str, Any]:
-    if not _table_exists(conn, "contracts"):
-        return {
-            "available": False,
-            "source": "contracts",
-            "total": None,
-            "involving_account": None,
-            "active_total": None,
-            "active_involving_account": None,
-            "involving_by_status": None,
-            "parse_errors": None,
-            "matching": "exact lowercased account id in party/signer/inviter/creator fields",
-            "note": "contracts 表不存在，无法统计；本报告不会从其他文本推断义务。",
-        }
+_CONTRACT_INVOLVING_COLUMNS = (
+    "contract_id",
+    "status",
+    "title",
+    "parties_json",
+    "required_signers_json",
+    "invited_parties_json",
+    "signed_parties_json",
+    "creator_id",
+    "trigger_policy_json",
+    "terms_json",
+    "rule_state_json",
+    "created_at",
+    "activated_at",
+    "updated_at",
+    "kind",
+    "has_rules",
+)
+
+# Party JSON is expected to be a JSON array.  A NULL/empty value is "absent"
+# (no parse error); anything that is not valid JSON or not an array is a parse
+# error, matching ``_parse_party_tokens``.  These predicates are duplicated in
+# schema.py's partial index definitions (a comment there points back here); if
+# they ever drift the query only loses the index and still returns the same
+# count.
+_CONTRACT_PARTY_JSON_FIELD_ERRORS = (
+    "(parties_json IS NOT NULL AND parties_json <> '' AND "
+    "CASE WHEN json_valid(parties_json) = 0 THEN 1 "
+    "WHEN json_type(parties_json) <> 'array' THEN 1 ELSE 0 END = 1)",
+    "(signed_parties_json IS NOT NULL AND signed_parties_json <> '' AND "
+    "CASE WHEN json_valid(signed_parties_json) = 0 THEN 1 "
+    "WHEN json_type(signed_parties_json) <> 'array' THEN 1 ELSE 0 END = 1)",
+    "(invited_parties_json IS NOT NULL AND invited_parties_json <> '' AND "
+    "CASE WHEN json_valid(invited_parties_json) = 0 THEN 1 "
+    "WHEN json_type(invited_parties_json) <> 'array' THEN 1 ELSE 0 END = 1)",
+    "(required_signers_json IS NOT NULL AND required_signers_json <> '' AND "
+    "CASE WHEN json_valid(required_signers_json) = 0 THEN 1 "
+    "WHEN json_type(required_signers_json) <> 'array' THEN 1 ELSE 0 END = 1)",
+)
+
+_CONTRACT_PARTY_JSON_ERROR_PREDICATE = " OR ".join(
+    _CONTRACT_PARTY_JSON_FIELD_ERRORS
+)
+
+# JSON escapes ("\\uXXXX", "\\\"", ...) mean the raw-text prefilter may not see
+# the decoded token; when any party field contains a backslash the candidate
+# helper declines and the callers use the exact full-scan path.
+_CONTRACT_PARTY_JSON_ESCAPED_PREDICATE = (
+    "instr(parties_json, char(92)) > 0 "
+    "OR instr(signed_parties_json, char(92)) > 0 "
+    "OR instr(invited_parties_json, char(92)) > 0 "
+    "OR instr(required_signers_json, char(92)) > 0"
+)
+
+_CONTRACT_CANDIDATE_SQL = (
+    f"SELECT {', '.join(_CONTRACT_INVOLVING_COLUMNS)} FROM contracts WHERE "
+    "instr(lower(COALESCE(creator_id, '')), ?) > 0 "
+    "OR instr(lower(COALESCE(parties_json, '')), ?) > 0 "
+    "OR instr(lower(COALESCE(required_signers_json, '')), ?) > 0 "
+    "OR instr(lower(COALESCE(invited_parties_json, '')), ?) > 0 "
+    "OR instr(lower(COALESCE(signed_parties_json, '')), ?) > 0 "
+    "ORDER BY rowid ASC"
+)
+
+
+def _raw_candidate_safe(normalized: str) -> bool:
+    """Whether a raw-text ``instr`` prefilter is exact for this account token.
+
+    Tokens containing quotes/backslashes/control characters could be escaped in
+    JSON, and non-ASCII characters can be escaped or folded differently by
+    SQLite's ASCII-only ``lower()``.  For those (unusual) ids callers use the
+    original full scan instead of the SQL prefilter.
+    """
+
+    return bool(normalized) and all(
+        0x20 <= ord(char) <= 0x7E and char not in '"\\' for char in normalized
+    )
+
+
+def _contract_candidate_rows(conn: Any, account_id: Any) -> Optional[List[Any]]:
+    """Raw contract rows that may mention *account_id*, or ``None``.
+
+    The SQL filter is a superset of both the account report's token parser and
+    the explanation helpers' token comparison: it matches the lowercased token
+    anywhere in the creator or four party JSON texts.  Callers still run their
+    exact Python parsing on the returned rows, so false positives are filtered
+    out.  ``None`` means "use the original full scan" (non-ASCII/escaped ids,
+    absent/incompatible JSON functions, old table shape, or party JSON that
+    contains JSON escapes).
+    """
+
+    account_norm = str(account_id).strip().lower()
+    if not _raw_candidate_safe(account_norm):
+        return None
+    try:
+        escaped = conn.execute(
+            f"SELECT 1 FROM contracts WHERE {_CONTRACT_PARTY_JSON_ESCAPED_PREDICATE} LIMIT 1"
+        ).fetchone()
+        if escaped is not None:
+            return None
+        return conn.execute(
+            _CONTRACT_CANDIDATE_SQL, (account_norm,) * 5
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+
+
+def _contract_status_counts(conn: Any) -> tuple[int, int]:
+    """(total, active_total) using the covering status index."""
+
+    rows = conn.execute(
+        "SELECT status, COUNT(*) AS entry_count FROM contracts GROUP BY status"
+    ).fetchall()
+    total = sum(int(row["entry_count"] or 0) for row in rows)
+    active_total = sum(
+        int(row["entry_count"] or 0)
+        for row in rows
+        if str(row["status"] or "").strip().upper() == "ACTIVE"
+    )
+    return total, active_total
+
+
+def _contract_parse_error_count(conn: Any) -> int:
+    """Count per-field malformed/non-list party JSON values.
+
+    ``parse_errors`` counts *fields*, not rows: a contract with two bad party
+    fields contributes 2.  The partial index ``idx_contracts_party_json_errors``
+    narrows the scan to rows with at least one bad field; the SUM then applies
+    the same per-field predicate as ``_parse_party_tokens``.  Without the index
+    this is still the same aggregate over the whole table.
+    """
+
+    per_field = " + ".join(
+        f"CASE WHEN {condition} THEN 1 ELSE 0 END"
+        for condition in _CONTRACT_PARTY_JSON_FIELD_ERRORS
+    )
+    row = conn.execute(
+        f"SELECT COALESCE(SUM({per_field}), 0) AS error_count FROM contracts "
+        f"WHERE {_CONTRACT_PARTY_JSON_ERROR_PREDICATE}"
+    ).fetchone()
+    return int(row["error_count"] or 0)
+
+
+def _contract_inventory_view(
+    *,
+    rows: List[Any],
+    total: int,
+    active_total: int,
+    parse_errors: int,
+    account_norm: str,
+) -> Dict[str, Any]:
+    """Build the inventory from candidate rows plus SQL-computed totals.
+
+    Only involved rows are parsed; totals and ``parse_errors`` come from the
+    SQL aggregates above (``parse_errors`` counts exactly the same per-field
+    conditions as ``_parse_party_tokens`` flags).  The returned object is the
+    same shape and text as the legacy full scan.
+    """
+
+    involving = 0
+    active_involving = 0
+    involving_by_status: Dict[str, int] = {}
+    for row in rows:
+        status = str(row["status"] or "").strip().upper()
+        tokens: set[str] = set()
+        creator = str(row["creator_id"] or "").strip().lower()
+        if creator:
+            tokens.add(creator)
+        for field in (
+            "parties_json",
+            "signed_parties_json",
+            "invited_parties_json",
+            "required_signers_json",
+        ):
+            parsed, _had_error = _parse_party_tokens(row[field])
+            tokens.update(parsed)
+        if account_norm and account_norm in tokens:
+            involving += 1
+            involving_by_status[status or "UNKNOWN"] = (
+                involving_by_status.get(status or "UNKNOWN", 0) + 1
+            )
+            if status == "ACTIVE":
+                active_involving += 1
+    return {
+        "available": True,
+        "source": "contracts",
+        "total": total,
+        "involving_account": involving,
+        "active_total": active_total,
+        "active_involving_account": active_involving,
+        "involving_by_status": dict(sorted(involving_by_status.items())),
+        "parse_errors": parse_errors,
+        "matching": (
+            "exact lowercased account id in parties/signed_parties/invited_parties/"
+            "required_signers/creator_id"
+        ),
+        "note": (
+            "仅按当事人/签署/邀请/创建者字段做精确 ID 计数；不读取、不解析 "
+            "terms_json/rules，也不把条款文字折算成金额。计数不代表债务金额、"
+            "到期日或担保范围。"
+        ),
+    }
+
+
+def _contract_inventory_full_scan(conn: Any, account_id: str) -> Dict[str, Any]:
+    """Original full-scan inventory (fallback and exact reference)."""
 
     account_norm = str(account_id).strip().lower()
     try:
@@ -502,6 +694,49 @@ def _contract_inventory(conn: Any, account_id: str) -> Dict[str, Any]:
             "到期日或担保范围。"
         ),
     }
+
+
+def _contract_inventory(
+    conn: Any,
+    account_id: str,
+    *,
+    candidates: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    if not _table_exists(conn, "contracts"):
+        return {
+            "available": False,
+            "source": "contracts",
+            "total": None,
+            "involving_account": None,
+            "active_total": None,
+            "active_involving_account": None,
+            "involving_by_status": None,
+            "parse_errors": None,
+            "matching": "exact lowercased account id in party/signer/inviter/creator fields",
+            "note": "contracts 表不存在，无法统计；本报告不会从其他文本推断义务。",
+        }
+
+    account_norm = str(account_id).strip().lower()
+    try:
+        total, active_total = _contract_status_counts(conn)
+        parse_errors = _contract_parse_error_count(conn)
+        if candidates is None:
+            candidates = _contract_candidate_rows(conn, account_id)
+        elif not isinstance(candidates, list):
+            candidates = list(candidates)
+        if candidates is not None:
+            return _contract_inventory_view(
+                rows=candidates,
+                total=total,
+                active_total=active_total,
+                parse_errors=parse_errors,
+                account_norm=account_norm,
+            )
+    except sqlite3.Error:
+        pass
+    # Non-ASCII/escaped ids, JSON1 unavailable, old table shape, or missing
+    # index on an incompatible query: use the original full-scan behaviour.
+    return _contract_inventory_full_scan(conn, account_id)
 
 
 def _ledger_reconciliation(
@@ -724,12 +959,19 @@ def build_account_report(
     discount_factor: float = 1.0,
     now: Optional[datetime] = None,
     ledger_limit: int = _DEFAULT_LEDGER_LIMIT,
+    _contract_candidates: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """Return a read-only decomposition/reconciliation report for one account.
 
     The returned object is JSON-serializable and contains no NaN/Infinity.
     It does not write accounts/positions/orders/contracts/ledger/events and
     does not call settlement or broadcast anything.
+
+    ``_contract_candidates`` is an internal read-path optimisation only: a
+    caller that already fetched the raw contract rows mentioning this account
+    (``explain_account_period``) may pass them so the contract candidate scan
+    is not repeated.  The inventory output and all report fields are identical
+    to the default path.
     """
 
     factor = _validate_discount_factor(discount_factor)
@@ -1059,7 +1301,9 @@ def build_account_report(
             )
 
         # --- obligations, guarantees and contracts ---------------------------
-        contract_inventory = _contract_inventory(conn, snap.account_id)
+        contract_inventory = _contract_inventory(
+            conn, snap.account_id, candidates=_contract_candidates
+        )
         obligations = {
             "modeled": False,
             "status": "unknown",

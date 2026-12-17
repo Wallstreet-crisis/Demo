@@ -4,6 +4,7 @@ import json
 import math
 import sqlite3
 from datetime import datetime, timezone
+from typing import Iterable
 from ifrontier.infra.sqlite import rights as rights_db
 from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
 from ifrontier.infra.sqlite.db import get_connection
@@ -262,6 +263,152 @@ def _load_all_events() -> List[Dict[str, Any]]:
     return _query_events()
 
 
+_EVENT_ID_CHUNK = 400  # stay below SQLite's legacy 999-variable limit
+
+
+def _settlement_lookup_texts(settlement_event_id: Any) -> List[str]:
+    """Text forms the legacy ``str(payload[...])`` comparison could produce.
+
+    JSON strings/numeric ids are covered by their text form.  JSON booleans
+    are stringified by Python as ``True``/``False`` while SQLite stores them
+    as 1/0, so add those index values when the requested id is ``True`` or
+    ``False``; the caller's exact Python comparison still decides the match.
+    Object/array settlement ids (stringified with Python repr) are not
+    expressible as an index lookup; the settlement read path falls back to a
+    full scan when its targeted lookup finds nothing but ledger rows exist.
+    """
+
+    text = str(settlement_event_id)
+    values = [text]
+    if text == "True":
+        values.append("1")
+    elif text == "False":
+        values.append("0")
+    return values
+
+
+def _settlement_id_unindexable(settlement_event_id: Any) -> bool:
+    """Whether ``str(payload[...])`` could produce an id the index cannot hold.
+
+    JSON objects/lists stringify to Python container reprs (``"{'a': 1}"`` /
+    ``"[1, 2]"``), and extreme floats render in scientific notation whose
+    Python text can differ from SQLite's ``CAST(... AS TEXT)``.  Such ids are
+    not expressible as an index lookup, so callers fall back to the full scan
+    when the targeted lookup cannot resolve them.  Normal UUID/path/string ids
+    return False.
+    """
+
+    key = str(settlement_event_id) if settlement_event_id is not None else ""
+    if (key.startswith("{") and key.endswith("}")) or (
+        key.startswith("[") and key.endswith("]")
+    ):
+        return True
+    lowered = key.lower()
+    if lowered in {"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+        return True
+    if "e+" in lowered or "e-" in lowered:
+        mantissa = lowered.split("e", 1)[0].lstrip("+-")
+        if mantissa.replace(".", "", 1).isdigit():
+            return True
+    return False
+
+
+def _query_events_by_settlement_event_id(settlement_event_id: str) -> List[Dict[str, Any]]:
+    """Events whose payload ``settlement_event_id`` matches (targeted query).
+
+    This replaces a full ``events`` scan for ``explain_settlement_event`` and
+    the account-period economic time map.  The partial expression index
+    ``idx_events_settlement_event_id`` (created by ``init_schema``) stores the
+    same text that the legacy ``str(payload[...])`` comparison produced, so
+    normal string ids, numeric ids and the different event-type spellings are
+    all returned and then filtered by the caller exactly as before.
+
+    ``sqlite3.Error`` (e.g. a build without JSON1, or a room whose events table
+    predates ``payload_json``) is deliberately not swallowed here: callers
+    fall back to ``_load_all_events()`` plus the original Python filter, which
+    is the pre-optimisation behaviour.  Malformed JSON is excluded by
+    ``json_valid`` because the legacy parser turned it into ``{}`` (no
+    settlement link); a plain SQL scan is used automatically when the index
+    is missing, so results do not depend on the index existing.
+    """
+
+    if not _table_exists("events"):
+        return []
+    values = _settlement_lookup_texts(settlement_event_id)
+    marks = ",".join("?" for _ in values)
+    rows = get_connection().execute(
+        f"{_EVENT_SELECT}WHERE json_valid(payload_json) "
+        "AND json_extract(payload_json, '$.settlement_event_id') IS NOT NULL "
+        f"AND CAST(json_extract(payload_json, '$.settlement_event_id') AS TEXT) IN ({marks}) "
+        "ORDER BY rowid ASC",
+        tuple(values),
+    ).fetchall()
+    return [_event_from_row(row) for row in rows]
+
+
+def _event_rows_by_event_ids(event_ids: Iterable[str]) -> List[Dict[str, Any]]:
+    """Load only the event rows for the given ``event_id`` values.
+
+    Uses the ``events(event_id)`` primary-key index in bounded IN batches.
+    Ordering across batches is irrelevant for the id map (ids are unique); the
+    caller never relies on it.
+    """
+
+    ids = list(dict.fromkeys(str(value) if value is not None else "" for value in event_ids))
+    if not ids or not _table_exists("events"):
+        return []
+    rows: List[Any] = []
+    for start in range(0, len(ids), _EVENT_ID_CHUNK):
+        chunk = ids[start : start + _EVENT_ID_CHUNK]
+        marks = ",".join("?" for _ in chunk)
+        rows.extend(
+            get_connection().execute(
+                f"{_EVENT_SELECT}WHERE event_id IN ({marks}) ORDER BY rowid ASC",
+                tuple(chunk),
+            ).fetchall()
+        )
+    return [_event_from_row(row) for row in rows]
+
+
+def _event_rows_by_settlement_event_ids(settlement_ids: Iterable[str]) -> List[Dict[str, Any]]:
+    """Load only events whose payload links to the given settlement event ids.
+
+    Each settlement id always stays inside one batch, so rows for one id keep
+    ``rowid`` order (matters only for the "earliest occurred_at wins" tie-break
+    of ``_event_economic_time_maps``).  Same fallback contract as
+    ``_query_events_by_settlement_event_id``.
+    """
+
+    ids = list(
+        dict.fromkeys(
+            str(value) if value is not None else ""
+            for value in settlement_ids
+            if value is not None and str(value) != ""
+        )
+    )
+    if not ids or not _table_exists("events"):
+        return []
+    lookup_texts: List[str] = []
+    for value in ids:
+        for text in _settlement_lookup_texts(value):
+            if text not in lookup_texts:
+                lookup_texts.append(text)
+    rows: List[Any] = []
+    for start in range(0, len(lookup_texts), _EVENT_ID_CHUNK):
+        chunk = lookup_texts[start : start + _EVENT_ID_CHUNK]
+        marks = ",".join("?" for _ in chunk)
+        rows.extend(
+            get_connection().execute(
+                f"{_EVENT_SELECT}WHERE json_valid(payload_json) "
+                "AND json_extract(payload_json, '$.settlement_event_id') IS NOT NULL "
+                f"AND CAST(json_extract(payload_json, '$.settlement_event_id') AS TEXT) IN ({marks}) "
+                "ORDER BY rowid ASC",
+                tuple(chunk),
+            ).fetchall()
+        )
+    return [_event_from_row(row) for row in rows]
+
+
 def _event_actor_id(event: Dict[str, Any]) -> Optional[str]:
     actor = event.get("actor") or {}
     value = actor.get("user_id") or actor.get("agent_id")
@@ -356,6 +503,62 @@ def _all_right_events() -> List[Dict[str, Any]]:
         ).fetchall()
     except sqlite3.Error:
         return []
+    return [dict(row) for row in rows]
+
+
+_RIGHT_EVENT_FALLBACK_PREDICATE = (
+    "(from_holder IS NOT NULL AND trim(from_holder) GLOB '*[^ -~]*') "
+    "OR (to_holder IS NOT NULL AND trim(to_holder) GLOB '*[^ -~]*') "
+    "OR (holder_id IS NOT NULL AND trim(holder_id) GLOB '*[^ -~]*') "
+    "OR (actor_id IS NOT NULL AND trim(actor_id) GLOB '*[^ -~]*')"
+)
+
+_RIGHT_EVENT_ACCOUNT_WHERE = (
+    "WHERE lower(trim(COALESCE(from_holder, ''))) = ? "
+    "OR lower(trim(COALESCE(to_holder, ''))) = ? "
+    "OR lower(trim(COALESCE(holder_id, ''))) = ? "
+    "OR lower(trim(COALESCE(actor_id, ''))) = ? "
+)
+
+
+def _right_events_for_account(account_id: Any) -> List[Dict[str, Any]]:
+    """Raw ``right_events`` rows that may involve one account (targeted query).
+
+    The query uses ``idx_right_events_*_norm`` (multi-index OR) and returns the
+    same row shape as ``_all_right_events``.  Exact Python filtering still
+    happens in ``_account_rights_view``.  To keep results identical to the
+    previous full-table scan for unusual/corrupt data, a full scan is used
+    when:
+
+    * the normalised account id is empty or not printable ASCII (Python
+      ``lower()``/``strip()`` may fold non-ASCII differently from SQLite), or
+    * any row has non-printable/non-ASCII characters in the four holder
+      fields after trimming spaces (``idx_right_events_non_ascii`` makes this
+      check cheap in normal rooms), or
+    * the SQL lookup itself fails (old table shape, missing functions).
+
+    A missing index alone does not change correctness: the same SQL simply
+    scans ``right_events`` and returns the same superset.
+    """
+
+    target = _norm(account_id)
+    if not target or not target.isascii():
+        return _all_right_events()
+    if not _table_exists("right_events"):
+        return []
+    try:
+        fallback = get_connection().execute(
+            f"SELECT 1 FROM right_events WHERE {_RIGHT_EVENT_FALLBACK_PREDICATE} LIMIT 1"
+        ).fetchone()
+        if fallback is not None:
+            return _all_right_events()
+        rows = get_connection().execute(
+            "SELECT rowid AS right_order, * FROM right_events "
+            f"{_RIGHT_EVENT_ACCOUNT_WHERE}ORDER BY rowid ASC",
+            (target, target, target, target),
+        ).fetchall()
+    except sqlite3.Error:
+        return _all_right_events()
     return [dict(row) for row in rows]
 
 

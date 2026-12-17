@@ -170,11 +170,14 @@ from ifrontier.services.explanations.accounts import (
     _all_right_events,
     _contracts_involving_account,
     _event_economic_time_maps,
+    _event_economic_time_maps_for_event_ids,
     _ledger_entries_for_account,
 )
 from ifrontier.services.explanations.sources import (
+    _query_events_by_settlement_event_id,
     _ledger_entries_for_event,
     _load_all_events,
+    _right_events_for_account,
     _right_events_for_credential,
 )
 
@@ -1408,6 +1411,15 @@ def build_benchmark_room(base_dir: str | Path, room: str, target_events: int) ->
         "inserted": inserted,
         "table_counts": _table_counts(base_dir, room),
         "db_sizes": _db_sizes(base_dir, room),
+        "explanation_indexes": sorted(
+            str(row["name"])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND ("
+                "name = 'idx_events_settlement_event_id' "
+                "OR name LIKE 'idx_right_events_%' "
+                "OR name LIKE 'idx_contracts_party_json_%')"
+            )
+        ),
     }
 
 
@@ -2061,8 +2073,20 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
     def _time_maps() -> Any:
         return _event_economic_time_maps()
 
+    def _targeted_time_maps() -> Any:
+        entries = _ledger_entries_for_account(payer)
+        return _event_economic_time_maps_for_event_ids(
+            [entry.get("event_id") for entry in entries]
+        )
+
     def _contracts_for_account() -> Any:
         return _contracts_involving_account(payer)
+
+    def _right_events_for_account_probe() -> Any:
+        return _right_events_for_account(payer)
+
+    def _settlement_event_lookup() -> Any:
+        return _query_events_by_settlement_event_id(sid)
 
     def _ledger_for_event() -> Any:
         return _ledger_entries_for_event(sid)
@@ -2210,7 +2234,7 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
         # --- key internals -------------------------------------------------
         {
             "key": "_load_all_events",
-            "label": "_load_all_events (full event table load + JSON decode)",
+            "label": "_load_all_events (legacy full event table load + JSON decode; no longer used by settlement/account-period)",
             "category": "internal",
             "fn": _load_all,
             "serialize": False,
@@ -2219,7 +2243,7 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
         },
         {
             "key": "_all_right_events",
-            "label": "_all_right_events (full right_events table)",
+            "label": "_all_right_events (legacy full right_events table; no longer used by account-period)",
             "category": "internal",
             "fn": _all_right,
             "serialize": False,
@@ -2228,7 +2252,7 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
         },
         {
             "key": "_event_economic_time_maps",
-            "label": "_event_economic_time_maps (all events -> time maps)",
+            "label": "_event_economic_time_maps (legacy all-events -> time maps; no longer used by account-period)",
             "category": "internal",
             "fn": _time_maps,
             "serialize": False,
@@ -2236,8 +2260,38 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
             "assert": lambda r: len(r[0]) == info["event_count"],
         },
         {
+            "key": "_event_economic_time_maps_for_event_ids",
+            "label": "_event_economic_time_maps_for_event_ids (account ledger ids only; targeted lookup)",
+            "category": "internal",
+            "fn": _targeted_time_maps,
+            "serialize": False,
+            "signature": _map_signature,
+            "assert": lambda r: len(r[0]) == 0
+            and len(r[1]) == m["n_payer_deals"] + info["live_contract_count"],
+        },
+        {
+            "key": "_query_events_by_settlement_event_id",
+            "label": "_query_events_by_settlement_event_id (payload settlement id lookup)",
+            "category": "internal",
+            "fn": _settlement_event_lookup,
+            "serialize": False,
+            "signature": _raw_list_signature,
+            "assert": lambda r: len(r) == 1
+            and r[0].get("logical_type") == "contract.rule_executed"
+            and str((r[0].get("payload") or {}).get("settlement_event_id") or "") == sid,
+        },
+        {
+            "key": "_right_events_for_account",
+            "label": "_right_events_for_account (account holder/actor lookup)",
+            "category": "internal",
+            "fn": _right_events_for_account_probe,
+            "serialize": False,
+            "signature": _raw_list_signature,
+            "assert": lambda r: len(r) == 2 * m["n_payer_deals"],
+        },
+        {
             "key": "_contracts_involving_account",
-            "label": "_contracts_involving_account (full contracts scan)",
+            "label": "_contracts_involving_account (SQL raw-text candidate prefilter + exact token match)",
             "category": "internal",
             "fn": _contracts_for_account,
             "serialize": True,
@@ -2657,7 +2711,7 @@ def _scan_text(full_scan_tables: Dict[str, Dict[str, Any]]) -> str:
 def render_report(payload: Dict[str, Any]) -> str:
     lines: List[str] = []
     meta = payload["metadata"]
-    lines.append("# 经济解释只读查询性能基准（P3）")
+    lines.append("# 经济解释只读查询性能基准（P3/P7）")
     lines.append("")
     lines.append(f"- 生成时间（UTC）: {meta['generated_at_utc']}")
     lines.append(f"- Git HEAD: `{meta['git_head']}`（工作区可能存在其他代理未提交修改）")
@@ -2680,6 +2734,13 @@ def render_report(payload: Dict[str, Any]) -> str:
             f"{info['account_count']} | {_fmt_bytes(db)} | {info['build_seconds']:.2f}s |"
         )
     lines.append("")
+    index_names = payload["scales"][0]["info"].get("explanation_indexes") if payload["scales"] else None
+    if index_names is not None:
+        lines.append(
+            "解释只读辅助索引（init_schema 幂等创建，旧库下次初始化补齐）: "
+            + (", ".join(f"`{name}`" for name in index_names) if index_names else "无")
+        )
+        lines.append("")
     lines.append("事件构成：")
     lines.append("")
     for scale in payload["scales"]:
@@ -2907,7 +2968,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "EXPLAIN QUERY PLAN estimate: full SCAN tables are charged their current "
                 "row count, index SEARCH is charged fetched rows. peak mem is the process "
                 "working set sampled every ~10ms (or tracemalloc when --tracemalloc is used). "
-                "No production code changed."
+                "Reads run against the room's real schema as initialised by init_schema(), "
+                "including the additive explanation indexes (events settlement id, "
+                "right_events holder/actor, contracts party JSON); a room whose indexes are "
+                "missing still returns identical results through plain-SQL scan fallbacks."
             ),
             "construction": (
                 "small real-service template (ContractService create/sign×2/activate/run_rules with "

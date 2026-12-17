@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ifrontier.services.game_time import economic_now
@@ -21,7 +22,9 @@ from .sources import (
     _norm,
     _parse_dt,
     _public_redaction,
+    _query_events_by_settlement_event_id,
     _right_projection_at,
+    _settlement_id_unindexable,
     _unit_for,
 )
 from .terms import (
@@ -548,14 +551,37 @@ def explain_settlement_event(
     event_id = str(settlement_event_id or "").strip()
     if not event_id:
         return _denial(explanation, observer, as_of=as_of_dt)
-    all_events = _load_all_events()
+    try:
+        candidate_events = _query_events_by_settlement_event_id(event_id)
+    except sqlite3.Error:
+        # Older SQLite without JSON functions / unexpected table shape: use the
+        # original full scan and the same Python filter.
+        candidate_events = _load_all_events()
     matching = [
         event
-        for event in all_events
+        for event in candidate_events
         if event.get("logical_type") in {_RULE_EVENT, _SETTLED_EVENT, _DEFAULTED_EVENT}
         and str((event.get("payload") or {}).get("settlement_event_id") or "") == event_id
         and _is_visible(event, as_of_dt)
     ]
+    entries: Optional[List[Dict[str, Any]]] = None
+    if not matching:
+        # The indexed lookup covers text/numeric/boolean payload ids and every
+        # event-type spelling, but a legacy/corrupt payload could stringify an
+        # object/array settlement id (Python repr) in a way SQL cannot index.
+        # Only when ledger rows exist (or the id itself is a non-indexable
+        # container/scientific form, where a zero-ledger receipt could still
+        # select the full contract path) can such a receipt change the response,
+        # so fall back to the full scan exactly in that rare case.
+        entries = _ledger_entries_for_event(event_id)
+        if entries or _settlement_id_unindexable(event_id):
+            matching = [
+                event
+                for event in _load_all_events()
+                if event.get("logical_type") in {_RULE_EVENT, _SETTLED_EVENT, _DEFAULTED_EVENT}
+                and str((event.get("payload") or {}).get("settlement_event_id") or "") == event_id
+                and _is_visible(event, as_of_dt)
+            ]
     matching.sort(key=_event_order)
     contract_ids = {str(event.get("contract_id") or "") for event in matching if event.get("contract_id")}
     obs = _norm(observer)
@@ -571,7 +597,8 @@ def explain_settlement_event(
             )
 
     # Limited / fallback view: only facts involving the observer's own account.
-    entries = _ledger_entries_for_event(event_id)
+    if entries is None:
+        entries = _ledger_entries_for_event(event_id)
     own_entries = [entry for entry in entries if _norm(entry["account_id"]) == obs]
     legs, unpaired = _ledger_legs(entries)
     own_legs = [leg for leg in legs if _norm(leg["from"]) == obs or _norm(leg["to"]) == obs]

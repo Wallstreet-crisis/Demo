@@ -13,6 +13,7 @@ from .sources import (
     _finite,
     _iso,
     _ledger_entries_for_event,
+    _load_contract_events,
     _load_all_events,
     _norm,
     _right_projection_at,
@@ -346,6 +347,7 @@ def _build_execution(
                     contract_id=contract_id,
                     target_event=target_event,
                     all_events_loader=_load_all_events,
+                    contract_events_loader=_load_contract_events,
                 )
                 condition_unresolved = rebuilt_unresolved
                 missing_reads = rebuilt_readings

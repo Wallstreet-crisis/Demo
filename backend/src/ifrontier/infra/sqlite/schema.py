@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from ifrontier.core.logger import get_logger
 from ifrontier.infra.sqlite.bots import init_bot_accounts
 from ifrontier.infra.sqlite.auth import init_auth_schema
@@ -19,6 +21,109 @@ from ifrontier.infra.sqlite.orders import init_order_schema
 from ifrontier.infra.sqlite.settings import init_settings_schema
 from ifrontier.infra.sqlite.securities import init_securities_schema, load_securities_pool_from_env
 from ifrontier.infra.sqlite.companies import init_company_schema
+
+
+def _init_explanation_read_indexes(conn) -> None:
+    """Additive, idempotent indexes used only by read-only explanations.
+
+    No table data, history or write semantics change: these are ordinary
+    ``CREATE INDEX IF NOT EXISTS`` statements, so old rooms pick them up on
+    the next ``init_schema()`` call.  Every read path keeps a plain-SQL scan
+    fallback, so a room whose indexes are missing (or a SQLite build without
+    JSON functions) still returns exactly the same explanation.
+
+    * ``events``: ``explain_settlement_event`` and the account-period economic
+      time map look up ``payload_json.settlement_event_id``.  The expression
+      index maps the JSON value to the same text that the legacy
+      ``str(payload[...])`` comparison used, and its partial WHERE clause
+      excludes missing/invalid JSON so malformed rows never break index
+      maintenance.
+    * ``right_events``: account-period rights list events where the account is
+      in ``from_holder/to_holder/holder_id/actor_id``.  The four normalised
+      expression indexes let the OR lookup use SQLite's multi-index OR.
+      ``idx_right_events_non_ascii`` marks rows whose holder fields contain
+      characters outside printable ASCII (or non-space whitespace); the read
+      path falls back to a full scan when such rows exist so Python's Unicode
+      ``strip()/lower()`` semantics are preserved exactly.
+    * ``contracts``: the account report counts malformed/non-list party JSON
+      (``parse_errors``) and the account-period helpers read contracts that
+      mention one account.  The partial parse-error index keeps that count
+      cheap in normal rooms; ``idx_contracts_party_json_escaped`` marks party
+      JSON containing JSON escapes (``\\uXXXX`` etc.), where the raw-text
+      candidate prefilter could miss a decoded match, triggering a full-scan
+      fallback for exact parity.
+    """
+
+    statements = (
+        (
+            "idx_events_settlement_event_id",
+            "CREATE INDEX IF NOT EXISTS idx_events_settlement_event_id "
+            "ON events(CAST(json_extract(payload_json, '$.settlement_event_id') AS TEXT)) "
+            "WHERE json_valid(payload_json) "
+            "AND json_extract(payload_json, '$.settlement_event_id') IS NOT NULL",
+        ),
+        (
+            "idx_right_events_from_holder_norm",
+            "CREATE INDEX IF NOT EXISTS idx_right_events_from_holder_norm "
+            "ON right_events(lower(trim(COALESCE(from_holder, ''))))",
+        ),
+        (
+            "idx_right_events_to_holder_norm",
+            "CREATE INDEX IF NOT EXISTS idx_right_events_to_holder_norm "
+            "ON right_events(lower(trim(COALESCE(to_holder, ''))))",
+        ),
+        (
+            "idx_right_events_holder_id_norm",
+            "CREATE INDEX IF NOT EXISTS idx_right_events_holder_id_norm "
+            "ON right_events(lower(trim(COALESCE(holder_id, ''))))",
+        ),
+        (
+            "idx_right_events_actor_id_norm",
+            "CREATE INDEX IF NOT EXISTS idx_right_events_actor_id_norm "
+            "ON right_events(lower(trim(COALESCE(actor_id, ''))))",
+        ),
+        (
+            "idx_right_events_non_ascii",
+            "CREATE INDEX IF NOT EXISTS idx_right_events_non_ascii "
+            "ON right_events(credential_id) WHERE "
+            "(from_holder IS NOT NULL AND trim(from_holder) GLOB '*[^ -~]*') "
+            "OR (to_holder IS NOT NULL AND trim(to_holder) GLOB '*[^ -~]*') "
+            "OR (holder_id IS NOT NULL AND trim(holder_id) GLOB '*[^ -~]*') "
+            "OR (actor_id IS NOT NULL AND trim(actor_id) GLOB '*[^ -~]*')",
+        ),
+        (
+            "idx_contracts_party_json_errors",
+            "CREATE INDEX IF NOT EXISTS idx_contracts_party_json_errors "
+            "ON contracts(contract_id) WHERE "
+            "(parties_json IS NOT NULL AND parties_json <> '' AND "
+            "CASE WHEN json_valid(parties_json) = 0 THEN 1 "
+            "WHEN json_type(parties_json) <> 'array' THEN 1 ELSE 0 END = 1) "
+            "OR (signed_parties_json IS NOT NULL AND signed_parties_json <> '' AND "
+            "CASE WHEN json_valid(signed_parties_json) = 0 THEN 1 "
+            "WHEN json_type(signed_parties_json) <> 'array' THEN 1 ELSE 0 END = 1) "
+            "OR (invited_parties_json IS NOT NULL AND invited_parties_json <> '' AND "
+            "CASE WHEN json_valid(invited_parties_json) = 0 THEN 1 "
+            "WHEN json_type(invited_parties_json) <> 'array' THEN 1 ELSE 0 END = 1) "
+            "OR (required_signers_json IS NOT NULL AND required_signers_json <> '' AND "
+            "CASE WHEN json_valid(required_signers_json) = 0 THEN 1 "
+            "WHEN json_type(required_signers_json) <> 'array' THEN 1 ELSE 0 END = 1)",
+        ),
+        (
+            "idx_contracts_party_json_escaped",
+            "CREATE INDEX IF NOT EXISTS idx_contracts_party_json_escaped "
+            "ON contracts(contract_id) WHERE "
+            "instr(parties_json, char(92)) > 0 "
+            "OR instr(signed_parties_json, char(92)) > 0 "
+            "OR instr(invited_parties_json, char(92)) > 0 "
+            "OR instr(required_signers_json, char(92)) > 0",
+        ),
+    )
+    for name, sql in statements:
+        try:
+            conn.execute(sql)
+        except sqlite3.Error as exc:  # e.g. JSON1 unavailable or an old table shape
+            _log.warning("Explanation read index %s not created: %s", name, exc)
+    conn.commit()
 
 
 def init_schema() -> None:
@@ -137,3 +242,6 @@ def init_schema() -> None:
 
     # 新闻链条存储
     init_news_chain_schema()
+
+    # 只读经济解释的辅助索引（幂等；旧库在下次 init_schema 时补齐）
+    _init_explanation_read_indexes(conn)

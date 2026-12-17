@@ -11,16 +11,20 @@ from ifrontier.services.game_time import economic_now
 from .sources import (
     SCHEMA_VERSION,
     _EPS,
-    _all_right_events,
+    _all_right_events,  # re-exported for the benchmark's internal baseline probes
     _denial,
     _finite,
     _fmt,
     _iso,
     _ledger_entries_for_account,
-    _load_all_events,
     _norm,
+    _event_rows_by_event_ids,
+    _event_rows_by_settlement_event_ids,
+    _load_all_events,
     _parse_dt,
+    _right_events_for_account,
     _right_status_after_event,
+    _settlement_id_unindexable,
     _table_exists,
     _unit_for,
 )
@@ -29,10 +33,14 @@ from .contracts import (
 )
 
 
-def _event_economic_time_maps() -> Tuple[Dict[str, Tuple[str, datetime]], Dict[str, Tuple[str, datetime]]]:
+def _event_time_maps_from_events(
+    events: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[str, Tuple[str, datetime]], Dict[str, Tuple[str, datetime]]]:
+    """Build the legacy (by event_id, by settlement_event_id) time maps."""
+
     by_event: Dict[str, Tuple[str, datetime]] = {}
     by_settlement: Dict[str, Tuple[str, datetime]] = {}
-    for event in _load_all_events():
+    for event in events:
         dt = event.get("occurred_dt")
         if dt is None:
             continue
@@ -45,6 +53,75 @@ def _event_economic_time_maps() -> Tuple[Dict[str, Tuple[str, datetime]], Dict[s
             if previous is None or dt < previous[1]:
                 by_settlement[str(sid)] = (occurred, dt)
     return by_event, by_settlement
+
+
+def _event_economic_time_maps() -> Tuple[Dict[str, Tuple[str, datetime]], Dict[str, Tuple[str, datetime]]]:
+    """Full-table legacy time map (kept for benchmarks/back-compat)."""
+
+    return _event_time_maps_from_events(_load_all_events())
+
+
+def _event_economic_time_maps_for_event_ids(
+    event_ids: Sequence[str],
+) -> Tuple[Dict[str, Tuple[str, datetime]], Dict[str, Tuple[str, datetime]]]:
+    """Time maps restricted to the ledger event ids an account actually needs.
+
+    ``_entry_timing`` only ever looks up ``ledger_entries.event_id`` in the two
+    maps.  Instead of loading every event row, fetch:
+
+    * events whose own ``event_id`` is one of those ids (primary-key index);
+    * events whose payload ``settlement_event_id`` is one of those ids (partial
+      expression index, or a plain scan if the index is absent).
+
+    Building the maps from only those rows is equivalent to building the full
+    maps and performing the same lookups: map entries are keyed by event id /
+    settlement id and are never consulted for ids outside this set.  Ties and
+    malformed rows follow the original code exactly.  A SQL error (JSON1
+    unavailable, or an old table shape) falls back to the full legacy map.
+    """
+
+    ids = [str(value) if value is not None else "" for value in event_ids]
+    if not ids:
+        return {}, {}
+    try:
+        by_event_rows = _event_rows_by_event_ids(ids)
+        by_settlement_rows = _event_rows_by_settlement_event_ids(ids)
+    except sqlite3.Error:
+        return _event_economic_time_maps()
+    by_event = _event_time_maps_from_events(by_event_rows)[0]
+    by_settlement = _event_time_maps_from_events(by_settlement_rows)[1]
+    if _unindexable_settlement_lookup(ids, by_event, by_settlement):
+        # A legacy/corrupt payload could stringify a JSON object/array (Python
+        # repr) or an extreme float into an id the expression index cannot
+        # look up.  Only unresolved ids are inspected, so normal rooms never
+        # take this full-map fallback.
+        return _event_economic_time_maps()
+    return by_event, by_settlement
+
+
+def _unindexable_settlement_lookup(
+    event_ids: Sequence[str],
+    by_event: Dict[str, Tuple[str, datetime]],
+    by_settlement: Dict[str, Tuple[str, datetime]],
+) -> bool:
+    """Whether an unresolved ledger event id could be a non-indexable link.
+
+    ``str()`` of a JSON object/list settlement id is a Python container repr
+    (``"{'a': 1}"`` / ``"[1, 2]"``), and extreme floats render in scientific
+    notation that differs from SQLite's ``CAST(... AS TEXT)``.  If such an id
+    is not resolved by the targeted maps, the legacy full map could still
+    contain an entry for it, so the caller must fall back to the full map.
+    Normal UUID/path/string ids, numeric ids and booleans are all resolved (or
+    genuinely unlinked) by the targeted lookups and never trigger this.
+    """
+
+    for value in event_ids:
+        key = str(value) if value is not None else ""
+        if key in by_event or key in by_settlement:
+            continue
+        if _settlement_id_unindexable(key):
+            return True
+    return False
 
 
 def _entry_timing(
@@ -71,21 +148,69 @@ def _entry_timing(
     }
 
 
-def _contracts_involving_account(account_id: str) -> List[Dict[str, Any]]:
+_CONTRACT_INVOLVING_FIELDS = (
+    "contract_id",
+    "status",
+    "title",
+    "parties_json",
+    "required_signers_json",
+    "invited_parties_json",
+    "signed_parties_json",
+    "creator_id",
+    "trigger_policy_json",
+    "terms_json",
+    "rule_state_json",
+    "created_at",
+    "activated_at",
+    "updated_at",
+    "kind",
+    "has_rules",
+)
+_CONTRACTS_INVOLVING_SELECT = (
+    "SELECT contract_id, status, title, parties_json, required_signers_json, "
+    "invited_parties_json, signed_parties_json, creator_id, trigger_policy_json, "
+    "terms_json, rule_state_json, created_at, activated_at, updated_at, kind, has_rules "
+    "FROM contracts ORDER BY rowid ASC"
+)
+
+
+def _contract_row_view(row: Any) -> Dict[str, Any]:
+    """Return exactly the legacy selected columns in their original order."""
+
+    return {field: row[field] for field in _CONTRACT_INVOLVING_FIELDS}
+
+
+def _contracts_involving_account(
+    account_id: str, *, _candidates: Optional[Sequence[Any]] = None
+) -> List[Dict[str, Any]]:
+    """Contracts whose party/creator fields mention *account_id*.
+
+    Uses a SQL raw-text candidate prefilter (see
+    ``account_report._contract_candidate_rows``) and then the original exact
+    Python token comparison, so the returned rows and semantics are unchanged.
+    ``_candidates`` lets ``explain_account_period`` share one candidate scan
+    with the account report; when omitted (or when the prefilter declines),
+    this function queries / scans the contracts table itself.
+    """
+
     if not _table_exists("contracts"):
         return []
     target = _norm(account_id)
-    try:
-        rows = get_connection().execute(
-            "SELECT contract_id, status, title, parties_json, required_signers_json, "
-            "invited_parties_json, signed_parties_json, creator_id, trigger_policy_json, "
-            "terms_json, rule_state_json, created_at, activated_at, updated_at, kind, has_rules "
-            "FROM contracts ORDER BY rowid ASC"
-        ).fetchall()
-    except sqlite3.Error:
-        return []
+    candidates: Optional[Sequence[Any]] = _candidates
+    if candidates is None:
+        try:
+            from ifrontier.services.account_report import _contract_candidate_rows
+
+            candidates = _contract_candidate_rows(get_connection(), account_id)
+        except Exception:
+            candidates = None
+    if candidates is None:
+        try:
+            candidates = get_connection().execute(_CONTRACTS_INVOLVING_SELECT).fetchall()
+        except sqlite3.Error:
+            return []
     out = []
-    for row in rows:
+    for row in candidates:
         tokens: set = set()
         creator = _norm(row["creator_id"])
         if creator:
@@ -101,7 +226,7 @@ def _contracts_involving_account(account_id: str) -> List[Dict[str, Any]]:
                     if norm:
                         tokens.add(norm)
         if target in tokens:
-            out.append(dict(row))
+            out.append(_contract_row_view(row))
     return out
 
 
@@ -114,7 +239,7 @@ def _account_rights_view(
 ) -> Dict[str, Any]:
     account = _norm(account_id)
     events: List[Dict[str, Any]] = []
-    for event in _all_right_events():
+    for event in _right_events_for_account(account):
         occurred_raw = event.get("occurred_at")
         occurred = _parse_dt(occurred_raw)
         if occurred is None:
@@ -250,9 +375,11 @@ def explain_account_period(
     from_dt = _parse_dt(from_at) if from_at is not None else None
     to_dt = _parse_dt(to_at) if to_at is not None else None
     reference_now = as_of_dt or economic_now()
-    by_event, by_settlement = _event_economic_time_maps()
 
     raw_entries = _ledger_entries_for_account(account)
+    by_event, by_settlement = _event_economic_time_maps_for_event_ids(
+        [entry.get("event_id") for entry in raw_entries]
+    )
     decorated: List[Dict[str, Any]] = []
     for entry in raw_entries:
         timing = _entry_timing(entry, by_event, by_settlement)
@@ -497,8 +624,17 @@ def explain_account_period(
         if event["event_type"] == "USED"
     ]
 
-    # Contract/obligation link.
-    contract_rows = _contracts_involving_account(account)
+    # Contract/obligation link.  One raw-text candidate scan is shared by the
+    # pending-rule lookup below and by the account report reference; both still
+    # apply their own exact token parsing to the candidates.
+    contract_candidates: Optional[Sequence[Any]]
+    try:
+        from ifrontier.services.account_report import _contract_candidate_rows
+
+        contract_candidates = _contract_candidate_rows(get_connection(), account)
+    except Exception:
+        contract_candidates = None
+    contract_rows = _contracts_involving_account(account, _candidates=contract_candidates)
     pending_rules: List[Dict[str, Any]] = []
     for contract_row in contract_rows:
         if str(contract_row.get("status") or "").upper() != "ACTIVE":
@@ -517,7 +653,11 @@ def explain_account_period(
         try:
             from ifrontier.services.account_report import build_account_report
 
-            report = build_account_report(account, now=reference_now)
+            report = build_account_report(
+                account,
+                now=reference_now,
+                _contract_candidates=contract_candidates,
+            )
             account_report_ref = {
                 "available": True,
                 "cash_balance": report.get("cash", {}).get("balance"),

@@ -333,18 +333,43 @@ def _resolve_condition_reads(
     contract_id: str,
     target_event: Dict[str, Any],
     all_events_loader,
+    contract_events_loader=None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Resolve the provable subset of condition reads.
+
+    Cross-contract reads (``contract.status:<other>`` / ``contract.runs:<other>:<rule>``)
+    need the events of *that* contract only.  Callers should pass
+    ``contract_events_loader`` (the indexed ``WHERE contract_id = ?`` loader)
+    so the legacy full ``events`` scan is not needed; when it is omitted the
+    old ``all_events_loader`` path is kept for compatibility.
+    """
+
     known: Dict[str, Any] = {}
     readings: List[Dict[str, Any]] = []
     unresolved: List[Dict[str, Any]] = []
     notes: List[str] = []
     all_events: Optional[List[Dict[str, Any]]] = None
+    contract_events: Dict[str, List[Dict[str, Any]]] = {}
 
     def get_all() -> List[Dict[str, Any]]:
         nonlocal all_events
         if all_events is None:
             all_events = list(all_events_loader() or [])
         return all_events
+
+    def events_for_contract(target_contract_id: Any) -> List[Dict[str, Any]]:
+        """Events of one contract; identical set to filtering ``get_all()``."""
+
+        cid = str(target_contract_id or "")
+        if contract_events_loader is not None:
+            if cid not in contract_events:
+                contract_events[cid] = list(contract_events_loader(cid) or [])
+            return contract_events[cid]
+        return [
+            event
+            for event in get_all()
+            if str(event.get("contract_id") or "") == cid
+        ]
 
     for ref in refs:
         raw = str(ref)
@@ -362,7 +387,9 @@ def _resolve_condition_reads(
                     }
                 )
             else:
-                value, basis = _contract_status_at(cid, target_event.get("commit_order"), get_all())
+                value, basis = _contract_status_at(
+                    cid, target_event.get("commit_order"), events_for_contract(cid)
+                )
                 if value is not None:
                     known[raw] = value
                     readings.append(
@@ -385,7 +412,7 @@ def _resolve_condition_reads(
                 cid, rule_id = rest.split(":", 1)
                 events = [
                     event
-                    for event in get_all()
+                    for event in events_for_contract(cid)
                     if event.get("logical_type") == _RULE_EVENT
                     and str(event.get("contract_id") or "") == str(cid)
                     and str((event.get("payload") or {}).get("rule_id") or "") == str(rule_id)
