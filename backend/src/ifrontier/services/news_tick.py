@@ -288,6 +288,11 @@ class NewsTickEngine:
             # 0) 定期生成新的系统新闻
             spawn_events = await self._periodic_spawn(now=now)
 
+            # 0.4) 重评世界事实/候选剧情前提：取消、延期或替代失效分支。
+            #      必须在场景卡处理前执行，失效前提不得发布成功版本。
+            world_plot = await self._advance_world_plot(now=now)
+            spawn_events.extend(world_plot.get("events") or [])
+
             # 0.5) 处理剧情树节点 (Scenario Nodes)
             scenario_events = await self._tick_scenario_cards(now=now, limit=limit)
             spawn_events.extend(scenario_events)
@@ -321,6 +326,38 @@ class NewsTickEngine:
                     {k: v for k, v in publication.items() if k != "events"}
                     for publication in company_publications
                 ],
+                "world_plot": {
+                    k: v for k, v in world_plot.items() if k != "events"
+                },
+            }
+
+    async def _advance_world_plot(self, *, now: datetime) -> Dict[str, Any]:
+        """Re-evaluate world-fact plot candidates before scenario cards run.
+
+        The service is the only writer: it cancels/defers candidates whose
+        premise no longer holds, records deterministic plot-outcome markers and
+        never emits a candidate's success version itself.  Failure of this
+        optional pre-pass must not stop the rest of the news tick.
+        """
+        from ifrontier.services import world_facts
+
+        def _advance() -> Dict[str, Any]:
+            return world_facts.advance_plot(
+                now=now,
+                event_store=self._event_store,
+                news_service=self._news,
+            )
+
+        try:
+            return await asyncio.to_thread(_advance)
+        except Exception:
+            _log.exception("World plot advancement step failed")
+            return {
+                "now": now.isoformat(),
+                "evaluated": [],
+                "cancelled": [],
+                "deferred": [],
+                "events": [],
             }
 
     async def _publish_company_disclosures(self, *, now: datetime) -> List[Dict[str, Any]]:

@@ -66,7 +66,8 @@ def parse_world_v1(success_criteria: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(world, dict):
         raise ScenarioConditionError("world_v1 must be a dict")
     if world.keys() - {"min_window_seconds", "min_cash", "active_symbol", "company_state",
-                       "requires_broadcast_card", "excludes_broadcast_card"}:
+                       "requires_broadcast_card", "excludes_broadcast_card",
+                       "world_fact", "excludes_world_fact"}:
         raise ScenarioConditionError("unknown world_v1 condition")
     return world
 
@@ -304,6 +305,30 @@ def _evaluate_conditions(
         if not math.isfinite(cash) or cash + 1e-9 < float(amount):
             return False, "MIN_CASH_NOT_MET"
 
+    if "world_fact" in world:
+        from ifrontier.services import world_facts
+
+        for fact_key, statuses in _parse_world_fact_specs(
+            world["world_fact"], name="world_fact"
+        ):
+            state = world_facts.get_fact_state(
+                fact_key, as_of=now, audience="internal"
+            )
+            if not _world_fact_condition_matches(state, statuses):
+                return False, "WORLD_FACT_NOT_SATISFIED"
+
+    if "excludes_world_fact" in world:
+        from ifrontier.services import world_facts
+
+        for fact_key, statuses in _parse_world_fact_specs(
+            world["excludes_world_fact"], name="excludes_world_fact"
+        ):
+            state = world_facts.get_fact_state(
+                fact_key, as_of=now, audience="internal"
+            )
+            if _world_fact_condition_matches(state, statuses):
+                return False, "EXCLUDED_WORLD_FACT_PRESENT"
+
     if "company_state" in world:
         from ifrontier.infra.sqlite.companies import STATES, current_company
 
@@ -339,6 +364,56 @@ def _evaluate_conditions(
         if card_was_successfully_broadcast(card_id.strip(), now=now):
             return False, "EXCLUDED_BROADCAST_PRESENT"
     return True, ""
+
+
+# --- world_fact conditions ----------------------------------------------------
+
+#: States an authored ``world_v1`` fact condition may ask for.  ``OCCURRED`` is
+#: an alias for "happened" (internal ``UNDISCLOSED`` or ``PUBLISHED``); a
+#: future ``CANDIDATE`` never satisfies an occurred condition.  Public-facing
+#: branches should require ``PUBLISHED`` so an undisclosed fact cannot leak.
+WORLD_FACT_CONDITION_STATES = frozenset(
+    {"OCCURRED", "UNDISCLOSED", "PUBLISHED", "CANDIDATE", "RETRACTED", "ABSENT"}
+)
+
+
+def _parse_world_fact_specs(
+    value: Any, *, name: str
+) -> List[tuple[str, List[str]]]:
+    """Validate ``world_fact`` / ``excludes_world_fact`` specs (dict or list)."""
+    raw_specs = list(value) if isinstance(value, (list, tuple)) else [value]
+    if not raw_specs:
+        raise ScenarioConditionError(f"{name} must not be empty")
+    parsed: List[tuple[str, List[str]]] = []
+    for spec in raw_specs:
+        if not isinstance(spec, dict) or spec.keys() - {"fact_key", "status"}:
+            raise ScenarioConditionError(f"invalid {name}")
+        fact_key = spec.get("fact_key")
+        if not isinstance(fact_key, str) or not fact_key.strip():
+            raise ScenarioConditionError(f"invalid {name}.fact_key")
+        raw_status = spec.get("status", ["OCCURRED"])
+        statuses = (
+            list(raw_status)
+            if isinstance(raw_status, (list, tuple))
+            else [raw_status]
+        )
+        if not statuses:
+            raise ScenarioConditionError(f"invalid {name}.status")
+        normalized: List[str] = []
+        for state in statuses:
+            if not isinstance(state, str) or state.strip().upper() not in WORLD_FACT_CONDITION_STATES:
+                raise ScenarioConditionError(f"invalid {name}.status")
+            if state.strip().upper() not in normalized:
+                normalized.append(state.strip().upper())
+        parsed.append((fact_key.strip(), normalized))
+    return parsed
+
+
+def _world_fact_condition_matches(state: str, statuses: List[str]) -> bool:
+    if state in statuses:
+        return True
+    # OCCURRED means "the fact has happened", whether or not it was published.
+    return "OCCURRED" in statuses and state in {"UNDISCLOSED", "PUBLISHED"}
 
 
 def evaluate_due_card(
