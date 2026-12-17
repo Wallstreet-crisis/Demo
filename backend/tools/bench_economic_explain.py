@@ -29,6 +29,11 @@ Data construction (recorded in the emitted report)
    remapped consistently; the recorded ``cash:<payer>`` read in
    ``condition_evidence`` equals the payer's actual running balance at that
    execution time.
+   Copied receipt payloads that carry the clause-version binding
+   (``rule_executed``, and ``settled`` / ``defaulted`` if the template ever
+   emits them) get ``terms_digest`` / ``terms_rules_count`` recomputed from the
+   remapped contract terms using the real event writer's canonicalisation;
+   legacy payloads without those fields stay legacy (no fabricated digest).
 4. Accounts are created only through ``create_account`` (initial funding is
    not part of the ledger by design).  No balance is UPDATEd directly and no
    balance is written without a corresponding ledger row: each replicated
@@ -511,6 +516,10 @@ def _build_template(base_dir: str | Path) -> Dict[str, Any]:
     assert len(ledger_rows) == 4
     assert len(right_event_rows) == 2
     assert "condition_evidence" in rule_payload and "transfer_evidence" in rule_payload
+    if rule_payload.get("terms_digest") is not None:
+        assert rule_payload["terms_digest"] == ContractService._terms_digest(
+            json.loads(contract_row["terms_json"])
+        )
     assert contract_row["status"] == "SETTLED"
     return tpl
 
@@ -550,7 +559,13 @@ def _replace_tokens(value: Any, tokens: Sequence[Tuple[str, str]]) -> Any:
     if isinstance(value, list):
         return [_replace_tokens(item, tokens) for item in value]
     if isinstance(value, dict):
-        return {key: _replace_tokens(item, tokens) for key, item in value.items()}
+        # Receipt payloads may key maps by account id (e.g. shortfall_by_from
+        # in a defaulted/settled receipt); remap those keys too so a copied
+        # settle/defaulted payload stays internally consistent.
+        return {
+            (_replace_tokens(key, tokens) if isinstance(key, str) else key): _replace_tokens(item, tokens)
+            for key, item in value.items()
+        }
     return value
 
 
@@ -568,6 +583,31 @@ def _replace_str_tokens(text: str, tokens: Sequence[Tuple[str, str]]) -> str:
         if old:
             out = out.replace(old, new)
     return out
+
+
+def _apply_replicated_terms_binding(
+    payload: Dict[str, Any], replicated_terms: Dict[str, Any]
+) -> None:
+    """Rebind copied receipt payloads to the *replicated* contract terms.
+
+    Template event payloads carry ``terms_digest`` (SHA-256 of the canonical
+    execution-time terms) and ``terms_rules_count``.  Replication remaps
+    account / credential tokens inside ``contract.terms_json``, so copying the
+    template digest verbatim would describe different terms and the
+    p2-settlement binding check would report ``terms_digest_mismatch``.
+    Recompute the same fields from the replicated terms (same canonicalisation
+    as ``ContractService._terms_digest``) for every receipt payload that has
+    them (rule_executed, settled, defaulted).  A legacy payload without these
+    keys is left untouched: no digest is fabricated for old archives.
+    """
+
+    if "terms_digest" in payload:
+        digest = ContractService._terms_digest(replicated_terms)
+        if not digest:
+            raise RuntimeError("cannot compute terms_digest for replicated terms")
+        payload["terms_digest"] = digest
+    if "terms_rules_count" in payload:
+        payload["terms_rules_count"] = ContractService._terms_rules_count(replicated_terms)
 
 
 def _deal_times(i: int, total_deals: int) -> Tuple[datetime, datetime, datetime]:
@@ -686,6 +726,19 @@ def _replicate_deal_rows(
     t1_in_map = {TEMPLATE_T1: _iso(t1), TEMPLATE_T1[:-6] + "Z": _iso_z(t1)}
     t2_in_map = {TEMPLATE_T2: _iso(t2), TEMPLATE_T2[:-6] + "Z": _iso_z(t2)}
 
+    # --- contract row ------------------------------------------------------
+    # Built before the events so copied receipt payloads can recompute their
+    # terms_digest from the exact replicated terms body stored on the row.
+    contract_row = dict(tpl["contract"])
+    for key, value in list(contract_row.items()):
+        if key == "contract_id":
+            contract_row[key] = contract_id
+        elif isinstance(value, str):
+            contract_row[key] = _replace_tokens(value, tokens)
+    replicated_terms = json.loads(contract_row["terms_json"])
+    if not isinstance(replicated_terms, dict):
+        raise RuntimeError("replicated contract terms_json is not an object")
+
     # --- events (5 contract events) ---------------------------------------
     event_rows: List[tuple] = []
     event_cols = list(tpl["contract_events"][0].keys())
@@ -707,6 +760,14 @@ def _replicate_deal_rows(
                 if item.get("asset_type") == "CASH":
                     item["available"] = balance_before
                     item["ratio"] = balance_before / 7000.0
+            _apply_replicated_terms_binding(payload, replicated_terms)
+            payload_json = json.dumps(payload, ensure_ascii=False)
+        elif any(tag in ltype for tag in ("SETTLED", "DEFAULTED")):
+            # Manual-settlement / default receipts also bind to the clause
+            # version; handle them if a future template includes such events.
+            payload = json.loads(template_event["payload_json"])
+            payload = _replace_tokens(payload, tokens)
+            _apply_replicated_terms_binding(payload, replicated_terms)
             payload_json = json.dumps(payload, ensure_ascii=False)
         else:
             payload_json = _replace_str_tokens(template_event["payload_json"], tokens)
@@ -724,14 +785,6 @@ def _replicate_deal_rows(
             "contract_id": contract_id,
         }
         event_rows.append(tuple(row[col] for col in event_cols))
-
-    # --- contract row ------------------------------------------------------
-    contract_row = dict(tpl["contract"])
-    for key, value in list(contract_row.items()):
-        if key == "contract_id":
-            contract_row[key] = contract_id
-        elif isinstance(value, str):
-            contract_row[key] = _replace_tokens(value, tokens)
 
     # --- ledger rows (4: payer/payee cash, payer/payee right) --------------
     ledger_cols = list(tpl["ledger"][0].keys())
@@ -2034,6 +2087,11 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
                 and (r.get("condition") or {}).get("evidence_status") == "recorded"
                 and isinstance(r.get("transfer_evidence"), dict)
                 and float((r.get("actual") or {}).get("cash_total") or 0.0) == 7000.0
+                and (r.get("terms") or {}).get("binding_status") == "verified"
+                and not any(
+                    item.get("code") in {"terms_digest_mismatch", "terms_rules_count_conflict"}
+                    for item in (r.get("evidence_conflicts") or [])
+                )
             ),
         },
         {
@@ -2047,6 +2105,7 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
                 r.get("status") == "ok"
                 and len(r.get("executions") or []) == 1
                 and (r.get("control") or {}).get("status") == "no_pending_rules"
+                and ((r.get("executions") or [{}])[0].get("terms") or {}).get("status") == "proven"
             ),
         },
         {
@@ -2069,7 +2128,15 @@ def build_query_plan(info: Dict[str, Any]) -> List[Dict[str, Any]]:
             "fn": _settle,
             "serialize": True,
             "signature": _default_signature,
-            "assert": lambda r: r.get("status") == "ok" and float((r.get("actual") or {}).get("cash_total") or 0.0) == 7000.0,
+            "assert": lambda r: (
+                r.get("status") == "ok"
+                and float((r.get("actual") or {}).get("cash_total") or 0.0) == 7000.0
+                and (r.get("terms") or {}).get("binding_status") == "verified"
+                and not any(
+                    item.get("code") in {"terms_digest_mismatch", "terms_rules_count_conflict"}
+                    for item in (r.get("evidence_conflicts") or [])
+                )
+            ),
         },
         {
             "key": "explain_account_period_window",
@@ -2857,7 +2924,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "payers); no direct UPDATE accounts; cash identity is asserted. Replicated background "
                 "news.broadcasted rows use the real EventEnvelope/NewsBroadcastedPayload schema through the event "
                 "store (full delivery pipeline only for the real blue-gold scenario); explanations never read "
-                "news tables."
+                "news tables. Copied receipt payloads (rule_executed / settled / defaulted if present) carry a "
+                "terms_digest / terms_rules_count recomputed from the remapped contract terms with the real "
+                "writer's canonicalisation; legacy payloads without those fields are not given a fabricated digest."
             ),
         },
         "scales": [],

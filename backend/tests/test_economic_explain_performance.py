@@ -48,6 +48,7 @@ for _path in (SRC, TOOLS):
 import bench_economic_explain as bench  # noqa: E402
 from ifrontier.infra.sqlite.db import get_connection  # noqa: E402
 from ifrontier.infra.sqlite.schema import init_schema  # noqa: E402
+from ifrontier.services.contracts import ContractService  # noqa: E402
 from ifrontier.services.economic_explain import (  # noqa: E402
     compare_account_paths,
     explain_account_period,
@@ -149,6 +150,43 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert m["expected_entries_full"] == 6
         assert m["expected_window_entries"] == 2
 
+        # The replicated rule receipt must bind to the replicated contract
+        # terms, not to the template's original digest (p2-settlement).
+        _conn = get_connection()
+        _terms_row = _conn.execute(
+            "SELECT terms_json FROM contracts WHERE contract_id = ?", (cid,)
+        ).fetchone()
+        _rule_row = _conn.execute(
+            "SELECT payload_json FROM events WHERE contract_id = ? "
+            "AND lower(event_type) LIKE '%rule_executed%' ORDER BY rowid LIMIT 1",
+            (cid,),
+        ).fetchone()
+        _rule_payload = json.loads(_rule_row["payload_json"])
+        _replicated_terms = json.loads(_terms_row["terms_json"])
+        assert _rule_payload["terms_digest"] == ContractService._terms_digest(_replicated_terms)
+        assert _rule_payload["terms_rules_count"] == 1
+        assert "user:payer:00" in json.dumps(_replicated_terms, ensure_ascii=False)
+        assert "user:alice" not in json.dumps(_replicated_terms, ensure_ascii=False)
+        # Every replicated deal (not just the measured one) must be bound to
+        # its own remapped terms, so no synthetic receipt carries the template
+        # digest / template accounts.
+        _all_rule_rows = _conn.execute(
+            "SELECT e.payload_json, c.terms_json FROM events e "
+            "JOIN contracts c ON c.contract_id = e.contract_id "
+            "WHERE lower(e.event_type) LIKE '%rule_executed%' "
+            "AND c.title LIKE 'bench deal %'"
+        ).fetchall()
+        assert len(_all_rule_rows) == info["deal_count"]
+        for _row in _all_rule_rows:
+            _payload = json.loads(_row["payload_json"])
+            _terms = json.loads(_row["terms_json"])
+            assert _payload["terms_digest"] == ContractService._terms_digest(_terms)
+            assert _payload["terms_rules_count"] == 1
+            assert "user:alice" not in json.dumps(_terms, ensure_ascii=False)
+            # Exact quoted token: right:slot:0001 is a prefix of deal 100's
+            # right:slot:000100, so a bare substring check would be wrong.
+            assert '"right:slot:0001"' not in json.dumps(_terms, ensure_ascii=False)
+
         before = bench.read_only_state(base, room, deep=True)
 
         # --- 2. single execution (condition + transfer evidence) ----------
@@ -173,6 +211,15 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert len(ex["rights"]["transfers"]) == 1
         assert ex["coverage"]["complete"] is True
         assert ex["coverage"]["degraded"] is False
+        assert ex["terms"]["status"] == "proven"
+        assert ex["terms"]["verified"] is True
+        assert ex["terms"]["binding_status"] == "verified"
+        assert ex["terms_binding"]["status"] == "verified"
+        assert not [
+            item
+            for item in ex["evidence_conflicts"]
+            if item.get("code") in {"terms_digest_mismatch", "terms_rules_count_conflict"}
+        ]
 
         # Generic denial for an unrelated observer; nothing about the deal leaks.
         denied = explain_contract_execution(cid, observer="user:mallory", rule_id="r1")
@@ -186,6 +233,7 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert ct["status"] == "ok" and ct["explanation"] == "contract"
         assert len(ct["executions"]) == 1
         assert ct["executions"][0]["actual"]["cash_total"] == pytest.approx(7000.0)
+        assert ct["executions"][0]["terms"]["status"] == "proven"
         assert ct["control"]["status"] == "no_pending_rules"
         assert ct["pending_rules"] == []
         assert ct["actual_totals"]["cash_total"] == pytest.approx(7000.0)
@@ -206,6 +254,13 @@ def test_small_isolated_room_correct_read_only_and_bounded(tmp_path):
         assert se["claims"]["can_claim_money_arrived"] is True
         assert se["target"]["settlement_event_id"] == sid
         assert se["target"]["contract_id"] == cid
+        assert se["terms"]["status"] == "proven"
+        assert se["terms_binding"]["status"] == "verified"
+        assert not [
+            item
+            for item in se["evidence_conflicts"]
+            if item.get("code") in {"terms_digest_mismatch", "terms_rules_count_conflict"}
+        ]
 
         # --- 5. account periods: window vs full history -------------------
         full = explain_account_period(payer, observer=observer)
@@ -449,3 +504,68 @@ def test_ledger_indexes_are_created_idempotently_on_existing_db(tmp_path):
         after = bench.fingerprint_room(base, room, deep=True)
         assert expected <= _index_names()
         assert after == before, "re-running init_schema must not change rows, balances or rights"
+
+
+def test_replicated_receipt_terms_digest_is_recomputed_for_rule_and_settle_shapes():
+    """Copied rule/settled/defaulted payloads follow the replicated terms body.
+
+    The benchmark copies real template events.  Tokens in ``contract.terms``
+    are remapped per deal, so any copied receipt payload that carries the
+    clause-version binding (rule_executed / settled / defaulted) must have its
+    ``terms_digest`` / ``terms_rules_count`` recomputed from the *replicated*
+    terms; a legacy payload without those fields must stay legacy (no
+    fabricated digest).
+    """
+
+    replicated_terms = {
+        "rules": [
+            {
+                "rule_id": "r1",
+                "schedule": {"type": "once"},
+                "condition": True,
+                "actions": {
+                    "transfers": [
+                        {
+                            "from": "user:payer:01",
+                            "to": "user:payee:01",
+                            "asset_type": "CASH",
+                            "symbol": "CASH",
+                            "quantity": 7000.0,
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    expected_digest = ContractService._terms_digest(replicated_terms)
+    assert expected_digest and len(expected_digest) == 64
+
+    for shape in ("rule", "settled", "defaulted"):
+        payload = {
+            "contract_id": "deal-contract",
+            "settlement_event_id": "deal-settlement",
+            "terms_digest": "0" * 64,
+            "terms_rules_count": 99,
+            "transfer_evidence": {"fill_ratio": 1.0},
+        }
+        bench._apply_replicated_terms_binding(payload, replicated_terms)
+        assert payload["terms_digest"] == expected_digest, shape
+        assert payload["terms_rules_count"] == 1, shape
+        assert payload["transfer_evidence"] == {"fill_ratio": 1.0}, shape
+        assert payload["contract_id"] == "deal-contract", shape
+
+    legacy_payload = {"contract_id": "legacy", "settlement_event_id": "legacy-sid"}
+    bench._apply_replicated_terms_binding(legacy_payload, replicated_terms)
+    assert "terms_digest" not in legacy_payload
+    assert "terms_rules_count" not in legacy_payload
+
+    # Settled/defaulted payloads may key shortfall maps by payer account; the
+    # token remap must cover dict keys as well as values.
+    remapped = bench._replace_tokens(
+        {"shortfall_by_from": {"user:alice": 10.0}, "note": "paid by user:alice"},
+        [("user:alice", "user:payer:01")],
+    )
+    assert remapped == {
+        "shortfall_by_from": {"user:payer:01": 10.0},
+        "note": "paid by user:payer:01",
+    }
