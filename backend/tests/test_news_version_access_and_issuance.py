@@ -13,6 +13,7 @@ Covers design 21/22 version-level rights:
 from __future__ import annotations
 
 import sys
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ from ifrontier.services.contract_agent import ContractAgent  # noqa: E402
 from ifrontier.services.contracts import ContractService  # noqa: E402
 from ifrontier.services.chat import ChatService  # noqa: E402
 from ifrontier.services.user_capabilities import UserCapabilityFacade  # noqa: E402
+from ifrontier.services import market_reaction_trace as trace_service  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -461,3 +463,54 @@ def test_user_capability_news_helpers_use_authorized_service_paths(env):
         "variant_id": emitted["variant_id"],
         "delivered": 0,
     }
+
+
+def test_market_reaction_trace_api_is_admin_scoped_and_filterable(env, monkeypatch):
+    env.new_room()
+    env.set_time(T0)
+    trace_id = trace_service.record_trace(
+        role="trader",
+        account_id="user:alice",
+        trigger_type="delivery",
+        variant_id="v-test",
+        noticed=True,
+        outcome="FILLED",
+        judgment={"decisions": [{"symbol": "AAA", "action": "SELL"}]},
+        now=T0,
+    )
+    from ifrontier.app import market_reaction_api as api_mod
+
+    listed = asyncio.run(
+        api_mod.list_market_reaction_traces(
+            account_id="user:alice", variant_id="v-test", limit=10
+        )
+    )
+    assert listed["count"] == 1
+    assert listed["traces"][0]["trace_id"] == trace_id
+    assert listed["traces"][0]["judgment"]["decisions"][0]["symbol"] == "AAA"
+    assert asyncio.run(api_mod.list_market_reaction_traces(account_id="user:bob"))["count"] == 0
+    single = asyncio.run(api_mod.get_market_reaction_trace(trace_id))
+    assert single["trace_id"] == trace_id
+
+    from ifrontier.app.authz import _authorize_request
+
+    monkeypatch.setenv("IF_ADMIN_TOKEN", "trace-admin-secret")
+    assert _authorize_request(
+        method="GET",
+        path="/studio/market-reactions/traces",
+        query={},
+        headers={},
+        payload=None,
+        room="r",
+    ) == (403, "studio/debug access requires a valid admin token")
+    assert (
+        _authorize_request(
+            method="GET",
+            path="/studio/market-reactions/traces",
+            query={},
+            headers={"x-admin-token": "trace-admin-secret"},
+            payload=None,
+            room="r",
+        )
+        is None
+    )

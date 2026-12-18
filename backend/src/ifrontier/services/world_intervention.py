@@ -1005,6 +1005,26 @@ def effect_is_simulated(effect: Mapping[str, Any]) -> bool:
     return status in {"SIMULATED", "MOCK", "FAKE", "SKIPPED", "NOT_EXECUTED", "FAILED"}
 
 
+def effect_is_real_success(effect: Mapping[str, Any]) -> bool:
+    """Formal-path accept predicate: clearly executed, not simulated/failed.
+
+    A custom hook is trusted code, but it must not be able to turn an arbitrary
+    failure status into ``EXECUTED`` by merely setting ``simulated`` to false.
+    The production executor returns ``status=EXECUTED, executed=true``; legacy
+    successful hooks returned ``status=EXECUTED`` (without ``executed``).
+    """
+    if not isinstance(effect, Mapping):
+        return False
+    if effect_is_simulated(effect):
+        return False
+    if effect.get("executed") is False:
+        return False
+    status = str(effect.get("status") or "").strip().upper()
+    if status in {"EXECUTED", "OK", "COMPLETED", "SUCCESS"}:
+        return True
+    return not status and effect.get("executed") is True
+
+
 __all__ = [
     "EXECUTED",
     "SIMULATED",
@@ -1014,6 +1034,7 @@ __all__ = [
     "WorldActionError",
     "build_world_hook",
     "effect_is_simulated",
+    "effect_is_real_success",
     "execute_world_action",
     "extract_world_action_config",
     "prepare_schema",

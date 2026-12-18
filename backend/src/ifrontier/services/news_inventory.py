@@ -1014,10 +1014,10 @@ class NewsInventoryService:
                 if not isinstance(world_effect, Mapping):
                     raise MarketError("WORLD_HOOK_INVALID", "world hook must return a mapping", status_code=500)
                 world_effect = dict(world_effect)
-                if not allow_simulated and world_intervention.effect_is_simulated(world_effect):
+                if not allow_simulated and not world_intervention.effect_is_real_success(world_effect):
                     raise MarketError(
                         "WORLD_ACTION_NOT_EXECUTED",
-                        "world hook returned a simulated or failed effect on the formal path",
+                        "world hook returned a non-executed effect on the formal path",
                         status_code=409,
                     )
             else:
@@ -1034,10 +1034,10 @@ class NewsInventoryService:
                         status_code=500,
                     )
                 world_effect = dict(world_effect)
-                if not allow_simulated and world_intervention.effect_is_simulated(world_effect):
+                if not allow_simulated and not world_intervention.effect_is_real_success(world_effect):
                     raise MarketError(
                         "WORLD_ACTION_NOT_EXECUTED",
-                        "world action executor returned a simulated or failed effect on the formal path",
+                        "world action executor returned a non-executed effect on the formal path",
                         status_code=409,
                     )
 
