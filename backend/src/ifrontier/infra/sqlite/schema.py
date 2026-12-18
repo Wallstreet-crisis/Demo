@@ -28,9 +28,7 @@ from ifrontier.infra.sqlite.companies import init_company_schema
 from ifrontier.infra.sqlite.attestations import init_attestation_schema
 from ifrontier.infra.sqlite.world_facts import init_world_facts_schema
 from ifrontier.infra.sqlite.world_plot_instances import init_world_plot_instances_schema
-from ifrontier.services.market_reaction_trace import (
-    init_market_reaction_trace_schema,
-)
+from ifrontier.infra.sqlite.market_reaction import init_market_reaction_schema
 
 
 def _init_explanation_read_indexes(conn) -> None:
@@ -254,7 +252,7 @@ def init_schema() -> None:
     # Recurring world-event instances (world-war#1, world-war#2 ...) and
     # exclusive outcome groups.  Read paths must never create these tables.
     init_world_plot_instances_schema()
-    init_market_reaction_trace_schema()
+    init_market_reaction_schema()
 
     # 新闻链条存储
     init_news_chain_schema()

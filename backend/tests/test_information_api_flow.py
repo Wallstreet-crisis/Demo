@@ -317,6 +317,16 @@ def test_full_player_path_service_case_statement_evidence_challenge_review_credi
         assert result.json()["ok"] is True
         assert result.json()["item"]["evidence_key"]
 
+    # The public formal announcement carries a version-specific issuance
+    # credential; private player/company-leak versions do not.
+    public_ref = reference({"kind": "variant", "variant_id": v_pub}).json()
+    assert public_ref["item"]["snapshot"]["source_class"] == "FORMAL_ANNOUNCEMENT"
+    assert public_ref["item"]["snapshot"]["issuance"]["variant_id"] == v_pub
+    assert public_ref["item"]["snapshot"]["issuance"]["content_digest_matches"] is True
+    private_ref = reference({"kind": "variant", "variant_id": v1}).json()
+    assert private_ref["item"]["snapshot"]["issuance"] is None
+    assert private_ref["item"]["snapshot"]["source_class"] == "PRIVATE_INTEL"
+
     for payload in (
         {"kind": "variant", "variant_id": v1},
         {"kind": "receipt", "event_id": receipt_event},
