@@ -952,3 +952,101 @@ def test_parent_linked_emit_is_billed_and_unrelated_injection_is_denied(mutation
     assert own_body["depth"] == 0 and own_body["edit_units"] == 0 and own_body["cost_cents"] == 0
     assert cash("user:alice") == alice0
     assert news_db.get_variant(own_body["variant_id"])["parent_variant_id"] is None
+
+
+def test_main_app_wires_new_routes_and_bills_legacy_mutate_and_parent_emit(mutation_env):
+    """End-to-end through the real app: new routes + wired legacy routes."""
+    env = mutation_env
+    from fastapi.testclient import TestClient
+    from ifrontier.app.main import app as main_app
+
+    svc = env.service()
+    card_id, root_id = create_root_news(
+        svc, owner="user:alice", text="abcdef", deliver_to=["user:alice", "user:bob"]
+    )
+    client = TestClient(main_app)
+    try:
+        # New read route is mounted on the real app.
+        detail = client.get(
+            f"/news/mutations/versions/{root_id}?player_id=user:alice", headers=env.auth("user:alice")
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["is_rewritten"] is False
+        assert detail.json()["issuance"] == "original_issuance"
+
+        # Legacy /news/variants/mutate now uses the P2 service: 1 visible unit
+        # costs 1.0 and the old response shape still carries new_variant_id.
+        mutated = client.post(
+            "/news/variants/mutate",
+            json={"parent_variant_id": root_id, "editor_id": "user:alice", "new_text": "abcdeX"},
+            headers=env.auth("user:alice", key=f"legacy-mut-{uuid4()}"),
+        )
+        assert mutated.status_code == 200, mutated.text
+        body = mutated.json()
+        assert body["edit_units"] == 1 and body["cost_cash"] == 1.0 and body["depth"] == 1
+        child_id = body["new_variant_id"]
+        assert news_db.get_variant(child_id)["parent_variant_id"] == root_id
+        assert news_db.get_variant(child_id)["text"] == "abcdeX"
+
+        # Legacy parent-linked /news/variants/emit is a billed rewrite, not a
+        # free emit: Bob pays 1.0, gets depth 1 and a mutation event.
+        bob_before = cash("user:bob")
+        emitted = client.post(
+            "/news/variants/emit",
+            json={
+                "card_id": card_id,
+                "author_id": "user:bob",
+                "text": "abcdeY",
+                "parent_variant_id": root_id,
+            },
+            headers=env.auth("user:bob", key=f"legacy-emit-{uuid4()}"),
+        )
+        assert emitted.status_code == 200, emitted.text
+        emitted_body = emitted.json()
+        assert emitted_body["billed"] is True
+        assert emitted_body["depth"] == 1 and emitted_body["edit_units"] == 1
+        assert emitted_body["cost_cash"] == 1.0
+        assert abs((bob_before - cash("user:bob")) - 1.0) < 1e-6
+        emitted_child = emitted_body["variant_id"]
+        assert news_db.get_variant(emitted_child)["author_id"] == "user:bob"
+        assert news_db.get_variant(emitted_child)["parent_variant_id"] == root_id
+        assert count_rows("SELECT COUNT(*) FROM events WHERE event_type IN ('news.variant_mutated', 'EventType.NEWS_VARIANT_MUTATED')") == 2
+
+        # Unrelated player cannot use the old emit route to attach a variant to
+        # Alice's private card/root (neither parent-linked nor parent-less).
+        for payload in (
+            {"card_id": card_id, "author_id": "user:dave", "text": "hijack", "parent_variant_id": root_id},
+            {"card_id": card_id, "author_id": "user:dave", "text": "hijack"},
+        ):
+            denied = client.post(
+                "/news/variants/emit", json=payload, headers=env.auth("user:dave", key=f"deny-{uuid4()}")
+            )
+            assert denied.status_code == 404, denied.text
+            assert denied.json()["detail"] in {"parent variant not found", "card not accessible"}
+            assert "abcde" not in denied.text and "user:alice" not in denied.text
+
+        # Legacy mutate with a missing parent still answers generically.
+        missing = client.post(
+            "/news/variants/mutate",
+            json={"parent_variant_id": "missing-parent", "editor_id": "user:alice", "new_text": "x"},
+            headers=env.auth("user:alice", key=f"missing-{uuid4()}"),
+        )
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "parent variant not found"
+
+        # New patch route is mounted and free when both sides are readable.
+        patch_quote = client.post(
+            "/news/patches/quote",
+            json={
+                "variant_id": child_id,
+                "player_id": "user:alice",
+                "layer": 1,
+                "window_start": 0,
+                "window_length": 2,
+            },
+            headers=env.auth("user:alice"),
+        )
+        assert patch_quote.status_code == 200, patch_quote.text
+        assert patch_quote.json()["free"] is True and patch_quote.json()["cost_cents"] == 0
+    finally:
+        client.close()

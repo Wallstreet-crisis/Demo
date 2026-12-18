@@ -18,6 +18,7 @@ from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.ledger import create_account
 from ifrontier.services.commonbot_emergency import CommonBotCohortConfig, CommonBotEmergencyRunner
 from ifrontier.services import commonbot_emergency as emergency_module
+from ifrontier.services.news_intelligence import build_reader_view
 
 
 class _FakeNewsService:
@@ -80,9 +81,14 @@ def test_e2e_forced_news_prefers_market_when_urgent(monkeypatch) -> None:
         {
             "text": "major event impacts bluegold strongly",
             "symbols": ["BLUEGOLD"],
-            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "UP"}},
+            # P2: robots follow the visible kind/claim, never hidden truth.
+            # The hidden truth deliberately says DOWN to prove it is ignored.
+            "kind": "MAJOR_EVENT",
+            "visible_claim": {"impact_map": {"BLUEGOLD": "UP"}, "claim_text": "作者主张：BLUEGOLD 看涨"},
+            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "DOWN"}, "secret": "TRUTH-MARKER-1"},
             "author_id": "system",
             "mutation_depth": 0,
+            "source_id": "e2e-source-1",
         }
     )
 
@@ -136,9 +142,12 @@ def test_e2e_conflicting_news_falls_back_to_limit(monkeypatch) -> None:
         {
             "text": "major event says bluegold up",
             "symbols": ["BLUEGOLD"],
-            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "UP"}},
+            "kind": "MAJOR_EVENT",
+            "visible_claim": {"impact_map": {"BLUEGOLD": "UP"}},
+            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "DOWN"}, "secret": "TRUTH-MARKER-2"},
             "author_id": "system",
             "mutation_depth": 0,
+            "source_id": "e2e-source-2",
         }
     )
 
@@ -212,9 +221,12 @@ def test_e2e_real_aggregation_loose_assertions(monkeypatch) -> None:
         {
             "text": "market uncertainty with mixed impact on bluegold",
             "symbols": ["BLUEGOLD"],
-            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "UP"}},
+            "kind": "MAJOR_EVENT",
+            "visible_claim": {"impact_map": {"BLUEGOLD": "UP"}},
+            "truth_payload": {"kind": "MAJOR_EVENT", "impact_map": {"BLUEGOLD": "DOWN"}, "secret": "TRUTH-MARKER-3"},
             "author_id": "system",
             "mutation_depth": 0,
+            "source_id": "e2e-source-3",
         }
     )
 
@@ -236,14 +248,20 @@ def test_e2e_real_aggregation_loose_assertions(monkeypatch) -> None:
         broadcaster=_fake_broadcast,
     )
 
-    # 注入一条反向弱信号，形成“真实聚合”的混合态（非强制覆盖）
-    opposite = runner._intel.build_signal(
-        variant_id="v-real-opposite",
-        news_text="rumor says bluegold down slightly",
-        symbols=["BLUEGOLD"],
-        truth_payload={"kind": "RUMOR", "impact_map": {"BLUEGOLD": "DOWN"}},
-        author_id="user:alice",
-        mutation_depth=2,
+    # 注入一条反向弱信号，形成“真实聚合”的混合态（非强制覆盖）。
+    # 走与机器人相同的 reader-only 信号构造，不注入 hidden truth。
+    opposite = runner._intel.build_reader_signal(
+        build_reader_view(
+            variant_id="v-real-opposite",
+            ctx={
+                "text": "rumor says bluegold down slightly",
+                "kind": "RUMOR",
+                "symbols": ["BLUEGOLD"],
+                "author_id": "user:alice",
+                "mutation_depth": 2,
+                "source_id": "e2e-source-opposite",
+            },
+        ),
         force=False,
     )
     runner._intel.ingest(opposite)

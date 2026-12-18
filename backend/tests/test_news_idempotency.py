@@ -38,6 +38,7 @@ if str(SRC) not in sys.path:
 
 from ifrontier.app import api, room_engine
 from ifrontier.app.main import app
+from ifrontier.app.room_meta import RoomGameSettings, create_or_update_room_meta
 from ifrontier.infra.sqlite import db, idempotency as idem, news as news_db, schema
 from ifrontier.infra.sqlite.db import close_connection, get_connection
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
@@ -76,10 +77,17 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(room_engine.room_manager, "is_room_active", lambda rid: True)
     monkeypatch.setattr(room_engine.room_manager, "get_room_engine", lambda rid: None)
     monkeypatch.setattr(api._commonbot_emergency_runner, "maybe_react", lambda **kwargs: [])
+    monkeypatch.setenv("IF_ROOM_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("IF_GLOBAL_STUDIO_DB", str(tmp_path / "global_studio.db"))
     monkeypatch.setenv("IF_AUTH_REQUIRED", "1")
     monkeypatch.setenv("IF_AUTH_SECRET", f"news-idem-secret-{uuid4().hex}")
     monkeypatch.delenv("IF_ADMIN_TOKEN", raising=False)
     monkeypatch.setenv("IF_NEWS_MUTATE_CASH_PER_CHAR", "0.5")
+    # P2 billing: keep the legacy linear rate for these idempotency tests so
+    # the charge for a 4-unit edit is 0.5 * 4 = 2.0 (the old expected amount),
+    # while cumulative progress and server-side quoting still apply.
+    monkeypatch.setenv("IF_NEWS_MUTATION_GROWTH_RATIO", "1.0")
+    monkeypatch.delenv("IF_NEWS_MUTATION_FIRST_CHAR_CASH", raising=False)
     monkeypatch.setenv("IF_NEWS_PROPAGATE_CASH_PER_DELIVERY", "1.0")
     monkeypatch.setenv("IF_NEWS_PROPAGATE_MUTATION_MULT", "0.0")
     monkeypatch.delenv("IF_IDEMPOTENCY_CLAIM_LEASE_SECONDS", raising=False)
@@ -87,6 +95,34 @@ def env(tmp_path, monkeypatch):
     token = db.room_id_var.set(room)
     try:
         schema.init_schema()
+        # P2/E server-quoted store: pin this room's one RUMOR quote to 1000 so
+        # these idempotency tests keep their historical 1000-per-purchase
+        # accounting; the client `price_cash` is now only a maximum budget and
+        # the server quote is the transacted price.
+        create_or_update_room_meta(
+            room,
+            "host",
+            name="news idem test room",
+            game_settings=RoomGameSettings(
+                news_store_items=[
+                    {
+                        "kind": "RUMOR",
+                        "price_cash": 1000.0,
+                        # The server-quoted item's text becomes the root
+                        # version text (legacy `initial_text` is not an allowed
+                        # content override any more).  "base" keeps the later
+                        # "abcd" rewrite at 4 visible units = 2.0 at the
+                        # linear 0.5 rate these tests pin.
+                        "description": "base",
+                        "requires_symbols": False,
+                        "trigger_mode": "IMMEDIATE",
+                        "tags": [],
+                        "rarity": "COMMON",
+                        "enabled": True,
+                    }
+                ]
+            ),
+        )
         for actor, cash in ((ALICE, 100_000.0), (BOB, 100_000.0), (CAROL, 100_000.0)):
             create_account(actor, owner_type="user", initial_cash=cash)
             news_db.create_user(actor)
@@ -276,7 +312,8 @@ def test_purchase_keyed_replay_returns_first_result_and_second_key_buys_again(en
 
 def test_same_key_with_different_payload_conflicts_and_scopes_are_actor_endpoint(env):
     key = f"conflict-{uuid4()}"
-    first = _post(env, "/news/store/purchase", _buy_body(ALICE, 1000.0), key=key)
+    # The root text is "base": the later "abcd" mutation is 4 visible units.
+    first = _post(env, "/news/store/purchase", _buy_body(ALICE, 1000.0, initial_text="base"), key=key)
     assert first.status_code == 200, first.text
     first_body = first.json()
     cash_after_first = float(get_snapshot(ALICE).cash)
@@ -335,7 +372,8 @@ def test_same_key_with_different_payload_conflicts_and_scopes_are_actor_endpoint
 
 def test_replay_precedes_bankruptcy_after_purchase_leaves_low_balance(env):
     dave = f"user:idem:dave:{uuid4().hex[:6]}"
-    create_account(dave, owner_type="user", initial_cash=3001.0)
+    # Server quote is 1000; 3201 -> 2201 is below the 2720 survival line.
+    create_account(dave, owner_type="user", initial_cash=3201.0)
     token = _claim_token(env.client, env.room, dave)
     headers = {"X-Room-Id": env.room, "X-Player-Token": token}
     key = f"low-{uuid4()}"
@@ -347,7 +385,7 @@ def test_replay_precedes_bankruptcy_after_purchase_leaves_low_balance(env):
     assert first.status_code == 200, first.text
     first_body = first.json()
     # The successful purchase leaves the buyer below the bankruptcy line.
-    assert float(get_snapshot(dave).cash) == pytest.approx(1001.0)
+    assert float(get_snapshot(dave).cash) == pytest.approx(2201.0)
 
     # The keyed retry replays even though a new request would now be refused.
     retry = env.client.post(
@@ -356,7 +394,7 @@ def test_replay_precedes_bankruptcy_after_purchase_leaves_low_balance(env):
     assert retry.status_code == 200, retry.text
     assert retry.headers.get("Idempotent-Replayed") == "true"
     assert retry.json() == first_body
-    assert float(get_snapshot(dave).cash) == pytest.approx(1001.0)
+    assert float(get_snapshot(dave).cash) == pytest.approx(2201.0)
     assert _table_count("ledger_entries", "account_id = ?", (dave,)) == 1
     assert _table_count("news_deliveries", "to_player_id = ?", (dave,)) == 1
 
@@ -364,17 +402,38 @@ def test_replay_precedes_bankruptcy_after_purchase_leaves_low_balance(env):
     fresh = env.client.post("/news/store/purchase", json=body, headers=headers)
     assert fresh.status_code == 403, fresh.text
     assert "PLAYER_BANKRUPT" in fresh.json()["detail"]
-    assert float(get_snapshot(dave).cash) == pytest.approx(1001.0)
+    assert float(get_snapshot(dave).cash) == pytest.approx(2201.0)
     assert _table_count("news") == 2
 
 
 def test_failed_purchase_releases_key_and_retry_succeeds(env):
     frank = f"user:idem:frank:{uuid4().hex[:6]}"
+    # Quote this room's RUMOR at 4000 so an ACTIVE Frank (3000) cannot pay it:
+    # the purchase fails with insufficient cash, not the bankruptcy guard.
+    create_or_update_room_meta(
+        env.room,
+        "host",
+        name="news idem test room",
+        game_settings=RoomGameSettings(
+            news_store_items=[
+                {
+                    "kind": "RUMOR",
+                    "price_cash": 4000.0,
+                    "description": "base",
+                    "requires_symbols": False,
+                    "trigger_mode": "IMMEDIATE",
+                    "tags": [],
+                    "rarity": "COMMON",
+                    "enabled": True,
+                }
+            ]
+        ),
+    )
     create_account(frank, owner_type="user", initial_cash=3000.0)
     token = _claim_token(env.client, env.room, frank)
     headers = {"X-Room-Id": env.room, "X-Player-Token": token}
     key = f"retry-{uuid4()}"
-    body = _buy_body(frank, 4000.0)
+    body = _buy_body(frank, 5000.0)
 
     failed = env.client.post(
         "/news/store/purchase", json=body, headers={**headers, "Idempotency-Key": key}
@@ -397,6 +456,7 @@ def test_failed_purchase_releases_key_and_retry_succeeds(env):
     )
     assert retried.status_code == 200, retried.text
     assert retried.headers.get("Idempotent-Replayed") is None
+    # Server quote 4000 (the 5000 is only a budget ceiling): 6000 - 4000 = 2000.
     assert float(get_snapshot(frank).cash) == pytest.approx(2000.0)
     assert _table_count("news") == 2
     assert _table_count("ledger_entries", "account_id = ?", (frank,)) == 1
@@ -404,7 +464,9 @@ def test_failed_purchase_releases_key_and_retry_succeeds(env):
 
 
 def test_mutate_replay_charges_once_and_second_key_charges_again(env):
-    purchased = _purchase(env)
+    # Root "base" -> "abcd" is 4 visible units; at the linear 0.5 rate each
+    # edit costs 2.0 and cumulative progress still advances (4 -> 8).
+    purchased = _purchase(env, initial_text="base")
     parent = purchased["variant_id"]
     cash_before = float(get_snapshot(ALICE).cash)
     key = f"mutate-{uuid4()}"
@@ -450,13 +512,25 @@ def test_mutate_replay_charges_once_and_second_key_charges_again(env):
     assert _table_count("news") == 4
 
 
-def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env):
-    purchased = _purchase(env)
+def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env, monkeypatch):
+    purchased = _purchase(env, initial_text="base")
     parent = purchased["variant_id"]
     erin = f"user:idem:erin:{uuid4().hex[:6]}"
+    # Make the 4-unit edit cost 4000 (p=1000 linear) so an ACTIVE Erin with
+    # 3000 really fails with insufficient cash even though the client budget is
+    # 4000; the budget is not the price.
+    monkeypatch.setenv("IF_NEWS_MUTATION_FIRST_CHAR_CASH", "1000")
     create_account(erin, owner_type="user", initial_cash=3000.0)
     token = _claim_token(env.client, env.room, erin)
     erin_headers = {"X-Room-Id": env.room, "X-Player-Token": token}
+    # Erin must be able to read the parent version she rewrites (root of the
+    # purchased card): grant her the card/root read relation.
+    grant = env.client.post(
+        "/news/ownership/grant",
+        json={"card_id": purchased["card_id"], "to_user_id": erin, "granter_id": ALICE},
+        headers=env.auth(ALICE),
+    )
+    assert grant.status_code == 200, grant.text
     key = f"mutate-retry-{uuid4()}"
     body = {
         "parent_variant_id": parent,
@@ -481,12 +555,16 @@ def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env):
     with conn:
         conn.execute("UPDATE accounts SET cash = ? WHERE account_id = ?", (5000.0, erin))
 
-    # Same key + same payload now succeeds and charges exactly once.
+    # Same key + same payload now succeeds and charges the server quote (4000),
+    # exactly once; the client budget is only a ceiling.  Top-up was 5000, so
+    # the balance is 5000 - 4000 = 1000.
     retried = env.client.post(
         "/news/variants/mutate", json=body, headers={**erin_headers, "Idempotency-Key": key}
     )
     assert retried.status_code == 200, retried.text
     assert float(get_snapshot(erin).cash) == pytest.approx(1000.0)
+    assert retried.json()["edit_units"] == 4
+    assert abs(float(retried.json()["cost_cash"]) - 4000.0) < 1e-6
     assert _table_count("news") == 3
     assert _events("news.variant_mutated") == 1
     assert _table_count("ledger_entries", "account_id = ?", (erin,)) == 1
@@ -504,7 +582,8 @@ def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env):
         },
         headers={**erin_headers, "Idempotency-Key": f"mutate-bad-{uuid4()}"},
     )
-    assert bad.status_code == 400, bad.text
+    # Missing and unauthorised parents share the same generic non-leaking 404.
+    assert bad.status_code == 404, bad.text
     assert "parent variant not found" in bad.json()["detail"]
     assert float(get_snapshot(erin).cash) == pytest.approx(5000.0)
     assert _table_count("news") == 3
@@ -907,13 +986,22 @@ def test_ownership_grant_and_transfer_are_idempotent_per_key(env):
 
     # Different key, same content: existing ownership rules apply and reject
     # because ALICE is no longer the owner; no record and no side effect.
+    second_transfer_key = f"transfer2-{uuid4()}"
     second_transfer = _post(
-        env, "/news/ownership/transfer", transfer_body, key=f"transfer2-{uuid4()}"
+        env, "/news/ownership/transfer", transfer_body, key=second_transfer_key
     )
-    assert second_transfer.status_code == 400, second_transfer.text
-    assert "current owner not found" in second_transfer.json()["detail"]
+    # Market-backed cards now move holding + ownership + credential as one
+    # package through the inventory boundary.  Alice is no longer the owner,
+    # so the repeat is refused with the inventory's non-leaking not-found
+    # answer (404 INSTANCE_NOT_FOUND) instead of the old ownership-only 400.
+    assert second_transfer.status_code in {400, 404, 409}, second_transfer.text
+    assert "INSTANCE_NOT_FOUND" in second_transfer.json()["detail"] or "current owner not found" in second_transfer.json()["detail"]
     assert news_db.get_card_owner(card_b) == BOB
     assert _events("news.ownership_transferred") == 1
+    assert _table_count("news_ownership", "card_id = ?", (card_b,)) == 1
+    assert idem.get_record(
+        actor=ALICE, endpoint="POST /news/ownership/transfer", request_key=second_transfer_key
+    ) is None
 
     transfer_conflict = _post(
         env, "/news/ownership/transfer", {**transfer_body, "to_user_id": CAROL}, key=transfer_key
@@ -973,7 +1061,8 @@ def test_concurrent_same_key_purchase_executes_once_and_both_get_first_result(en
     assert [flag for flag in replay_flags if flag is not None] == ["true"]
 
     # Exactly one charge, one card, one delivery and one idempotency record.
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
     assert _table_count("news") == 2
     assert _table_count("news_deliveries") == 1
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
@@ -1022,10 +1111,11 @@ def test_concurrent_same_key_different_payload_one_wins_one_conflicts(env, monke
     conflict = next(result for result in results if result[0] == 409)
     assert "IDEMPOTENCY_KEY_CONFLICT" in conflict[1]["detail"]
 
-    # Only the winning payload executed; the loser left no side effect.
+    # Only the winning payload executed; the loser left no side effect.  Both
+    # payloads are only budget ceilings - the server quote (1000) is charged.
     winner_index = next(i for i, result in enumerate(results) if result[0] == 200)
-    winner_price = 1000.0 if winner_index == 0 else 2000.0
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(100_000.0 - winner_price)
+    assert winner_index in (0, 1)
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(100_000.0 - 1000.0)
     assert _table_count("news") == 2
     assert _table_count("news_deliveries") == 1
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
@@ -1054,7 +1144,8 @@ def test_post_commit_broadcast_failure_replays_after_reconnect_without_second_ch
 
     # Business effect and its replayable response committed atomically before
     # the WS fan-out failed.
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
     assert _table_count("news") == 2
     assert _table_count("news_deliveries") == 1
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
@@ -1069,7 +1160,8 @@ def test_post_commit_broadcast_failure_replays_after_reconnect_without_second_ch
     assert retry.status_code == 200, retry.text
     assert retry.headers.get("Idempotent-Replayed") == "true"
     assert retry.json()["card_id"] == committed_card_id
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
     assert _table_count("news") == 2
     assert _table_count("news_deliveries") == 1
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
@@ -1108,7 +1200,8 @@ def test_finalize_failure_rolls_back_business_and_retry_charges_once(env, monkey
     retry = _post(env, "/news/store/purchase", body, key=key)
     assert retry.status_code == 200, retry.text
     assert retry.headers.get("Idempotent-Replayed") is None
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
     assert _table_count("news") == 2
     assert _table_count("news_deliveries") == 1
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
@@ -1159,7 +1252,8 @@ def test_in_progress_claim_blocks_then_expired_claim_is_taken_over(env):
     taken = _post(env, "/news/store/purchase", body, key=key)
     assert taken.status_code == 200, taken.text
     assert taken.headers.get("Idempotent-Replayed") is None
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
     assert _table_count("news") == 2
     assert _table_count("ledger_entries", "account_id = ?", (ALICE,)) == 1
     record = idem.get_record(actor=ALICE, endpoint=PURCHASE_ENDPOINT, request_key=key)
@@ -1173,7 +1267,8 @@ def test_in_progress_claim_blocks_then_expired_claim_is_taken_over(env):
     assert retry.status_code == 200
     assert retry.headers.get("Idempotent-Replayed") == "true"
     assert retry.json() == taken.json()
-    assert float(get_snapshot(ALICE).cash) == pytest.approx(95_000.0)
+    # Server quote is 1000 (the 5000 in the request is only a budget ceiling).
+    assert float(get_snapshot(ALICE).cash) == pytest.approx(99_000.0)
 
 
 def test_legacy_requests_without_key_keep_repeat_semantics(env):

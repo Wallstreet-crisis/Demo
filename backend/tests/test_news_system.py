@@ -12,6 +12,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from ifrontier.app.main import app
+from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite.ledger import create_account
 
 client = TestClient(app)
@@ -23,7 +24,10 @@ def test_news_card_variant_mutate_propagate_and_inbox() -> None:
     u_follower = f"user:follower:{uuid4()}"
 
     # Cash-backed costs are explicit: mutation/propagation may consume cash.
-    create_account(u_author, owner_type="user", initial_cash=3000.0)
+    # Keep the buyer comfortably above the survival line after the server
+    # quote (2000 for the default RUMOR blueprint), so the later mutation is
+    # not blocked by the bankruptcy guard.
+    create_account(u_author, owner_type="user", initial_cash=100_000.0)
 
     # follower follows author, so author can propagate to follower
     resp = client.post(
@@ -32,17 +36,20 @@ def test_news_card_variant_mutate_propagate_and_inbox() -> None:
     )
     assert resp.status_code == 200
 
-    # 玩家不直接创建卡牌：通过 store/purchase 购买获得 card + root variant，并投递给自己
+    # 玩家不直接创建卡牌：通过 store/purchase 购买获得 card + root variant，并投递给自己。
+    # P2/E: the purchase is server-quoted; `price_cash` is only a maximum
+    # budget and the root text comes from the server quote (not initial_text).
+    # Use a generous budget so the blueprint quote (randomised around 2000)
+    # is always affordable.
     resp = client.post(
         "/news/store/purchase",
         json={
             "buyer_user_id": u_author,
             "kind": "RUMOR",
-            "price_cash": 1.0,
+            "price_cash": 100_000.0,
             "truth_payload": {"chain_id": f"chain:{uuid4()}"},
             "symbols": ["BLUEGOLD"],
             "tags": ["test"],
-            "initial_text": "Diplomacy downgraded.",
         },
     )
     assert resp.status_code == 200
@@ -52,18 +59,25 @@ def test_news_card_variant_mutate_propagate_and_inbox() -> None:
     assert card_id
     assert root_variant_id
 
-    # mutate (fork)
+    # mutate (fork).  Under the P2 cumulative pricing default (p=1, r=2) a
+    # rewrite is charged by visible edit units; append one visible character
+    # to the server-quoted root text so the edit is exactly 1 unit (cost 1.0)
+    # and the flow stays the focus.
+    root_text = str(news_db.get_variant(root_variant_id)["text"])
+    new_text = root_text + "!"
     resp = client.post(
         "/news/variants/mutate",
         json={
             "parent_variant_id": root_variant_id,
             "editor_id": u_author,
-            "new_text": "This is totally fine.",
+            "new_text": new_text,
             "influence_cost": 1.0,
         },
     )
     assert resp.status_code == 200
     new_variant_id = resp.json()["new_variant_id"]
+    assert resp.json()["edit_units"] == 1
+    assert abs(float(resp.json()["cost_cash"]) - 1.0) < 1e-6
 
     # propagate mutated variant to followers
     resp = client.post(
@@ -83,7 +97,7 @@ def test_news_card_variant_mutate_propagate_and_inbox() -> None:
     assert resp.status_code == 200
     items = resp.json()["items"]
     assert len(items) >= 1
-    assert any(x["variant_id"] == new_variant_id and "totally fine" in x["text"] for x in items)
+    assert any(x["variant_id"] == new_variant_id and x["text"] == new_text for x in items)
 
 
 def test_news_broadcast_delivers_to_all_known_users() -> None:
