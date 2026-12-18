@@ -25,6 +25,7 @@ from ifrontier.infra.sqlite.db import (
 from ifrontier.infra.sqlite.event_store import SqliteEventStore, init_event_store_schema
 from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.services.contracts import ContractService
+from db_isolation_support import assert_isolated_path
 
 
 @pytest.fixture
@@ -72,7 +73,14 @@ def isolated_contract_db():
     finally:
         close_connection(room)
         room_id_var.reset(token)
-        data_dir = Path(sqlite_db.__file__).resolve().parents[4] / "data" / "rooms" / room
+        # P0.1: never delete under the real backend/data.  Derive the room
+        # directory from the production path helper (which the conftest
+        # redirects to the per-test temporary root) and assert that it really
+        # lives inside that isolated root before removing it.
+        data_dir = assert_isolated_path(
+            Path(sqlite_db._get_db_path(room)).resolve().parent,
+            label="contract_atomic room dir",
+        )
         shutil.rmtree(data_dir, ignore_errors=True)
 
 

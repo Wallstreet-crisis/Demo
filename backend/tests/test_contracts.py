@@ -12,14 +12,25 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from ifrontier.app.main import app
+from ifrontier.infra.sqlite import db as sqlite_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
+from db_isolation_support import assert_isolated_path
 
 
 client = TestClient(app)
 
 
 def _reset_sqlite() -> None:
+    # P0.1: this reset must only ever act on the isolated per-test database.
+    # The conftest redirects db._get_db_path() to a temporary root; assert that
+    # explicitly before deleting anything so a missing/broken isolation layer
+    # fails loudly instead of touching the real backend/data/ledger.db.
+    db_path = assert_isolated_path(
+        sqlite_db._get_db_path("default"), label="contracts default ledger"
+    )
+    if db_path.name != "ledger.db":
+        raise AssertionError(f"P0.1 isolation: unexpected default DB path {db_path}")
     conn = get_connection()
     with conn:
         conn.execute("DELETE FROM ledger_entries")
