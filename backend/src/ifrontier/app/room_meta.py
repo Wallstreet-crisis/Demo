@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,15 +66,24 @@ class RoomMeta(BaseModel):
     game_started_at: Optional[str] = None
     game_settings: RoomGameSettings = Field(default_factory=RoomGameSettings)
 
+def get_data_root() -> Path:
+    """Room data root; tests set ``IF_ROOM_DATA_ROOT`` to a temp directory."""
+
+    override = (os.environ.get("IF_ROOM_DATA_ROOT") or "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[3] / "data"
+
+
 def get_rooms_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "data" / "rooms"
+    return get_data_root() / "rooms"
 
 def get_legacy_db_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "data" / "ledger.db"
+    return get_data_root() / "ledger.db"
 
 def get_room_meta_path(room_id: str) -> Path:
     if room_id == "default":
-        return Path(__file__).resolve().parents[3] / "data" / "meta.json"
+        return get_data_root() / "meta.json"
     return get_rooms_dir() / room_id / "meta.json"
 
 def room_exists(room_id: str) -> bool:

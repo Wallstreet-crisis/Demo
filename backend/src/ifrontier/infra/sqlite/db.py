@@ -3,10 +3,11 @@ from __future__ import annotations
 import sqlite3
 import threading
 import contextvars
+import os
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Dict
+from typing import Any, Optional, Dict
 from uuid import uuid4
 
 # 房间上下文变量，默认 fallback 到 "default"
@@ -48,42 +49,101 @@ def transaction():
     room writer serializes through the busy timeout and read-then-write
     transactions (for example HTTP information writes) can no longer deadlock
     against production scheduler writes.
+
+    Transaction state always mirrors the real connection state: the
+    contextvar is reset even when acquiring the write lock (``BEGIN
+    IMMEDIATE``), ``commit()`` or ``rollback()`` raises.  If rollback itself
+    fails (for example a closed/broken handle), the wrapper is marked closed
+    and the next ``get_connection()`` reconnects instead of leaving a hidden
+    transaction behind.  A nested ``transaction()`` on the same context is
+    scoped as a savepoint of the outer transaction; ``savepoint(conn)`` stays
+    the explicit low-level primitive.
     """
+    if is_transaction_active():
+        conn = get_connection()
+        with savepoint(conn) as tx:
+            yield tx
+        return
     conn = get_connection()
     token = _transaction_active.set(True)
-    conn.execute("BEGIN IMMEDIATE")
     try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            _rollback_for_transaction(conn)
+            raise
+        try:
+            conn.commit()
+        except BaseException:
+            _rollback_for_transaction(conn)
+            raise
     finally:
         _transaction_active.reset(token)
 
 
+def _rollback_for_transaction(conn: Any) -> None:
+    """Best-effort rollback that never masks the caller's original error.
+
+    If SQLite cannot roll back (closed/broken connection or I/O failure), close
+    the cached wrapper so a later ``get_connection()`` opens a clean handle;
+    otherwise ``_transaction_active`` would say "idle" while the connection
+    still had an open transaction.
+    """
+    try:
+        conn.rollback()
+    except Exception:
+        try:
+            conn.mark_closed()
+            conn.close()
+        except Exception:
+            pass
+
+
 @contextmanager
 def savepoint(conn: sqlite3.Connection):
-    """在已有事务中创建一个 savepoint，失败时回滚到该点。"""
+    """Create a savepoint inside an active transaction.
+
+    On error the savepoint is rolled back *and released* so a caught inner
+    failure does not leave an ever-growing savepoint stack on the outer
+    transaction.  The original exception is re-raised; rollback/release
+    failures never mask it.  The outer transaction remains governed by its
+    owner.
+    """
     name = f"sp_{uuid4().hex[:16]}"
     conn.execute(f"SAVEPOINT {name}")
     try:
         yield conn
-    except Exception:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        except Exception:
+            pass
+        try:
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+        except Exception:
+            pass
         raise
     else:
         conn.execute(f"RELEASE SAVEPOINT {name}")
 
 
 def _get_db_path(room_id: str) -> Path:
-    base = Path(__file__).resolve().parents[4]
-    if room_id == "default":
-        # 兼容现有单局数据路径
-        data_dir = base / "data"
+    # Tests set IF_ROOM_DATA_ROOT to a per-process temporary directory so even
+    # code paths that never run through a test fixture cannot reach the
+    # production save.  Production leaves it unset.
+    override = (os.environ.get("IF_ROOM_DATA_ROOT") or "").strip()
+    if override:
+        data_root = Path(override)
+        data_dir = data_root if room_id == "default" else data_root / "rooms" / room_id
     else:
-        # 按房间隔离的数据路径
-        data_dir = base / "data" / "rooms" / room_id
+        base = Path(__file__).resolve().parents[4]
+        if room_id == "default":
+            # 兼容现有单局数据路径
+            data_dir = base / "data"
+        else:
+            # 按房间隔离的数据路径
+            data_dir = base / "data" / "rooms" / room_id
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir / "ledger.db"
 
