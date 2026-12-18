@@ -15,7 +15,7 @@ if str(SRC) not in sys.path:
 from ifrontier.app.main import app
 from ifrontier.app.room_meta import create_or_update_room_meta
 from ifrontier.infra.sqlite.db import room_id_var
-from ifrontier.infra.sqlite.ledger import create_account
+from ifrontier.infra.sqlite.ledger import create_account, get_snapshot
 from ifrontier.infra.sqlite.news import get_main_card
 from ifrontier.infra.sqlite.schema import init_schema
 
@@ -93,7 +93,9 @@ def test_scenario_store_catalog_overrides_blueprint_defaults_and_purchase_uses_c
         json={
             "buyer_user_id": player_id,
             "kind": "RUMOR",
-            "price_cash": 1.0,
+            # Only a maximum budget (8000 >= 7777 server quote); the charge is
+            # the server price 7777, never the request price.
+            "price_cash": 8000.0,
             "symbols": ["BLUEGOLD"],
             "initial_text": "购买时忽略请求价格，使用场景配置",
         },
@@ -103,6 +105,13 @@ def test_scenario_store_catalog_overrides_blueprint_defaults_and_purchase_uses_c
     assert purchase["card_id"]
     assert purchase["variant_id"] is None
     assert purchase["chain_id"] is None
+
+    token = room_id_var.set(room_id)
+    try:
+        snap = get_snapshot(player_id)
+        assert abs(float(snap.cash) - (100000.0 - 7777.0)) < 1e-6
+    finally:
+        room_id_var.reset(token)
 
     token = room_id_var.set(room_id)
     try:
@@ -128,3 +137,9 @@ def test_scenario_store_catalog_overrides_blueprint_defaults_and_purchase_uses_c
     )
     assert bad_resp.status_code == 400, bad_resp.text
     assert "unknown kind" in bad_resp.json()["detail"]
+
+    token = room_id_var.set(room_id)
+    try:
+        assert abs(float(get_snapshot(player_id).cash) - (100000.0 - 7777.0)) < 1e-6
+    finally:
+        room_id_var.reset(token)

@@ -106,14 +106,35 @@ def test_purchase_with_chain_tree_creates_root_and_scheduled_nodes() -> None:
         conn.execute("DELETE FROM news")
         conn.commit()
 
+        # AUTO_CHAIN must be explicitly acknowledged; without it nothing is
+        # charged, no card (root or child) is created and stock is not claimed.
+        no_ack = client.post(
+            "/news/store/purchase",
+            json={
+                "buyer_user_id": buyer,
+                "kind": "RUMOR",
+                "price_cash": 9000.0,
+                "symbols": ["BLUEGOLD"],
+                "initial_text": "chain root text",
+            },
+            headers={"X-Room-Id": room_id},
+        )
+        assert no_ack.status_code == 409, no_ack.text
+        assert "AUTO_CHAIN_ACK_REQUIRED" in no_ack.json()["detail"]
+        assert abs(float(get_snapshot(buyer).cash) - 100000.0) < 1e-6
+        assert conn.execute("SELECT COUNT(*) FROM news").fetchone()[0] == 0
+
         resp = client.post(
             "/news/store/purchase",
             json={
                 "buyer_user_id": buyer,
                 "kind": "RUMOR",
-                "price_cash": 5000.0,
+                # Budget above the 5000 scenario quote; the charge is the
+                # server price (see the 95000 cash assertion below).
+                "price_cash": 9000.0,
                 "symbols": ["BLUEGOLD"],
                 "initial_text": "chain root text",
+                "accept_auto_chain": True,
             },
             headers={"X-Room-Id": room_id},
         )
@@ -121,6 +142,7 @@ def test_purchase_with_chain_tree_creates_root_and_scheduled_nodes() -> None:
         body = resp.json()
         assert body["card_id"]
         assert body["variant_id"]
+        assert body["chain_id"] is None
         root_id = body["card_id"]
 
         snap = get_snapshot(buyer)
@@ -235,8 +257,9 @@ def test_purchase_chain_tree_transaction_rolls_back_on_failure(monkeypatch) -> N
             json={
                 "buyer_user_id": buyer,
                 "kind": "RUMOR",
-                "price_cash": 5000.0,
+                "price_cash": 9000.0,
                 "symbols": ["BLUEGOLD"],
+                "accept_auto_chain": True,
             },
             headers={"X-Room-Id": room_id},
         )
