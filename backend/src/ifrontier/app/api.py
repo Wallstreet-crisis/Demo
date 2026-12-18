@@ -820,6 +820,7 @@ def _load_global_scenario_meta_record(scenario_id: str) -> Dict[str, Any] | None
 
 def _resolve_active_news_store_items() -> tuple[str, list[RoomNewsStoreItemConfig], str | None]:
     from ifrontier.infra.sqlite.db import room_id_var
+    from ifrontier.services.world_template_room import get_room_store_items
 
     room_id = room_id_var.get()
     room_meta = load_room_meta(room_id)
@@ -827,6 +828,18 @@ def _resolve_active_news_store_items() -> tuple[str, list[RoomNewsStoreItemConfi
         return "blueprint", [], None
 
     scenario_id = room_meta.game_settings.scenario_id
+
+    # A room's frozen template snapshot wins over hot-edited global authoring
+    # data.  None means a legacy room without a snapshot: keep the old path.
+    snapshot_items = get_room_store_items(room_id)
+    if snapshot_items is not None:
+        items = [
+            item
+            for item in _parse_scenario_store_items(snapshot_items)
+            if bool(getattr(item, "enabled", True))
+        ]
+        return "snapshot", items, scenario_id
+
     if scenario_id:
         scenario_meta = _load_global_scenario_meta_record(scenario_id)
         scenario_items = []
@@ -2942,46 +2955,14 @@ def _seed_default_scenario_if_empty(conn: sqlite3.Connection) -> None:
         return
 
     from ifrontier.app.news_studio_defaults import get_default_scenario_template
-    import json
-    from datetime import datetime, timezone
-    from uuid import uuid4
+    from ifrontier.services.world_template import import_scenario_package
 
     raw = get_default_scenario_template()
-    scenario_id = raw["scenario_id"]
-    now = datetime.now(timezone.utc).isoformat()
-
-    world_json = json.dumps(raw.get("worldview") or {}, ensure_ascii=False)
-    store_json = json.dumps(raw.get("news_store_items") or [], ensure_ascii=False)
-
-    with conn:
-        conn.execute(
-            """INSERT OR REPLACE INTO news_scenario_meta (scenario_id, background_story, worldview_json, news_store_items_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (scenario_id, raw.get("background_story", ""), world_json, store_json, now, now),
-        )
-
-        for card in raw.get("cards", []):
-            card_id = card.get("card_id") or str(uuid4())
-            conn.execute(
-                """INSERT OR REPLACE INTO news (
-                    card_id, variant_id, kind, text, symbols_json, tags_json,
-                    publisher_id, published_at, is_suppressed, suppression_reason,
-                    truth_payload_json, image_uri, image_anchor_id, preset_id, rarity, created_at,
-                    author_id, parent_variant_id, mutation_depth, influence_cost,
-                    parent_card_id, activation_prob, scheduled_at, success_criteria_json, failure_outcome_json,
-                    scenario_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    card_id, None, str(card.get("kind") or "RUMOR"), card.get("text"),
-                    json.dumps(list(card.get("symbols") or [])), json.dumps(list(card.get("tags") or [])),
-                    "system", None, 0, None, json.dumps(card.get("truth_payload") or {}),
-                    card.get("image_uri"), card.get("image_anchor_id"), None, "COMMON", now,
-                    "system", None, 0, 0.0,
-                    card.get("parent_card_id"), float(card.get("activation_prob", 1.0)), card.get("scheduled_at"),
-                    json.dumps(card.get("success_criteria") or {}), json.dumps(card.get("failure_outcome") or {}),
-                    scenario_id
-                ),
-            )
+    # The default template now carries relative schedules, prewritten variants
+    # and v2 metadata; it must go through the importer so schedules, local-id
+    # mappings and metadata are persisted, not through the old main-card-only
+    # INSERT.
+    import_scenario_package(raw["scenario_id"], raw, actor_id="system", conn=conn)
 
 
 class NewsScenarioWorldviewConfig(BaseModel):
@@ -3045,12 +3026,10 @@ async def global_studio_news_scenarios() -> List[Dict[str, Any]]:
 
 @router.delete("/global/studio/news/scenarios/{scenario_id}")
 async def global_studio_news_delete_scenario(scenario_id: str) -> Dict[str, Any]:
-    """删除整个场景：包括所有卡片和元数据。"""
-    conn = _get_global_news_db_conn()
-    with conn:
-        conn.execute("DELETE FROM news WHERE scenario_id = ?", (scenario_id,))
-        conn.execute("DELETE FROM news_scenario_meta WHERE scenario_id = ?", (scenario_id,))
-    return {"deleted": scenario_id}
+    """删除整个场景：包括所有卡片、元数据、排期/映射/模板关联。"""
+    from ifrontier.services.world_template import delete_scenario
+
+    return delete_scenario(scenario_id)
 
 
 @router.get("/global/studio/news/scenarios/{scenario_id}/cards")
@@ -3142,86 +3121,60 @@ class NewsScenarioPackage(BaseModel):
 
 class NewsScenarioPackageImportRequest(BaseModel):
     actor_id: str
-    package: NewsScenarioPackage
+    # Keep the v2 package intact: metadata/extensions, prewritten variants,
+    # store/chain extensions and relative schedules must not be truncated by
+    # the legacy Pydantic shape.
+    package: Dict[str, Any]
+    on_conflict: str = "replace"
     correlation_id: UUID | None = None
 
 
 @router.get("/global/studio/news/templates/default")
-async def global_studio_news_default_template() -> NewsScenarioPackage:
+async def global_studio_news_default_template() -> Dict[str, Any]:
     """返回默认世界模板（世界观、剧情树、新闻商店），可直接导入到新 scenario。"""
-    raw = get_default_scenario_template()
-    return NewsScenarioPackage(
-        scenario_id=raw["scenario_id"],
-        background_story=raw["background_story"],
-        worldview=_parse_scenario_worldview(raw.get("worldview")),
-        news_store_items=_parse_scenario_store_items(raw.get("news_store_items")),
-        cards=raw.get("cards", []),
-    )
+    return get_default_scenario_template()
 
 
 @router.get("/global/studio/news/scenarios/{scenario_id}/package")
-async def global_studio_news_export_package(scenario_id: str) -> NewsScenarioPackage:
-    """导出世界包：包含 scenario meta 和所有主卡。"""
-    meta = await global_studio_news_scenario_meta(scenario_id)
-    cards = await global_studio_news_scenario_cards(scenario_id)
-    return NewsScenarioPackage(
-        scenario_id=scenario_id,
-        background_story=meta.background_story,
-        worldview=meta.worldview,
-        news_store_items=list(meta.news_store_items),
-        cards=cards,
-        created_at=meta.created_at,
-        updated_at=meta.updated_at,
-    )
+async def global_studio_news_export_package(scenario_id: str) -> Dict[str, Any]:
+    """导出世界包：包含 v2 meta、预写变体、排期、映射与扩展元数据。"""
+    from ifrontier.services.world_template import export_scenario_package
+
+    return export_scenario_package(scenario_id)
 
 
 @router.post("/global/studio/news/scenarios/{scenario_id}/package")
-async def global_studio_news_import_package(scenario_id: str, req: NewsScenarioPackageImportRequest) -> NewsScenarioMetaResponse:
-    """导入世界包：覆盖 scenario meta 并重建主卡。"""
-    _assert_studio_authorized(req.actor_id)
-    pkg = req.package
-    now = datetime.now(timezone.utc).isoformat()
-
-    # 1) 写入/更新 meta
-    meta_req = NewsScenarioMetaRequest(
-        actor_id=req.actor_id,
-        background_story=pkg.background_story,
-        worldview=pkg.worldview,
-        news_store_items=pkg.news_store_items,
-        correlation_id=req.correlation_id,
+async def global_studio_news_import_package(
+    scenario_id: str, req: NewsScenarioPackageImportRequest
+) -> Dict[str, Any]:
+    """导入世界包：校验后原子重建，局部 ID 整体映射；支持 replace/skip/error。"""
+    from ifrontier.services.world_template import get_scenario_meta, import_scenario_package
+    from ifrontier.services.world_template_common import (
+        WorldPackageError,
+        WorldScenarioConflictError,
     )
-    await global_studio_news_update_scenario_meta(scenario_id, meta_req)
 
-    conn = _get_global_news_db_conn()
-    # 2) 删除旧主卡并写入新主卡，使用同一连接避免 database locked
-    with conn:
-        conn.execute("DELETE FROM news WHERE scenario_id = ? AND variant_id IS NULL", (scenario_id,))
-        for card in pkg.cards:
-            card_id = card.get("card_id") or str(uuid4())
-            now = datetime.now(timezone.utc).isoformat()
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO news (
-                    card_id, variant_id, kind, text, symbols_json, tags_json,
-                    publisher_id, published_at, is_suppressed, suppression_reason,
-                    truth_payload_json, image_uri, image_anchor_id, preset_id, rarity, faction, created_at,
-                    author_id, parent_variant_id, mutation_depth, influence_cost, risk_roll_json,
-                    parent_card_id, activation_prob, scheduled_at, success_criteria_json, failure_outcome_json,
-                    scenario_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    card_id, None, str(card.get("kind") or "RUMOR"), card.get("text"), json.dumps(list(card.get("symbols") or [])), json.dumps(list(card.get("tags") or [])),
-                    req.actor_id, None, 0, None, json.dumps(card.get("truth_payload") or {}),
-                    card.get("image_uri"), card.get("image_anchor_id"), None, "COMMON", None, now,
-                    req.actor_id, None, 0, 0.0, json.dumps({}),
-                    card.get("parent_card_id"), float(card.get("activation_prob", 1.0)), card.get("scheduled_at"),
-                    json.dumps(card.get("success_criteria") or {}), json.dumps(card.get("failure_outcome") or {}),
-                    scenario_id
-                )
-            )
-
-    return await global_studio_news_scenario_meta(scenario_id)
+    _assert_studio_authorized(req.actor_id)
+    try:
+        result = import_scenario_package(
+            scenario_id,
+            req.package,
+            actor_id=req.actor_id,
+            on_conflict=str(req.on_conflict or "replace").lower(),
+        )
+    except WorldPackageError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "world_package_invalid", "message": str(exc), "report": exc.report},
+        ) from exc
+    except WorldScenarioConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "conflict", "message": str(exc), "report": exc.report},
+        ) from exc
+    meta = get_scenario_meta(scenario_id)
+    meta["import_report"] = result
+    return meta
 
 
 class NewsCreateCardResponse(BaseModel):
@@ -3240,6 +3193,8 @@ class NewsCreateCardRequest(BaseModel):
     truth_payload: Dict[str, Any] | None = None
     symbols: list[str] = []
     tags: list[str] = []
+    rarity: str = "COMMON"
+    faction: str | None = None
     correlation_id: UUID | None = None
     # 新增扩展字段
     parent_card_id: str | None = None
@@ -3258,6 +3213,8 @@ class NewsUpdateCardRequest(BaseModel):
     truth_payload: Dict[str, Any] | None = None
     symbols: list[str] | None = None
     tags: list[str] | None = None
+    rarity: str | None = None
+    faction: str | None = None
     parent_card_id: str | None = None
     activation_prob: float | None = None
     scheduled_at: str | None = None
@@ -3309,9 +3266,10 @@ async def global_studio_news_create_card(req: NewsCreateCardRequest) -> NewsCrea
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    card_id, None, req.kind, req.text, json.dumps(req.symbols), json.dumps([]),
+                    card_id, None, req.kind, req.text, json.dumps(req.symbols), json.dumps(req.tags),
                     req.actor_id, None, 0, None, json.dumps(req.truth_payload or {}),
-                    req.image_uri, req.image_anchor_id, None, "COMMON", None, now,
+                    req.image_uri, req.image_anchor_id, None,
+                    (req.rarity or "COMMON").upper(), req.faction, now,
                     req.actor_id, None, 0, 0.0, json.dumps({}),
                     req.parent_card_id, req.activation_prob, req.scheduled_at,
                     json.dumps(req.success_criteria or {}), json.dumps(req.failure_outcome or {}),
@@ -3348,6 +3306,8 @@ async def studio_news_update_card(card_id: str, req: NewsUpdateCardRequest) -> N
 
     updated_symbols = list(req.symbols if req.symbols is not None else card.symbols or [])
     updated_tags = list(req.tags if req.tags is not None else card.tags or [])
+    updated_rarity = str(req.rarity or card.rarity or "COMMON").upper()
+    updated_faction = req.faction if req.faction is not None else card.faction
 
     save_news(
         card_id=card.card_id,
@@ -3360,13 +3320,13 @@ async def studio_news_update_card(card_id: str, req: NewsUpdateCardRequest) -> N
         image_uri=req.image_uri if req.image_uri is not None else card.image_uri,
         image_anchor_id=req.image_anchor_id if req.image_anchor_id is not None else card.image_anchor_id,
         preset_id=card.preset_id,
-        rarity=card.rarity,
+        rarity=updated_rarity,
         author_id=card.author_id,
         parent_variant_id=card.parent_variant_id,
         mutation_depth=0,
         influence_cost=0.0,
         risk_roll=None,
-        faction=card.faction,
+        faction=updated_faction,
         parent_card_id=req.parent_card_id if req.parent_card_id is not None else card.parent_card_id,
         activation_prob=float(req.activation_prob if req.activation_prob is not None else card.activation_prob),
         scheduled_at=req.scheduled_at if req.scheduled_at is not None else card.scheduled_at,

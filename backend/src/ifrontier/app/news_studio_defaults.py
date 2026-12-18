@@ -10,7 +10,7 @@ def _iso(offset_seconds: int) -> str:
 
 def get_default_scenario_template() -> Dict[str, Any]:
     """返回默认世界模板（世界观、剧情树、新闻商店），可在前端直接渲染。"""
-    return {
+    template: Dict[str, Any] = {
         "scenario_id": "DEFAULT_TEMPLATE",
         "background_story": """这是 IFRONTIER 默认世界剧本，也是大多数玩家进入的第一条剧情线。
 
@@ -328,3 +328,32 @@ def get_default_scenario_template() -> Dict[str, Any]:
             },
         ],
     }
+
+    # Every default card is authored relative to the room's opening time base,
+    # not to a hard-coded 2026-01-01 wall date.  ``scheduled_at`` is kept as a
+    # deterministic graph preview for Studio and legacy consumers; rooms
+    # resolve ``schedule`` once against their own opening clock.
+    preview_base = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    for card in template.get("cards", []):
+        scheduled = card.get("scheduled_at")
+        if not scheduled:
+            continue
+        try:
+            offset = int((datetime.fromisoformat(str(scheduled)) - preview_base).total_seconds())
+        except ValueError:
+            continue
+        card["schedule"] = {"mode": "relative", "offset_seconds": max(0, offset)}
+    template["format"] = "ifrontier.world_package"
+    template["format_version"] = 2
+    template["template"] = {
+        "template_id": "DEFAULT_TEMPLATE",
+        "version": None,
+        "name": "IFRONTIER 默认世界剧本",
+        "description": "默认世界线：BLUEGOLD、CIVILBANK、NEURALINK、FOODMART 四方博弈。",
+    }
+    template["metadata"] = {
+        "name": "IFRONTIER 默认世界剧本",
+        "time_mode": "relative",
+        "source": "news_studio_defaults",
+    }
+    return template

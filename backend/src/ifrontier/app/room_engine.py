@@ -95,9 +95,34 @@ class RoomEngine:
             # 3. Import scenario if specified
             room_meta = load_room_meta(self.room_id)
             scenario_id = room_meta.game_settings.scenario_id if room_meta else None
-            if scenario_id:
-                _log.info("Importing scenario '%s' into room '%s'", scenario_id, self.room_id)
-                self._import_scenario_from_global_db(scenario_id)
+            # Instantiate from the room's own frozen world-template snapshot.
+            # The snapshot is captured once (at room creation / first boot),
+            # adopted from legacy rows for an already-running room, or already
+            # prepared explicitly via /world-studio.  initialize_db never reads
+            # a hot-edited global template for a room that has a snapshot.
+            from ifrontier.services.world_template_room import (
+                initialize_room_world_template,
+            )
+
+            world_template_result = initialize_room_world_template(self.room_id)
+            if world_template_result is not None:
+                _log.info(
+                    "Room '%s' world template: %s (template=%s version=%s cards=%s)",
+                    self.room_id,
+                    world_template_result.get("mode"),
+                    (world_template_result.get("snapshot") or {}).get("template_id"),
+                    (world_template_result.get("snapshot") or {}).get("template_version"),
+                    len((world_template_result.get("snapshot") or {}).get("cards") or []),
+                )
+            elif scenario_id:
+                # A bound scenario without a usable snapshot must not silently
+                # read the mutable global authoring copy.  Keep the room
+                # deterministic; an explicit reload can pin it later.
+                _log.warning(
+                    "Room '%s' has scenario '%s' but no world-template snapshot was available",
+                    self.room_id,
+                    scenario_id,
+                )
             else:
                 _news_service.init_news_seed_data()
         finally:
