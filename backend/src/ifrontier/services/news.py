@@ -27,6 +27,7 @@ from ifrontier.infra.sqlite.schema_guard import SchemaNotInitializedError
 from ifrontier.services.news_access import (
     can_publicly_disclose_variant,
     can_read_variant,
+    card_owner_row,
     is_formal_source_tag,
     is_trusted_system_actor,
 )
@@ -662,6 +663,13 @@ class NewsService:
         variant = news_db.get_variant(variant_id)
         if variant is None or not variant.get("card_id"):
             raise ValueError("variant not found")
+        if not is_trusted_system_actor(from_actor_id) and not can_read_variant(
+            from_actor_id, variant
+        ):
+            # Private forwarding is allowed for someone who can actually read
+            # that exact version; a guessed variant id must not become a
+            # delivery/read oracle.  Trusted scenario/system senders bypass.
+            raise ValueError("variant not accessible to sender")
 
         card_id = str(variant["card_id"])
 
@@ -720,6 +728,13 @@ class NewsService:
         now: datetime | str | None = None,
     ) -> List[EventEnvelopeJson]:
         # v0：只做一跳传播，从 from_actor_id 投递给其 followers
+        variant = news_db.get_variant(variant_id)
+        if variant is None or not variant.get("card_id"):
+            raise ValueError("variant not found")
+        if not is_trusted_system_actor(from_actor_id) and not can_read_variant(
+            from_actor_id, variant
+        ):
+            raise ValueError("variant not accessible to sender")
         followers = news_db.list_followers(followee_id=from_actor_id, limit=int(limit))
         now_dt = _resolve_now(now)
 
@@ -944,7 +959,7 @@ class NewsService:
             if card is None:
                 raise ValueError("card not found")
             current_owner = news_db.get_card_owner(str(card_id))
-            is_owner = bool(current_owner and identities_match(granter_id, current_owner))
+            is_owner = card_owner_row(str(card_id), granter_id) is not None
             is_publisher = bool(
                 card.publisher_id and identities_match(granter_id, card.publisher_id)
             )

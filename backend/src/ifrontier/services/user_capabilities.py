@@ -303,26 +303,66 @@ class UserCapabilityFacade:
         card_id, _ = self.news_service.create_card(
             actor_id=self._account_id(),
             kind=kind,
-            text=text,
-            symbols=symbols or [],
+            image_anchor_id=None,
+            image_uri=None,
             truth_payload=truth_payload or {},
+            symbols=symbols or [],
+            tags=[],
         )
+        if str(text or "").strip():
+            from ifrontier.services.news_mutation import emit_variant_authorized
+
+            outcome = emit_variant_authorized(
+                self.news_service,
+                card_id=card_id,
+                author_id=self._account_id(),
+                text=text,
+                parent_variant_id=None,
+            )
+            outcome.pop("event_json", None)
         return card_id
 
     def emit_news_variant(self, *, card_id: str, text: str):
         self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
-        return self.news_service.emit_variant(card_id=card_id, author_id=self._account_id(), text=text)
+        from ifrontier.services.news_mutation import emit_variant_authorized
+
+        outcome = emit_variant_authorized(
+            self.news_service,
+            card_id=card_id,
+            author_id=self._account_id(),
+            text=text,
+            parent_variant_id=None,
+        )
+        outcome.pop("event_json", None)
+        return outcome
 
     def propagate_news(self, *, variant_id: str, limit: int = 10):
         self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
-        return self.news_service.deliver_variant(variant_id=variant_id, from_actor_id=self._account_id(), limit=limit)
+        events = self.news_service.propagate_to_followers(
+            variant_id=variant_id,
+            from_actor_id=self._account_id(),
+            visibility_level="NORMAL",
+            limit=limit,
+        )
+        return {"variant_id": variant_id, "delivered": len(events)}
 
     def broadcast_news(self, *, variant_id: str, channel: str = "GLOBAL"):
         self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
-        return self.news_service.broadcast_variant(variant_id=variant_id, actor_id=self._account_id(), channel=channel)
+        delivered, event = self.news_service.broadcast_variant(
+            variant_id=variant_id,
+            actor_id=self._account_id(),
+            channel=channel,
+            visibility_level="NORMAL",
+        )
+        return {
+            "variant_id": variant_id,
+            "delivered": int(delivered),
+            "event_id": str(event.event_id),
+            "correlation_id": str(event.correlation_id) if event.correlation_id else None,
+        }

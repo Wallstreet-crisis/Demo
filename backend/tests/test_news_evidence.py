@@ -63,7 +63,7 @@ def _mk_card(news: NewsService, *, actor: str, text: str, kind: str = "LEAK", at
     return card_id, variant_id
 
 
-def _deliver(news: NewsService, variant_id: str, to_player: str, *, at: str = T0, reason: str = "PRIVATE_BRIEF", frm: str = "user:informant"):
+def _deliver(news: NewsService, variant_id: str, to_player: str, *, at: str = T0, reason: str = "PRIVATE_BRIEF", frm: str = "system"):
     delivery_id, _event = news.deliver_variant(
         variant_id=variant_id,
         to_player_id=to_player,

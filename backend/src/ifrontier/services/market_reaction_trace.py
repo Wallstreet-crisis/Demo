@@ -19,13 +19,66 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from ifrontier.core.logger import get_logger
-from ifrontier.infra.sqlite.db import get_connection, is_transaction_active
+from ifrontier.infra.sqlite import schema_guard
+from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.schema_guard import (
+    ReadyCache,
+    SchemaNotInitializedError,
+    declared_indexes,
+    declared_tables,
+    execute_ddl_atomic,
+    execute_optional_indexes,
+    in_transaction,
+    missing_objects,
+    split_table_index_statements,
+)
 
 _log = get_logger(__name__)
 
 TRACE_TABLE = "market_reaction_traces"
 ROLE_TRADER = "trader"
 ROLE_MARKET_MAKER = "market_maker"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS market_reaction_traces (
+    trace_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    role TEXT NOT NULL,
+    agent_id TEXT,
+    account_id TEXT,
+    trigger_type TEXT,
+    trigger_event_id TEXT,
+    card_id TEXT,
+    variant_id TEXT,
+    guidance_id TEXT,
+    noticed INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    received_json TEXT NOT NULL DEFAULT '{}',
+    materials_json TEXT NOT NULL DEFAULT '[]',
+    judgment_json TEXT NOT NULL DEFAULT '{}',
+    orders_json TEXT NOT NULL DEFAULT '[]',
+    fills_json TEXT NOT NULL DEFAULT '[]',
+    failures_json TEXT NOT NULL DEFAULT '[]',
+    extra_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mrt_account_time
+    ON market_reaction_traces(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mrt_variant_time
+    ON market_reaction_traces(variant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mrt_role_time
+    ON market_reaction_traces(role, created_at);
+CREATE INDEX IF NOT EXISTS idx_mrt_guidance
+    ON market_reaction_traces(guidance_id);
+"""
+_SCHEMA_TABLE_NAMES = declared_tables(_SCHEMA_SQL)
+_SCHEMA_INDEX_NAMES = declared_indexes(_SCHEMA_SQL)
+_TABLE_STATEMENTS, _BASE_INDEX_STATEMENTS = split_table_index_statements(_SCHEMA_SQL)
+_INDEX_STATEMENTS: Dict[str, str] = {}
+for _statement in _BASE_INDEX_STATEMENTS:
+    for _name in declared_indexes(_statement):
+        _INDEX_STATEMENTS[_name] = _statement
+_REQUIRED_INDEX_NAMES = tuple(_INDEX_STATEMENTS)
+_READY_CACHE = ReadyCache()
 
 
 def _now_iso(now: Any = None) -> str:
@@ -60,48 +113,53 @@ def _json_load(raw: Any, default: Any) -> Any:
         return default
 
 
-def ensure_trace_schema() -> None:
+def ensure_trace_schema(*, readonly: bool = False, force: bool = False) -> None:
+    """Create/verify the trace tables without committing a caller transaction.
+
+    Read paths (``get_trace``/``list_traces``) call this with
+    ``readonly=True``: an old room without the table returns no rows rather
+    than creating schema or mutating state.
+    """
     conn = get_connection()
-    statements = (
-        """
-        CREATE TABLE IF NOT EXISTS market_reaction_traces (
-            trace_id TEXT PRIMARY KEY,
-            created_at TEXT NOT NULL,
-            role TEXT NOT NULL,
-            agent_id TEXT,
-            account_id TEXT,
-            trigger_type TEXT,
-            trigger_event_id TEXT,
-            card_id TEXT,
-            variant_id TEXT,
-            guidance_id TEXT,
-            noticed INTEGER NOT NULL DEFAULT 0,
-            outcome TEXT,
-            received_json TEXT NOT NULL DEFAULT '{}',
-            materials_json TEXT NOT NULL DEFAULT '[]',
-            judgment_json TEXT NOT NULL DEFAULT '{}',
-            orders_json TEXT NOT NULL DEFAULT '[]',
-            fills_json TEXT NOT NULL DEFAULT '[]',
-            failures_json TEXT NOT NULL DEFAULT '[]',
-            extra_json TEXT NOT NULL DEFAULT '{}'
-        )
-        """,
-        "CREATE INDEX IF NOT EXISTS idx_mrt_account_time "
-        "ON market_reaction_traces(account_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_mrt_variant_time "
-        "ON market_reaction_traces(variant_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_mrt_role_time "
-        "ON market_reaction_traces(role, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_mrt_guidance "
-        "ON market_reaction_traces(guidance_id)",
+    if readonly:
+        missing_tables, _ = missing_objects(conn, _SCHEMA_TABLE_NAMES)
+        if missing_tables:
+            raise SchemaNotInitializedError(
+                TRACE_TABLE,
+                missing_tables,
+                in_transaction=in_transaction(conn),
+                migration="init_market_reaction_trace_schema()",
+                readonly=True,
+            )
+        return
+    if not force and _READY_CACHE.contains(conn):
+        return
+    missing_tables, missing_indexes = missing_objects(
+        conn, _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES
     )
-    for statement in statements:
-        conn.execute(statement)
-    if not is_transaction_active():
-        try:
-            conn.commit()
-        except Exception:
-            pass
+    if missing_tables:
+        if in_transaction(conn):
+            raise SchemaNotInitializedError(
+                TRACE_TABLE,
+                missing_tables,
+                in_transaction=True,
+                migration="init_market_reaction_trace_schema()",
+            )
+        execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+        missing_tables, missing_indexes = missing_objects(
+            conn, _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES
+        )
+    if missing_indexes:
+        execute_optional_indexes(conn, _INDEX_STATEMENTS, missing_indexes)
+    missing_tables, missing_indexes = missing_objects(
+        conn, _SCHEMA_TABLE_NAMES, _REQUIRED_INDEX_NAMES
+    )
+    if not missing_tables and not missing_indexes and not in_transaction(conn):
+        _READY_CACHE.add(conn)
+
+
+def init_market_reaction_trace_schema() -> None:
+    ensure_trace_schema(force=True)
 
 
 def record_trace(
@@ -189,7 +247,10 @@ def _row_to_trace(row: Any) -> Dict[str, Any]:
 
 
 def get_trace(trace_id: str) -> Optional[Dict[str, Any]]:
-    ensure_trace_schema()
+    try:
+        ensure_trace_schema(readonly=True)
+    except SchemaNotInitializedError:
+        return None
     conn = get_connection()
     try:
         row = conn.execute(
@@ -210,7 +271,10 @@ def list_traces(
     noticed: Optional[bool] = None,
     limit: int = 50,
 ) -> List[Dict[str, Any]]:
-    ensure_trace_schema()
+    try:
+        ensure_trace_schema(readonly=True)
+    except SchemaNotInitializedError:
+        return []
     conn = get_connection()
     clauses: List[str] = []
     params: List[Any] = []
@@ -254,6 +318,7 @@ __all__ = [
     "ROLE_TRADER",
     "TRACE_TABLE",
     "ensure_trace_schema",
+    "init_market_reaction_trace_schema",
     "get_trace",
     "latest_trace",
     "list_traces",

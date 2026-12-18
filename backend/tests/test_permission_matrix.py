@@ -498,7 +498,7 @@ def _make_retelling(env) -> dict:
     ns.deliver_variant(
         variant_id=retold,
         to_player_id=BOB,
-        from_actor_id=ALICE,
+        from_actor_id="system",
         visibility_level="NORMAL",
         delivery_reason="DIRECT",
     )

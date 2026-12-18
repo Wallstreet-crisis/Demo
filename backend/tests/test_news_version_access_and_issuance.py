@@ -32,6 +32,10 @@ from ifrontier.services.news_evidence import NewsEvidenceService  # noqa: E402
 from ifrontier.services.news_evidence_primitives import EvidenceError  # noqa: E402
 from ifrontier.services.news_evidence_sources import resolve_news_variant  # noqa: E402
 from ifrontier.services.news_mutation import NewsMutationService  # noqa: E402
+from ifrontier.services.contract_agent import ContractAgent  # noqa: E402
+from ifrontier.services.contracts import ContractService  # noqa: E402
+from ifrontier.services.chat import ChatService  # noqa: E402
+from ifrontier.services.user_capabilities import UserCapabilityFacade  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -413,3 +417,47 @@ def test_one_card_with_formal_original_secret_rewrite_public_rewrite_and_formal_
         title="must not include secret",
     )
     assert refused.get("ok") is not True
+
+
+def test_user_capability_news_helpers_use_authorized_service_paths(env):
+    env.new_room()
+    env.set_time(T0)
+    news = _news()
+    facade = UserCapabilityFacade(
+        "alice",
+        ContractService(SqliteEventStore()),
+        ContractAgent(),
+        ChatService(event_store=SqliteEventStore()),
+        news,
+    )
+    card_id = facade.create_news_card(
+        kind="RUMOR", text="alice commentary", symbols=["AAA"]
+    )
+    root = news_db.get_variant(
+        next(
+            str(row["variant_id"])
+            for row in news_db.list_variants_by_card(card_id=card_id, limit=10)
+        )
+    )
+    assert root["text"] == "alice commentary" and root["author_id"] == "user:alice"
+
+    # The AI-skill helper can issue on the player's own empty card but cannot
+    # inject a variant into another player's card.
+    own_empty = facade.create_news_card(kind="RUMOR", text="")
+    emitted = facade.emit_news_variant(card_id=own_empty, text="new original text")
+    assert emitted["variant_id"] and emitted["source_id"] == own_empty
+    other_card, other_variant = _mk(news, actor="user:bob", text="bob private")
+    with pytest.raises(Exception):
+        facade.emit_news_variant(card_id=other_card, text="alice takeover")
+
+    # Private propagation/broadcast of a version Alice cannot read is refused
+    # even when Alice has no followers (no silent 0-delivery success).
+    with pytest.raises(ValueError):
+        facade.propagate_news(variant_id=other_variant)
+    with pytest.raises(ValueError):
+        facade.broadcast_news(variant_id=other_variant, channel="GLOBAL")
+    # Her own readable version propagates normally (zero followers -> 0 sent).
+    assert facade.propagate_news(variant_id=emitted["variant_id"]) == {
+        "variant_id": emitted["variant_id"],
+        "delivered": 0,
+    }

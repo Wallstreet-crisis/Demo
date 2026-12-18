@@ -26,14 +26,30 @@ from ifrontier.infra.sqlite.db import get_connection
 
 AUTH_HEADER = "x-player-token"
 ADMIN_HEADER = "x-admin-token"
-RESERVED_PREFIXES = ("system:", "bot:", "gm:", "project:", "external:", "mm:", "market_maker:")
+RESERVED_PREFIXES = (
+    "system:",
+    "bot:",
+    "gm:",
+    "project:",
+    "external:",
+    "mm:",
+    "market_maker:",
+    "registry:",
+    "attestation:",
+)
 RESERVED_IDS = {
     "author",
     "system",
     "gm",
+    "mm",
+    "market_maker",
+    "registry",
     "user:author",
     "user:system",
     "user:gm",
+    "user:mm",
+    "user:market_maker",
+    "user:registry",
 }
 
 
