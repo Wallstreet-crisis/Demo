@@ -47,3 +47,13 @@
   转卖会以 `CARD_COOWNED` 拒绝。
 - 核验/披露是库存层回执（holder-only、rights 驱动），尚未写入统一 `news_evidence` 证据包。
 - 世界干预 hook 默认写 `world_effect` 回执、不直接改新闻/事实；尚未接入真实市场反应。
+
+## 本轮后续更新（信息经济闭环与真实市场反应）
+
+以上“残余”中与后续实现相关的部分已更新，本文件保留为当时阶段的验收记录；以新目录
+[信息经济闭环与真实市场反应](../信息经济闭环与真实市场反应/README.md) 为准：
+
+- 世界干预不再默认写 `simulated` 回执：正式消费会执行 offer 中的可信 `world_action`，写真实世界事实、剧情实例与公开新闻；未配置/失败/模拟回执会拒绝并回滚（`00ad40d`、`919869a`）。
+- 旧 `/news/ownership/grant` 已拒绝市场库存卡；`test_intelligence_inventory_rights.py` 已迁移为真实配置消费，不再依赖自定义 fake hook（`2da30c9`、`00ad40d`）。
+- 真实机器人/做市商反应、系统牌引导与未成交委托/两场战争随访已由 `test_system_guidance_*`、`test_shark_cable_market_stage2.py`、`test_world_war_unfilled_order.py` 覆盖（`bed510a`、`39ac399`、`f05b323`）。
+- 销毁回执仍仅持有人可验证，公开通知是玩家声明；公开可验证回执机制仍是待产品决定（见新目录 06）。
