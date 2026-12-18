@@ -14,6 +14,7 @@ from ifrontier.app.information_api import router as information_router
 from ifrontier.app.information_materials_api import router as information_materials_router
 from ifrontier.app.world_studio_api import router as world_studio_router
 from ifrontier.app.world_delivery_api import router as world_delivery_router
+from ifrontier.app.market_inventory_api import router as market_inventory_router
 from ifrontier.infra.sqlite.db import room_id_var
 from ifrontier.app.room_engine import room_manager
 from ifrontier.app.room_meta import room_exists
@@ -105,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(information_materials_router)
     app.include_router(world_studio_router)
     app.include_router(world_delivery_router)
+    app.include_router(market_inventory_router)
     app.add_middleware(AuthzMiddleware)
     return app
 

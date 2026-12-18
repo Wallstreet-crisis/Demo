@@ -19,6 +19,7 @@ from ifrontier.infra.sqlite.market import init_market_schema
 from ifrontier.infra.sqlite.news import init_news_schema, init_news_relationships_schema
 from ifrontier.infra.sqlite.news_chain import init_news_chain_schema
 from ifrontier.infra.sqlite.news_evidence import init_news_evidence_schema
+from ifrontier.infra.sqlite.news_market import init_news_market_schema
 from ifrontier.infra.sqlite.orders import init_order_schema
 from ifrontier.infra.sqlite.settings import init_settings_schema
 from ifrontier.infra.sqlite.securities import init_securities_schema, load_securities_pool_from_env
@@ -243,6 +244,7 @@ def init_schema() -> None:
     # 新闻存储
     init_news_schema()
     init_news_relationships_schema()
+    init_news_market_schema()
 
     # 新闻链条存储
     init_news_chain_schema()

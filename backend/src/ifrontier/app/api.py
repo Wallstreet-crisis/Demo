@@ -912,7 +912,25 @@ def _resolve_active_store_item(kind_key: str) -> tuple[str, RoomNewsStoreItemCon
     return source, None, None, legacy_item
 
 @router.get("/news/store/catalog")
-async def news_store_catalog(user_id: str, force_refresh: bool = False) -> NewsStoreCatalogResponse:
+async def news_store_catalog(
+    user_id: str, force_refresh: bool = False, request: Request = None
+) -> NewsStoreCatalogResponse:
+    # Server-quoted shelf (offers, stock, buyer scope, server price).  The
+    # legacy endpoint keeps its response fields and identity rules.
+    from ifrontier.app.market_inventory_api import legacy_store_catalog_payload
+    from ifrontier.services.news_market_common import MarketError
+
+    try:
+        payload = legacy_store_catalog_payload(
+            str(user_id), request=request, force_refresh=bool(force_refresh)
+        )
+    except MarketError as exc:
+        raise HTTPException(status_code=int(exc.status_code), detail=exc.detail()) from exc
+    return NewsStoreCatalogResponse(
+        items=[NewsStoreCatalogItem(**item) for item in payload.get("items", [])],
+        expires_at=str(payload.get("expires_at") or ""),
+    )
+
     from ifrontier.infra.sqlite.securities import list_securities
     
     # 1. 获取玩家资产水平
@@ -3342,6 +3360,31 @@ async def studio_news_update_card(card_id: str, req: NewsUpdateCardRequest) -> N
 @router.post("/news/cards/{card_id}/activate")
 async def news_activate_card(card_id: str, req: NewsActivateCardRequest) -> NewsActivateCardResponse:
     assert_player_can_act(req.actor_id)
+    from ifrontier.infra.sqlite.news_market import (
+        ensure_news_market_schema,
+        list_instances_by_card,
+    )
+
+    ensure_news_market_schema()
+    if list_instances_by_card(card_id):
+        # A market holding is activated through the inventory boundary so the
+        # server-authored text and its single-use intervention credential are
+        # issued atomically.  Client text is never accepted as content here.
+        from ifrontier.app.market_inventory_api import activate_card_holding
+        from ifrontier.services.news_market_common import MarketError
+
+        try:
+            result = activate_card_holding(card_id, req.actor_id, text=None)
+        except MarketError as exc:
+            raise HTTPException(status_code=int(exc.status_code), detail=exc.detail()) from exc
+        return NewsActivateCardResponse(
+            card_id=str(result.get("card_id") or card_id),
+            variant_id=result.get("variant_id"),
+            delivery_id=result.get("delivery_id"),
+            event_id=result.get("event_id"),
+            correlation_id=result.get("correlation_id") or req.correlation_id,
+        )
+
     card = get_main_card(card_id)
     if card is None:
         raise HTTPException(status_code=404, detail="card not found")
@@ -4131,6 +4174,69 @@ async def news_ownership_grant(req: NewsOwnershipGrantRequest, request: Request 
 
 @router.post("/news/ownership/transfer")
 async def news_ownership_transfer(req: NewsOwnershipTransferRequest, request: Request = None) -> NewsOwnershipEventResponse:
+    from ifrontier.infra.sqlite.news_market import (
+        ensure_news_market_schema,
+        list_instances_by_card,
+    )
+
+    ensure_news_market_schema()
+    if list_instances_by_card(req.card_id):
+        # Market holdings carry a single-owner card, inventory row and (for
+        # intervention holdings) a credential.  They must move together, so a
+        # market card never goes through the legacy ownership-only transfer.
+        from ifrontier.app.market_inventory_api import transfer_card_holding
+        from ifrontier.services.news_market_common import MarketError
+
+        endpoint = "POST /news/ownership/transfer"
+        payload = req.model_dump(mode="json")
+        replayed = _idempotent_early_replay(
+            request, endpoint=endpoint, actor=req.from_user_id, payload=payload
+        )
+        if replayed is not None:
+            return replayed
+        guard = _idempotent_begin(
+            request, endpoint=endpoint, actor=req.from_user_id, payload=payload
+        )
+        try:
+            replayed = _replay_if_completed(guard)
+            if replayed is not None:
+                return replayed
+            try:
+                with transaction():
+                    result = transfer_card_holding(
+                        req.card_id,
+                        req.from_user_id,
+                        req.to_user_id,
+                        price_cash=0.0,
+                    )
+                    response = NewsOwnershipEventResponse(
+                        event_id=result.get("event_id"),
+                        correlation_id=result.get("correlation_id") or req.correlation_id,
+                    )
+                    guard.finalize(response)
+            except MarketError as exc:
+                raise HTTPException(
+                    status_code=int(exc.status_code), detail=exc.detail()
+                ) from exc
+            except idem.IdempotencyError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            await hub.broadcast_many(
+                ["events", str(EventType.NEWS_OWNERSHIP_TRANSFERRED)],
+                {
+                    "event_type": str(EventType.NEWS_OWNERSHIP_TRANSFERRED),
+                    "card_id": req.card_id,
+                    "from_user_id": req.from_user_id,
+                    "to_user_id": req.to_user_id,
+                    "event_id": str(response.event_id),
+                },
+            )
+            return response
+        finally:
+            guard.close()
+
     endpoint = "POST /news/ownership/transfer"
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.from_user_id, payload=payload)
@@ -4178,9 +4284,14 @@ async def news_ownership_list(user_id: str, limit: int = 200) -> NewsOwnedCardsR
 
 class NewsStorePurchaseRequest(BaseModel):
     buyer_user_id: str
-    kind: str
+    kind: str = ""
     # 鍙€夛細娴嬭瘯/鐗规畩鍦烘櫙涓嬪厑璁歌嚜瀹氫箟浠锋牸锛涗笉鎻愪緵鍒欎娇鐢ㄧ郴缁熶环
     price_cash: float | None = None
+    max_price_cash: float | None = None
+    offer_id: str | None = None
+    expected_price_cash: float | None = None
+    expected_price_version: int | None = None
+    accept_auto_chain: bool = False
     preset_id: str | None = None
     image_anchor_id: str | None = None
     image_uri: str | None = None
@@ -4291,6 +4402,12 @@ def _expand_store_chain_tree(
 
 @router.post("/news/store/purchase")
 async def news_store_purchase(req: NewsStorePurchaseRequest, request: Request = None) -> NewsStorePurchaseResponse:
+    # Delegate the legacy endpoint to the server-quoted market boundary while
+    # preserving the old response fields, idempotency scope and WS fan-out.
+    from ifrontier.app.market_inventory_api import legacy_store_purchase_handler
+
+    return await legacy_store_purchase_handler(req, request)
+
     from ifrontier.infra.sqlite.securities import list_securities
 
     endpoint = "POST /news/store/purchase"
