@@ -470,6 +470,20 @@ def _bad_packages() -> list[tuple[str, dict]]:
     cases.append(("DANGLING_CARD_REFERENCE", p))
 
     p = copy.deepcopy(base)
+    p["cards"][1]["success_criteria"]["world_v1"]["excludes_broadcast_card"] = "missing_card"
+    cases.append(("DANGLING_CARD_REFERENCE", p))
+
+    p = copy.deepcopy(base)
+    p["news_store_items"][1]["chain_tree"][0]["card_local_id"] = "missing_card"
+    p["news_store_items"][1]["chain_tree"][0].pop("card_id", None)
+    cases.append(("DANGLING_CARD_REFERENCE", p))
+
+    p = copy.deepcopy(base)
+    p["cards"][0]["parent_local_id"] = "harbor_root"
+    p["cards"][0]["parent_card_id"] = "harbor_root"
+    cases.append(("CARD_PARENT_SELF", p))
+
+    p = copy.deepcopy(base)
     p["cards"][1]["success_criteria"]["plot_candidate"]["premises"][1]["card_local_id"] = "missing_card"
     p["cards"][1]["success_criteria"]["plot_candidate"]["premises"][1]["card_id"] = "missing_card"
     cases.append(("DANGLING_CARD_REFERENCE", p))

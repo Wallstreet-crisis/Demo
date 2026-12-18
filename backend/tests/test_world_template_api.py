@@ -7,21 +7,42 @@ default app lifespan, auth middleware or the repository-level default room.
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from world_template_support import EPOCH, WorldEnv, iso, sample_package, world_env
+from world_template_support import (
+    EPOCH,
+    WorldEnv,
+    iso,
+    pending_ids,
+    sample_package,
+    world_env,
+)
 
 from ifrontier.app.world_studio_api import router
 from ifrontier.services import world_template as store
+from ifrontier.services import world_template_room as room_store
 
 
 @pytest.fixture
 def api_client(world_env: WorldEnv):
     app = FastAPI()
     app.include_router(router)
+    with TestClient(app) as client:
+        yield client, world_env
+
+
+@pytest.fixture
+def legacy_api_client(world_env: WorldEnv):
+    """Minimal app hosting the lead-wired legacy ``/global/studio/news/*`` routes."""
+
+    from ifrontier.app.api import router as legacy_router
+
+    app = FastAPI()
+    app.include_router(legacy_router)
     with TestClient(app) as client:
         yield client, world_env
 
@@ -277,3 +298,195 @@ def test_room_routes_expose_snapshot_lifecycle_and_prewritten_candidates(api_cli
     assert client.get(f"/world-studio/rooms/{bare}/lifecycle").status_code == 200
     assert client.get(f"/world-studio/rooms/{bare}/lifecycle").json()["cards"] == []
 
+
+def test_legacy_global_studio_routes_roundtrip_v2_package_into_room(legacy_api_client) -> None:
+    """The lead-wired old routes must expose the full v2 shape end-to-end."""
+
+    client, env = legacy_api_client
+    scenario = "scn:legacy-api"
+    patch = client.patch(
+        f"/global/studio/news/scenarios/{scenario}/meta",
+        json={
+            "actor_id": "author",
+            "background_story": "旧路由 v2 场景",
+            "worldview": {
+                "featured_symbols": ["AAA"],
+                "market_open_note": "open",
+                "market_close_note": "close",
+                "holiday_note": "holiday",
+                "overview_note": "overview",
+            },
+            "news_store_items": [
+                {
+                    "kind": "MAJOR_EVENT",
+                    "price_cash": 5000.0,
+                    "description": "旧路由链",
+                    "requires_symbols": False,
+                    "trigger_mode": "AUTO_CHAIN",
+                    "tags": ["chain"],
+                    "rarity": "EPIC",
+                    "chain_kind": "MAJOR_EVENT",
+                    "chain_defaults": {"seed": 5},
+                    "chain_tree": [
+                        {
+                            "node_id": "old_node_1",
+                            "kind": "RUMOR",
+                            "text": "旧链节点一",
+                            "scheduled_delay_seconds": 10,
+                            "activation_prob": 1.0,
+                            "parent_node_id": None,
+                        },
+                        {
+                            "node_id": "old_node_2",
+                            "kind": "MAJOR_EVENT",
+                            "text": "旧链节点二",
+                            "scheduled_delay_seconds": 20,
+                            "activation_prob": 1.0,
+                            "parent_node_id": "old_node_1",
+                        },
+                    ],
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    assert patch.status_code == 200, patch.text
+
+    root_resp = client.post(
+        "/global/studio/news/cards",
+        json={
+            "actor_id": "author",
+            "kind": "MAJOR_EVENT",
+            "text": "旧路由根卡：港口罢工。",
+            "symbols": ["AAA"],
+            "tags": ["a", "b"],
+            "rarity": "EPIC",
+            "faction": "GOV",
+            "scenario_id": scenario,
+            "scheduled_at": "2026-12-20T09:00:00+00:00",
+        },
+    )
+    assert root_resp.status_code == 200, root_resp.text
+    root_id = root_resp.json()["card_id"]
+    child_resp = client.post(
+        "/global/studio/news/cards",
+        json={
+            "actor_id": "author",
+            "kind": "RUMOR",
+            "text": "旧路由子卡：利好跟进。",
+            "symbols": ["AAA"],
+            "tags": ["child"],
+            "rarity": "RARE",
+            "faction": None,
+            "scenario_id": scenario,
+            "parent_card_id": root_id,
+            "activation_prob": 0.75,
+            "scheduled_at": "2026-12-20T09:01:00+00:00",
+            "success_criteria": {"world_v1": {"requires_broadcast_card": root_id}},
+            "failure_outcome": {"text": "旧路由子卡失败稿"},
+        },
+    )
+    assert child_resp.status_code == 200, child_resp.text
+    child_id = child_resp.json()["card_id"]
+
+    v1 = client.post(
+        "/global/studio/news/variants/emit",
+        json={"card_id": root_id, "author_id": "author", "text": "旧路由预写 A"},
+    )
+    assert v1.status_code == 200, v1.text
+    v1_id = v1.json()["variant_id"]
+    v2 = client.post(
+        "/global/studio/news/variants/emit",
+        json={
+            "card_id": root_id,
+            "author_id": "author",
+            "text": "旧路由预写 B",
+            "parent_variant_id": v1_id,
+        },
+    )
+    assert v2.status_code == 200, v2.text
+
+    exported = client.get(f"/global/studio/news/scenarios/{scenario}/package")
+    assert exported.status_code == 200, exported.text
+    pkg = exported.json()
+    assert pkg["format_version"] == 2
+    assert pkg["background_story"] == "旧路由 v2 场景"
+    cards = {c["local_id"]: c for c in pkg["cards"]}
+    assert set(cards) == {root_id, child_id}  # direct cards keep their own id as local id
+    root = cards[root_id]
+    child = cards[child_id]
+    assert root["tags"] == ["a", "b"]
+    assert root["rarity"] == "EPIC"
+    assert root["faction"] == "GOV"
+    assert root["schedule"] == {"mode": "absolute", "at": "2026-12-20T09:00:00+00:00"}
+    assert [(v["local_id"], v["parent_variant_local_id"], v["phase"]) for v in root["variants"]] == [
+        (v1_id, None, "prewritten"),
+        (v2.json()["variant_id"], v1_id, "prewritten"),
+    ]
+    assert {v["local_id"] for v in pkg["variants"]} == {v1_id, v2.json()["variant_id"]}
+    assert child["parent_local_id"] == root_id
+    assert child["success_criteria"]["world_v1"]["requires_broadcast_card"] == root_id
+    assert child["activation_prob"] == 0.75
+    chain = pkg["news_store_items"][0]["chain_tree"]
+    assert [n["node_id"] for n in chain] == ["old_node_1", "old_node_2"]
+    assert chain[1]["parent_node_id"] == "old_node_1"
+
+    # Import into a copy scenario through the wired legacy route.
+    copy = "scn:legacy-api-copy"
+    imported = client.post(
+        f"/global/studio/news/scenarios/{copy}/package",
+        json={"actor_id": "author", "package": pkg},
+    )
+    assert imported.status_code == 200, imported.text
+    meta = imported.json()
+    assert meta["background_story"] == "旧路由 v2 场景"
+    report = meta["import_report"]
+    assert report["action"] == "created"
+    mapped_root = report["mapping"]["cards"][root_id]
+    mapped_child = report["mapping"]["cards"][child_id]
+    assert mapped_root != root_id and mapped_child != child_id
+
+    copy_cards = client.get(f"/global/studio/news/scenarios/{copy}/cards").json()
+    assert {c["card_id"] for c in copy_cards} == {mapped_root, mapped_child}
+    variants_resp = client.get(f"/global/studio/news/cards/{mapped_root}/variants")
+    assert variants_resp.status_code == 200
+    copy_variants = variants_resp.json()
+    assert {v["variant_id"] for v in copy_variants} == {
+        report["mapping"]["variants"][v1_id],
+        report["mapping"]["variants"][v2.json()["variant_id"]],
+    }
+    assert any(v["parent_variant_id"] == report["mapping"]["variants"][v1_id] for v in copy_variants)
+
+    # Same package again -> idempotent unchanged.
+    again = client.post(
+        f"/global/studio/news/scenarios/{copy}/package",
+        json={"actor_id": "author", "package": pkg},
+    )
+    assert again.status_code == 200
+    assert again.json()["import_report"]["action"] == "unchanged"
+
+    # A room opened from the imported scenario instantiates only runtime cards;
+    # prewritten variants stay candidates and the old-route events trigger.
+    room = env.create_room(scenario_id=copy, epoch=EPOCH)
+    env.initialize_room(room)
+    imported_ids = env.query(
+        room, "SELECT card_id, variant_id, text FROM news ORDER BY rowid"
+    )
+    assert all(r["variant_id"] is None for r in imported_ids)
+    candidates = room_store.list_room_prewritten_variants(room)
+    assert {c["variant_id"] for c in candidates} == {
+        report["mapping"]["variants"][v1_id],
+        report["mapping"]["variants"][v2.json()["variant_id"]],
+    }
+    assert {c["phase"] for c in candidates} == {"prewritten"}
+    assert mapped_root in [r["card_id"] for r in imported_ids]
+
+    assert set(pending_ids(env, room)) == {mapped_root, mapped_child}
+
+    env.tick(room, datetime(2026, 12, 20, 9, 0, 1, tzinfo=timezone.utc))
+    env.tick(room, datetime(2026, 12, 20, 9, 1, 1, tzinfo=timezone.utc))
+    assert len(env.room_variants_for_text(room, "旧路由根卡")) == 1
+    assert len(env.room_variants_for_text(room, "旧路由子卡")) == 1
+    assert env.room_variants_for_text(room, "旧路由预写") == []
+    # Candidates remain available (text candidates are not runtime versions).
+    assert len(room_store.list_room_prewritten_variants(room)) == 2

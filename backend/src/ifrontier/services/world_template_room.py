@@ -51,7 +51,10 @@ from ifrontier.services.world_template_common import (
     parse_iso_utc,
 )
 from ifrontier.services.world_template_package import normalize_world_package
-
+from ifrontier.services.world_template_room_legacy import (
+    capture_existing_room_snapshot,
+    migrate_legacy_prewritten_variants,
+)
 _log = logging.getLogger(__name__)
 
 _BROADCAST_EVENTS = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
@@ -83,19 +86,6 @@ def _room_available(room_id: str) -> bool:
         return bool(room_exists(room_id))
     except Exception:
         return False
-
-
-def _fallback_package_hash(package: Dict[str, Any]) -> str:
-    semantic = {
-        "metadata": package.get("metadata") or {},
-        "extensions": package.get("extensions") or {},
-        "background_story": package.get("background_story") or "",
-        "worldview": package.get("worldview") or {},
-        "news_store_items": package.get("news_store_items") or [],
-        "cards": package.get("cards") or [],
-    }
-    blob = json.dumps(semantic, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
 
 
 def _normalize_time_base(room_id: str, time_base: Any) -> Dict[str, Any]:
@@ -257,123 +247,6 @@ def _capture_from_package(
         strict_normalize=True,
     )
 
-
-def _capture_from_existing_room(
-    room_id: str, scenario_id: Optional[str], time_base: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Adopt the cards a legacy room is already running as its snapshot."""
-
-    with _room_scope(room_id):
-        conn = _room_conn(room_id)
-        if scenario_id:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM news WHERE scenario_id = ? AND variant_id IS NULL ORDER BY rowid ASC",
-                    (scenario_id,),
-                ).fetchall()
-            ]
-        else:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM news WHERE variant_id IS NULL ORDER BY rowid ASC"
-                ).fetchall()
-            ]
-    now = utc_now_iso()
-    cards: List[Dict[str, Any]] = []
-    for row in rows:
-        scheduled_at = row.get("scheduled_at")
-        schedule: Optional[Dict[str, Any]] = None
-        preview = None
-        if scheduled_at:
-            try:
-                at = parse_iso_utc(scheduled_at).isoformat()
-            except ValueError:
-                at = str(scheduled_at)
-            schedule = {"mode": "absolute", "at": at}
-            preview = at
-        cards.append(
-            {
-                "local_id": row["card_id"],
-                "card_id": row["card_id"],
-                "parent_local_id": row.get("parent_card_id"),
-                "parent_card_id": row.get("parent_card_id"),
-                "kind": row.get("kind") or "RUMOR",
-                "text": row.get("text"),
-                "symbols": json_obj(row.get("symbols_json"), []),
-                "tags": json_obj(row.get("tags_json"), []),
-                "truth_payload": json_obj(row.get("truth_payload_json"), {}),
-                "image_uri": row.get("image_uri"),
-                "image_anchor_id": row.get("image_anchor_id"),
-                "preset_id": row.get("preset_id"),
-                "publisher_id": row.get("publisher_id") or "system",
-                "author_id": row.get("author_id"),
-                "rarity": row.get("rarity") or "COMMON",
-                "faction": row.get("faction"),
-                "activation_prob": float(row.get("activation_prob") if row.get("activation_prob") is not None else 1.0),
-                "schedule": schedule,
-                "scheduled_at": preview,
-                "preview_scheduled_at": preview,
-                "success_criteria": json_obj(row.get("success_criteria_json"), {}),
-                "failure_outcome": json_obj(row.get("failure_outcome_json"), {}),
-                "metadata": {},
-                "extensions": {},
-                "variants": [],
-            }
-        )
-
-    # Store / narrative config: room-level override if present, otherwise a
-    # one-time read of the authoring copy for migration compatibility.
-    store_items: List[Dict[str, Any]] = []
-    background_story = ""
-    worldview: Dict[str, Any] = {}
-    meta = load_room_meta(room_id)
-    if meta is not None and meta.game_settings.news_store_items:
-        store_items = [item.model_dump() for item in meta.game_settings.news_store_items]
-    if scenario_id:
-        try:
-            scenario_meta = world_template_store.get_scenario_meta(scenario_id)
-        except Exception:
-            scenario_meta = None
-        if scenario_meta:
-            background_story = scenario_meta.get("background_story") or ""
-            worldview = scenario_meta.get("worldview") or {}
-            if not store_items:
-                store_items = scenario_meta.get("news_store_items") or []
-
-    package_for_hash = {
-        "background_story": background_story,
-        "worldview": worldview,
-        "news_store_items": store_items,
-        "cards": cards,
-        "metadata": {},
-        "extensions": {},
-    }
-    return {
-        "snapshot_version": 1,
-        "room_id": str(room_id),
-        "scope_id": scenario_id or room_id,
-        "template": {
-            "template_id": scenario_id or f"room:{room_id}",
-            "version": None,
-            "name": (background_story.split("\n")[0].strip()[:60] if background_story else (scenario_id or room_id)),
-            "description": "",
-        },
-        "template_id": scenario_id or f"room:{room_id}",
-        "template_version": None,
-        "source_scenario_id": scenario_id,
-        "package_hash": _fallback_package_hash(package_for_hash),
-        "time_base": dict(time_base),
-        "created_at": now,
-        "updated_at": now,
-        "background_story": background_story,
-        "worldview": worldview,
-        "store_items": store_items,
-        "cards": cards,
-        "metadata": {},
-        "extensions": {},
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -617,74 +490,19 @@ def _apply_snapshot_locked(
             else:
                 preserved_orphan += 1
 
-    # Legacy adoption: the old copy path copied prewritten variants into the
-    # room's ``news`` table.  Rows with no emitted/delivered/broadcast artifact
-    # were never performed, so move them back to the candidate table; otherwise
-    # they would keep blocking list_pending_scenario_cards / has_variant.
+    # Legacy adoption: move never-performed prewritten variants out of news
+    # (see world_template_room_legacy.py).
     migrated_legacy = 0
     if (
         mode == "ensure"
         and previous_snapshot is None
         and (snapshot.get("time_base") or {}).get("source") == "adopted_existing_room"
     ):
-        cards_by_id = {card["card_id"]: card for card in (snapshot.get("cards") or [])}
-        legacy_variants = [
-            dict(r) for r in conn.execute("SELECT * FROM news WHERE variant_id IS NOT NULL ORDER BY rowid ASC").fetchall()
-        ]
-        if legacy_variants:
-            performed: set[str] = set()
-            if table_exists(conn, "events"):
-                event_types = (*_EMITTED_EVENTS, *_DELIVERED_EVENTS, *_BROADCAST_EVENTS)
-                marks = ",".join("?" for _ in event_types)
-                for ev in conn.execute(
-                    f"SELECT payload_json FROM events WHERE event_type IN ({marks})", event_types
-                ).fetchall():
-                    vid = _parse_payload(ev["payload_json"]).get("variant_id")
-                    if vid:
-                        performed.add(str(vid))
-            if table_exists(conn, "news_deliveries"):
-                for row in conn.execute("SELECT DISTINCT variant_id FROM news_deliveries").fetchall():
-                    if row["variant_id"]:
-                        performed.add(str(row["variant_id"]))
-            for row in legacy_variants:
-                vid = row["variant_id"]
-                card = cards_by_id.get(row["card_id"])
-                if vid in performed or card is None:
-                    continue
-                card.setdefault("variants", []).append(
-                    {
-                        "local_id": vid,
-                        "variant_id": vid,
-                        "card_local_id": card["local_id"],
-                        "card_id": card["card_id"],
-                        "parent_variant_local_id": row.get("parent_variant_id"),
-                        "parent_variant_id": row.get("parent_variant_id"),
-                        "phase": "prewritten",
-                        "source": "template",
-                        "kind": row.get("kind"),
-                        "text": row.get("text") or "",
-                        "author_id": row.get("author_id"),
-                        "symbols": json_obj(row.get("symbols_json"), []),
-                        "tags": json_obj(row.get("tags_json"), []),
-                        "truth_payload": json_obj(row.get("truth_payload_json"), {}),
-                        "image_uri": row.get("image_uri"),
-                        "image_anchor_id": row.get("image_anchor_id"),
-                        "preset_id": row.get("preset_id"),
-                        "publisher_id": row.get("publisher_id"),
-                        "rarity": row.get("rarity") or "COMMON",
-                        "faction": row.get("faction"),
-                        "mutation_depth": int(row.get("mutation_depth") or 0),
-                        "influence_cost": float(row.get("influence_cost") or 0.0),
-                        "risk_roll": json_obj(row.get("risk_roll_json"), {}),
-                        "metadata": {},
-                        "extensions": {},
-                    }
-                )
-                conn.execute(
-                    "DELETE FROM news WHERE card_id = ? AND variant_id = ?",
-                    (row["card_id"], vid),
-                )
-                migrated_legacy += 1
+        migrated_legacy = migrate_legacy_prewritten_variants(
+            conn,
+            snapshot,
+            event_types=(*_EMITTED_EVENTS, *_DELIVERED_EVENTS, *_BROADCAST_EVENTS),
+        )
 
     candidates = _insert_candidates(conn, snapshot, now=now, replace=(mode == "reload"))
     return {
@@ -1152,7 +970,7 @@ def initialize_room_world_template(room_id: str) -> Optional[Dict[str, Any]]:
                 "game_started_at": start_raw,
                 "source": "adopted_existing_room",
             }
-            snapshot = _capture_from_existing_room(room_id, scenario_id, adoption_time_base)
+            snapshot = capture_existing_room_snapshot(room_id, scenario_id, adoption_time_base)
             counts = _apply_and_save(
                 room_id, snapshot, mode="ensure", previous_snapshot=None
             )

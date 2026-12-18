@@ -544,10 +544,16 @@ def import_scenario_package(
                 c.execute(
                     """
                     UPDATE world_scenario_templates
-                    SET template_id = ?, template_version = ?, updated_at = ?
+                    SET template_id = ?, template_version = ?, template_json = ?, updated_at = ?
                     WHERE scenario_id = ?
                     """,
-                    (template.get("template_id"), template.get("version"), utc_now_iso(), scenario_id),
+                    (
+                        template.get("template_id"),
+                        template.get("version"),
+                        json_dumps(template),
+                        utc_now_iso(),
+                        scenario_id,
+                    ),
                 )
             return _import_report(
                 action="unchanged",
