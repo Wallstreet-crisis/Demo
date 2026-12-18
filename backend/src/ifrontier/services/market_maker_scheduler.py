@@ -30,6 +30,14 @@ class MarketMakerScheduler:
         self._last_regen_day: Optional[int] = None  # 上次恢复的游戏日编号
         self._last_health_broadcast: Optional[str] = None  # 上次广播的健康等级
         self._bypass_human_gate = bool(bypass_human_gate)
+        # Optional per-tick explanation trace for ordinary quoting.  Guidance
+        # reactions always record an explanation (see MarketMaker.tick_once).
+        self._trace_enabled = str(os.getenv("IF_MARKET_MAKER_TRACE") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
 
         cfg = MarketMakerConfig(
             account_id=str(os.getenv("IF_MARKET_MAKER_ACCOUNT_ID") or "mm:1"),
@@ -86,7 +94,11 @@ class MarketMakerScheduler:
                     from ifrontier.infra.sqlite.news_chain import count_chains_by_status
                     active_chains_count = await asyncio.to_thread(count_chains_by_status, "INCUBATING")
 
-                    matches = await asyncio.to_thread(self._mm.tick_once, active_chains_count=active_chains_count)
+                    matches = await asyncio.to_thread(
+                        self._mm.tick_once,
+                        active_chains_count=active_chains_count,
+                        record_trace=self._trace_enabled,
+                    )
 
                     # 广播成交事件
                     if self._broadcaster and matches:

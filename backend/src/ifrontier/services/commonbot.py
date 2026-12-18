@@ -120,6 +120,8 @@ def run_commonbot_for_earnings(
     mutation_depth: int = 0,
     strategy_signal: Dict[str, Any] | None = None,
     llm_policy: Dict[str, Any] | None = None,
+    judgment_mode: str = "follow",
+    size_multiplier: float = 1.0,
 ) -> Tuple[EventEnvelopeJson, EventEnvelopeJson | None]:
     llm_result = None
     strategy_signal = strategy_signal or {}
@@ -240,6 +242,13 @@ def run_commonbot_for_earnings(
         confidence *= max(0.45, 1.0 - 0.5 * max(0.0, min(1.0, strategy_conflict)))
         w_trend = min(1.0, max(float(w_trend), 0.45 + 0.4 * abs(strategy_bias)))
 
+    # A cheap contrarian personality reads the same visible material (text,
+    # claim, price trend) but bets against the visible crowd direction.  This
+    # is deterministic and never looks at hidden truth, risk rolls or plots.
+    if str(judgment_mode or "follow").strip().lower() == "contrarian" and action in {"BUY", "SELL"}:
+        action = "SELL" if action == "BUY" else "BUY"
+        w_visual, w_text, w_trend = 0.2, 0.5, 0.3
+
     now = datetime.now(timezone.utc)
     decision_payload = AiCommonBotDecisionPayload(
         bot_id=bot_id,
@@ -271,7 +280,8 @@ def run_commonbot_for_earnings(
         # 冲突越高，单笔越谨慎
         conflict_penalty = max(0.35, 1.0 - 0.55 * max(0.0, min(1.0, strategy_conflict)))
 
-        size = base_size * urgency_boost * conf_boost * conflict_penalty
+        size_mult = max(0.05, min(5.0, float(size_multiplier or 1.0)))
+        size = base_size * urgency_boost * conf_boost * conflict_penalty * size_mult
         size *= random.uniform(0.75, 1.25)
 
         intent_payload = TradeIntentSubmittedPayload(

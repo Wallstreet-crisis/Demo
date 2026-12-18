@@ -789,12 +789,8 @@ class NewsTickEngine:
                     kind=card.kind, symbols=card.symbols
                 )
                 try:
-                    variant_id, var_ev = await asyncio.to_thread(
-                        self._news.emit_variant,
-                        card_id=card.card_id,
-                        author_id=card.publisher_id or "system",
-                        text=text,
-                        **self._news_now_kwargs(self._news.emit_variant, now),
+                    variant_id, var_ev = await self._emit_scenario_variant(
+                        card=card, text=text, now=now
                     )
                 except Exception:
                     await asyncio.to_thread(news_db.release_scenario_card, card.card_id)
@@ -827,6 +823,38 @@ class NewsTickEngine:
             cursor = new_cursor
 
         return events
+
+    async def _emit_scenario_variant(
+        self, *, card: Any, text: str, now: datetime
+    ) -> tuple[str, EventEnvelopeJson]:
+        """Emit one runtime scenario version and bind authored guidance atomically.
+
+        The variant row/event and the system-guidance issuance rows share one
+        transaction: either both commit or neither does.  Registration is
+        idempotent for one exact runtime ``variant_id`` and only trusts the
+        room's frozen world-template snapshot, so a retry restart or player
+        rewrite cannot attach or copy privileged reactions.
+        """
+        def _emit_and_bind() -> tuple[str, EventEnvelopeJson]:
+            from ifrontier.infra.sqlite.db import transaction
+            from ifrontier.services.system_guidance import register_issued_guidance
+
+            with transaction():
+                variant_id, var_ev = self._news.emit_variant(
+                    card_id=card.card_id,
+                    author_id=card.publisher_id or "system",
+                    text=text,
+                    **self._news_now_kwargs(self._news.emit_variant, now),
+                )
+                register_issued_guidance(
+                    card=card,
+                    variant_id=variant_id,
+                    issued_at=now,
+                    event_store=self._event_store,
+                )
+                return variant_id, var_ev
+
+        return await asyncio.to_thread(_emit_and_bind)
 
 
     def _create_omen_round(
