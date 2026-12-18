@@ -50,8 +50,10 @@ from ifrontier.services.news_mutation_pricing import (
     PricingPolicy,
     _check_budget,
     _cost_cash,
+    _ledger_cash,
     _expires_at,
     _GENERIC_PARENT_ERROR,
+    _GENERIC_PRICING_STALE,
     _GENERIC_QUOTE_ERROR,
     _GENERIC_STALE_QUOTE,
     _GENERIC_VARIANT_ERROR,
@@ -62,6 +64,8 @@ from ifrontier.services.news_mutation_pricing import (
     _parse_budget,
     _parse_iso,
     _pricing_for,
+    checked_cost_cents,
+    pricing_snapshot,
 )
 from ifrontier.services.news_mutation_views import (
     VersionViewsMixin,
@@ -114,6 +118,17 @@ class _BilledInspectionOutcome(InspectionOutcome):
 class NewsMutationService(VersionViewsMixin):
     def __init__(self, news_service: Optional[NewsService] = None) -> None:
         self._news = news_service or NewsService.__new__(NewsService)
+
+    @staticmethod
+    def _assert_quote_pricing(quote: Dict[str, Any], policy: PricingPolicy) -> None:
+        """Reject a quote whose stored pricing snapshot differs from current.
+
+        The snapshot includes the pricing version, op type, rates, limits and
+        TTL, so any configuration change invalidates in-flight quotes instead
+        of silently re-pricing or charging under a different schedule.
+        """
+        if str(quote.get("pricing_json") or "") != pricing_snapshot(policy):
+            raise NewsMutationError(_GENERIC_PRICING_STALE, status_code=409, code="QUOTE_STALE")
 
     # -- mutation quote -----------------------------------------------------
 
@@ -248,7 +263,9 @@ class NewsMutationService(VersionViewsMixin):
         units_after = units_before + edit_units
         if units_after > policy.max_total_units:
             raise NewsMutationError("cumulative edit limit reached for this file", code="CUMULATIVE_LIMIT")
-        cost_cents = policy.cost_cents(units_before, units_after)
+        priced = checked_cost_cents(policy, units_before, units_after, for_charge=False)
+        cost_cents = int(priced["cost_cents"])
+        chargeable = bool(priced["chargeable"])
         parent_depth = int(parent.get("mutation_depth") or 0)
         quote_id = str(uuid4())
         created = _iso(now_dt)
@@ -271,7 +288,7 @@ class NewsMutationService(VersionViewsMixin):
             "units_before": units_before,
             "units_after": units_after,
             "cost_cents": cost_cents,
-            "pricing_json": json.dumps(policy.public(), ensure_ascii=False, sort_keys=True),
+            "pricing_json": pricing_snapshot(policy),
             "result_digest": None,
             "expires_at": expires,
             "created_at": created,
@@ -294,6 +311,8 @@ class NewsMutationService(VersionViewsMixin):
             "units_after": units_after,
             "cost_cents": cost_cents,
             "cost_cash": _cost_cash(cost_cents),
+            "chargeable": chargeable,
+            "cumulative_after_cents": int(priced["cumulative_after_cents"]),
             "pricing": policy.public(),
             "visible_claim": claim,
             "claim_text": claim_text,
@@ -318,6 +337,7 @@ class NewsMutationService(VersionViewsMixin):
         units_before: int,
         units_after: int,
         cost_cents: int,
+        policy: PricingPolicy,
         now_dt: datetime,
     ) -> Dict[str, Any]:
         quote = mut_db.get_quote(str(quote_id))
@@ -328,6 +348,7 @@ class NewsMutationService(VersionViewsMixin):
         expires = _parse_iso(quote.get("expires_at"))
         if expires is None or now_dt > expires:
             raise NewsMutationError("quote expired; re-quote required", status_code=409, code="QUOTE_EXPIRED")
+        self._assert_quote_pricing(quote, policy)
         if (
             str(quote.get("account_id") or "") != player_key
             or str(quote.get("parent_variant_id") or "") != parent_id
@@ -367,6 +388,7 @@ class NewsMutationService(VersionViewsMixin):
                 quote = mut_db.get_quote(str(quote_id))
                 if quote is None or quote.get("kind") != "mutation" or quote.get("op_type") != MUTATION_OP:
                     raise NewsMutationError(_GENERIC_QUOTE_ERROR, status_code=409, code="QUOTE_INVALID")
+                self._assert_quote_pricing(quote, _pricing_for(MUTATION_OP))
                 if parent_variant_id is None:
                     parent_variant_id = str(quote.get("parent_variant_id") or "")
                 elif str(quote.get("parent_variant_id") or "") != str(parent_variant_id):
@@ -398,7 +420,8 @@ class NewsMutationService(VersionViewsMixin):
             units_after = units_before + edit_units
             if units_after > policy.max_total_units:
                 raise NewsMutationError("cumulative edit limit reached for this file", code="CUMULATIVE_LIMIT")
-            cost_cents = policy.cost_cents(units_before, units_after)
+            priced = checked_cost_cents(policy, units_before, units_after, for_charge=True)
+            cost_cents = int(priced["cost_cents"])
             if quote_id:
                 self._validate_mutation_quote(
                     quote_id=str(quote_id),
@@ -412,6 +435,7 @@ class NewsMutationService(VersionViewsMixin):
                     units_before=units_before,
                     units_after=units_after,
                     cost_cents=cost_cents,
+                    policy=policy,
                     now_dt=now_dt,
                 )
             _check_budget(cost_cents, budget)
@@ -421,7 +445,7 @@ class NewsMutationService(VersionViewsMixin):
                 raise NewsMutationError("quote already used", status_code=409, code="QUOTE_USED")
             if cost_cents > 0:
                 try:
-                    spend_cash(account_id=actor, amount=_cost_cash(cost_cents), event_id=str(uuid4()))
+                    spend_cash(account_id=actor, amount=_ledger_cash(cost_cents), event_id=str(uuid4()))
                 except ValueError as exc:
                     raise NewsMutationError(str(exc), code="INSUFFICIENT_CASH") from exc
             summary = news_patch.diff_summary(parent_text, text)
@@ -443,7 +467,7 @@ class NewsMutationService(VersionViewsMixin):
                 "units_before": units_before,
                 "units_after": units_after,
                 "cost_cents": cost_cents,
-                "pricing_json": json.dumps(pricing_public, ensure_ascii=False, sort_keys=True),
+                "pricing_json": pricing_snapshot(policy),
                 "quote_id": str(quote_id) if quote_id else None,
             }
             new_variant_id, event_json = self._news.mutate_variant(
@@ -467,7 +491,7 @@ class NewsMutationService(VersionViewsMixin):
             units_before=units_before,
             units_after=units_after,
             cost_cents=cost_cents,
-            cost_cash=_cost_cash(cost_cents),
+            cost_cash=_ledger_cash(cost_cents),
             visible_claim=claim,
             claim_text=claim_text,
             quote_id=str(quote_id) if quote_id else None,
@@ -694,9 +718,12 @@ class NewsMutationService(VersionViewsMixin):
             units_to_charge = len(new_positions)
             free = False
         units_after = units_before + units_to_charge
-        if units_after > policy.max_total_units:
-            raise NewsMutationError("cumulative inspection limit reached for this file", code="CUMULATIVE_LIMIT")
-        cost_cents = 0 if (free or existing is not None) else policy.cost_cents(units_before, units_after)
+        chargeable = True
+        cost_cents = 0
+        if units_to_charge > 0 and not free and existing is None:
+            priced = checked_cost_cents(policy, units_before, units_after, for_charge=False)
+            cost_cents = int(priced["cost_cents"])
+            chargeable = bool(priced["chargeable"])
         quote_id = str(uuid4())
         created = _iso(now_dt)
         expires = _expires_at(now_dt, policy.quote_ttl_seconds)
@@ -718,7 +745,7 @@ class NewsMutationService(VersionViewsMixin):
             "units_before": units_before,
             "units_after": units_after,
             "cost_cents": cost_cents,
-            "pricing_json": json.dumps(policy.public(), ensure_ascii=False, sort_keys=True),
+            "pricing_json": pricing_snapshot(policy),
             "result_digest": None,
             "expires_at": expires,
             "created_at": created,
@@ -745,6 +772,7 @@ class NewsMutationService(VersionViewsMixin):
             "units_after": units_after,
             "cost_cents": cost_cents,
             "cost_cash": _cost_cash(cost_cents),
+            "chargeable": bool(chargeable),
             "pricing": policy.public(),
             "max_window_units": _max_window_units(),
             "claim_change": claim_change,
@@ -760,6 +788,7 @@ class NewsMutationService(VersionViewsMixin):
         units_before: int,
         units_after: int,
         cost_cents: int,
+        policy: PricingPolicy,
         now_dt: datetime,
     ) -> None:
         quote = mut_db.get_quote(str(quote_id))
@@ -770,6 +799,7 @@ class NewsMutationService(VersionViewsMixin):
         expires = _parse_iso(quote.get("expires_at"))
         if expires is None or now_dt > expires:
             raise NewsMutationError("quote expired; re-quote required", status_code=409, code="QUOTE_EXPIRED")
+        self._assert_quote_pricing(quote, policy)
         row = ctx["row"]
         if (
             str(quote.get("account_id") or "") != player_key
@@ -829,9 +859,18 @@ class NewsMutationService(VersionViewsMixin):
             units_to_charge = 0 if (free or existing is not None) else len(new_positions)
             units_before = mut_db.get_progress(player_key, source_id, INSPECTION_OP)
             units_after = units_before + units_to_charge
-            if units_after > policy.max_total_units:
-                raise NewsMutationError("cumulative inspection limit reached for this file", code="CUMULATIVE_LIMIT")
-            cost_cents = 0 if (free or existing is not None) else policy.cost_cents(units_before, units_after)
+            if quote_id:
+                early_quote = mut_db.get_quote(str(quote_id))
+                if (
+                    early_quote is not None
+                    and early_quote.get("kind") == "inspection"
+                    and early_quote.get("op_type") == INSPECTION_OP
+                ):
+                    self._assert_quote_pricing(early_quote, policy)
+            cost_cents = 0
+            if units_to_charge > 0 and not free and existing is None:
+                priced = checked_cost_cents(policy, units_before, units_after, for_charge=True)
+                cost_cents = int(priced["cost_cents"])
             if quote_id:
                 self._validate_inspection_quote(
                     quote_id=str(quote_id),
@@ -841,6 +880,7 @@ class NewsMutationService(VersionViewsMixin):
                     units_before=units_before,
                     units_after=units_after,
                     cost_cents=cost_cents,
+                    policy=policy,
                     now_dt=now_dt,
                 )
             _check_budget(cost_cents, budget)
@@ -850,7 +890,7 @@ class NewsMutationService(VersionViewsMixin):
                 raise NewsMutationError("quote already used", status_code=409, code="QUOTE_USED")
             if cost_cents > 0:
                 try:
-                    spend_cash(account_id=actor, amount=_cost_cash(cost_cents), event_id=str(uuid4()))
+                    spend_cash(account_id=actor, amount=_ledger_cash(cost_cents), event_id=str(uuid4()))
                 except ValueError as exc:
                     raise NewsMutationError(str(exc), code="INSUFFICIENT_CASH") from exc
             inspection_id: Optional[str] = None
@@ -918,7 +958,7 @@ class NewsMutationService(VersionViewsMixin):
             units_before=units_before,
             units_after=units_after,
             cost_cents=cost_cents,
-            cost_cash=_cost_cash(cost_cents),
+            cost_cash=_ledger_cash(cost_cents) if cost_cents > 0 else 0.0,
             quote_id=str(quote_id) if quote_id else None,
             inspection_id=inspection_id,
             pricing=policy.public(),

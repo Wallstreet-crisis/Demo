@@ -18,7 +18,12 @@ from ifrontier.infra.sqlite.ledger import create_account
 client = TestClient(app)
 
 
-def test_news_card_variant_mutate_propagate_and_inbox() -> None:
+def test_news_card_variant_mutate_propagate_and_inbox(monkeypatch) -> None:
+    # Historical flow: pin the old mutation schedule explicitly so this test
+    # keeps its p=1,r=2 one-unit=1.0 expectation; new-default behavior is
+    # covered by test_news_pricing_safety.py.
+    monkeypatch.setenv("IF_NEWS_MUTATION_FIRST_CHAR_CASH", "1.0")
+    monkeypatch.setenv("IF_NEWS_MUTATION_GROWTH_RATIO", "2.0")
     # Use unique ids to avoid cross-test pollution in the shared SQLite database
     u_author = f"user:author:{uuid4()}"
     u_follower = f"user:follower:{uuid4()}"

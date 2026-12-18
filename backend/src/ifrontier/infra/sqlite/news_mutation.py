@@ -19,6 +19,24 @@ from ifrontier.infra.sqlite.db import get_connection
 OP_MUTATE = "MUTATE"
 OP_INSPECT = "INSPECT"
 
+# SQLite stores INTEGER as signed 64-bit; integer-cent amounts and unit
+# counters must stay inside this range.  Services reject out-of-range pricing
+# before calling these writers; the defensive checks here guarantee a stray
+# caller gets a clear ValueError instead of a raw OverflowError at bind time.
+SQLITE_INT_MIN = -(1 << 63)
+SQLITE_INT_MAX = (1 << 63) - 1
+
+
+def _sqlite_int(value: Any, *, name: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if number < SQLITE_INT_MIN or number > SQLITE_INT_MAX:
+        raise ValueError(f"{name} out of SQLite INTEGER range")
+    return number
+
+
 _TABLES: Tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS news_mutation_progress (
@@ -177,6 +195,7 @@ def get_progress(account_id: str, source_id: str, op_type: str) -> int:
 def set_progress(account_id: str, source_id: str, op_type: str, units: int) -> None:
     conn = ensure_schema()
     now = _now()
+    units_value = _sqlite_int(units, name="units")
     with conn:
         conn.execute(
             """
@@ -186,7 +205,7 @@ def set_progress(account_id: str, source_id: str, op_type: str, units: int) -> N
                 units = excluded.units,
                 updated_at = excluded.updated_at
             """,
-            (account_id, source_id, op_type, int(units), now),
+            (account_id, source_id, op_type, units_value, now),
         )
 
 
@@ -264,6 +283,11 @@ def save_version_meta(
     created_at: str,
 ) -> None:
     conn = ensure_schema()
+    depth_value = _sqlite_int(depth, name="depth")
+    edit_units_value = _sqlite_int(edit_units, name="edit_units")
+    units_before_value = _sqlite_int(units_before, name="units_before")
+    units_after_value = _sqlite_int(units_after, name="units_after")
+    cost_cents_value = _sqlite_int(cost_cents, name="cost_cents")
     with conn:
         conn.execute(
             """
@@ -278,13 +302,13 @@ def save_version_meta(
                 source_id,
                 parent_variant_id,
                 editor_id,
-                int(depth),
-                int(edit_units),
+                depth_value,
+                edit_units_value,
                 diff_digest,
                 diff_json,
-                int(units_before),
-                int(units_after),
-                int(cost_cents),
+                units_before_value,
+                units_after_value,
+                cost_cents_value,
                 pricing_json,
                 quote_id,
                 created_at,
@@ -321,6 +345,10 @@ def list_version_meta_by_source(source_id: str) -> List[Dict[str, Any]]:
 
 def save_quote(quote: Dict[str, Any]) -> None:
     conn = ensure_schema()
+    edit_units_value = _sqlite_int(quote["edit_units"], name="edit_units")
+    units_before_value = _sqlite_int(quote["units_before"], name="units_before")
+    units_after_value = _sqlite_int(quote["units_after"], name="units_after")
+    cost_cents_value = _sqlite_int(quote["cost_cents"], name="cost_cents")
     with conn:
         conn.execute(
             """
@@ -345,10 +373,10 @@ def save_quote(quote: Dict[str, Any]) -> None:
                 quote.get("new_text_digest"),
                 quote.get("parent_text_digest"),
                 quote.get("claim_digest"),
-                int(quote["edit_units"]),
-                int(quote["units_before"]),
-                int(quote["units_after"]),
-                int(quote["cost_cents"]),
+                edit_units_value,
+                units_before_value,
+                units_after_value,
+                cost_cents_value,
                 quote["pricing_json"],
                 quote.get("result_digest"),
                 quote["expires_at"],
@@ -419,6 +447,11 @@ def save_inspection(
     created_at: str,
 ) -> None:
     conn = ensure_schema()
+    layer_value = _sqlite_int(layer, name="layer")
+    start_value = _sqlite_int(window_start, name="window_start")
+    length_value = _sqlite_int(window_length, name="window_length")
+    units_value = _sqlite_int(units_charged, name="units_charged")
+    cost_value = _sqlite_int(cost_cents, name="cost_cents")
     with conn:
         conn.execute(
             """
@@ -433,11 +466,11 @@ def save_inspection(
                 account_id,
                 source_id,
                 variant_id,
-                int(layer),
-                int(window_start),
-                int(window_length),
-                int(units_charged),
-                int(cost_cents),
+                layer_value,
+                start_value,
+                length_value,
+                units_value,
+                cost_value,
                 quote_id,
                 result_digest,
                 result_json,

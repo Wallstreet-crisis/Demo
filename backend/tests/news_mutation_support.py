@@ -49,6 +49,11 @@ _PRICING_ENV_KEYS = (
 DEFAULT_PRICING = {
     "IF_NEWS_MUTATION_FIRST_CHAR_CASH": "1.0",
     "IF_NEWS_MUTATION_GROWTH_RATIO": "2.0",
+    # Historical tests keep the old 1.0/2.0 inspection schedule explicitly
+    # (it used to fall back to mutation rates); new-default tests unset all
+    # pricing env to exercise the code defaults 0.10/1.10 and 0.05/1.08.
+    "IF_NEWS_INSPECTION_FIRST_CHAR_CASH": "1.0",
+    "IF_NEWS_INSPECTION_GROWTH_RATIO": "2.0",
     "IF_NEWS_MUTATION_QUOTE_TTL_SECONDS": "120",
     "IF_NEWS_PATCH_MAX_WINDOW_UNITS": "32",
 }
@@ -172,6 +177,12 @@ def set_pricing(monkeypatch, **values: Any) -> None:
             monkeypatch.delenv(env_key, raising=False)
         else:
             monkeypatch.setenv(env_key, str(value))
+
+
+def use_code_default_pricing(monkeypatch) -> None:
+    """Clear all pricing env overrides so the actual code defaults apply."""
+    for key in _PRICING_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
 
 
 def create_root_news(
