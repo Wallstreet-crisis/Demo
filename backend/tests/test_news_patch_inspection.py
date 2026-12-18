@@ -420,7 +420,7 @@ def test_revert_chain_reveals_each_layer_only_at_its_own_price(mutation_env):
     child1 = ms.commit_mutation(parent_variant_id=root_id, editor_id="user:alice", new_text=CHILD1_TEXT)
     deliver(svc, child1.new_variant_id, "user:bob")
     child2 = ms.commit_mutation(parent_variant_id=child1.new_variant_id, editor_id="user:bob", new_text=CHILD2_TEXT)
-    deliver(svc, child2.new_variant_id, "user:alice")
+    deliver(svc, child2.new_variant_id, "user:alice", sender="user:bob")
     child3 = ms.commit_mutation(parent_variant_id=child2.new_variant_id, editor_id="user:alice", new_text=CHILD3_TEXT)
     # Carol only holds the final reverted copy; 3 hidden layers.
     deliver(svc, child3.new_variant_id, "user:carol")

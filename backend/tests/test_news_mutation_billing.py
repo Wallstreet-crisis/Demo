@@ -238,7 +238,7 @@ def test_three_people_relay_bills_per_player_and_keeps_every_layer(mutation_env)
 
     # 甲 receives 乙's copy and reverts the first edit (已经 -> 尚未), keeping
     # 乙's change: 甲's cumulative goes 2 -> 4, so the third edit costs 12.
-    deliver(svc, o2.new_variant_id, "user:alice")
+    deliver(svc, o2.new_variant_id, "user:alice", sender="user:bob")
     q3 = ms.quote_mutation(parent_variant_id=o2.new_variant_id, editor_id="user:alice", new_text=CHILD3_TEXT)
     o3 = ms.commit_mutation(editor_id="user:alice", new_text=CHILD3_TEXT, quote_id=q3["quote_id"])
     assert (q3["edit_units"], o3.cost_cents, o3.units_before, o3.units_after) == (2, 1200, 2, 4)
