@@ -152,6 +152,7 @@ __all__ = [
     "STATUS_NOT_ACCESSIBLE",
     "ATTESTATION_STATUSES",
     "AttestationReferenceError",
+    "AttestationDependencyPending",
     "attestation_ref_of_operand",
     "declared_bindings",
     "validate_condition_usage",
@@ -159,6 +160,7 @@ __all__ = [
     "ContractAttestationSpec",
     "AttestationEvaluationContext",
     "attestation_status_for_result",
+    "attestation_cycle_deferred",
     "evaluate_ref",
 ]
 
@@ -194,6 +196,46 @@ _UNRESOLVED_STATUSES = frozenset(
 
 class AttestationReferenceError(ValueError):
     """Raised when restricted attestation usage in contract terms is invalid."""
+
+
+class AttestationDependencyPending(RuntimeError):
+    """Internal control-flow signal: a bound certification result is pending.
+
+    Raised by :func:`evaluate_ref` *before* resolving when the bound case's
+    result for this cycle is unknown because of a system computation failure
+    (persisted FAILED/PENDING decision, local tick/review exception or a
+    whole-cycle failure marker).  It is deliberately not a
+    :class:`ValueError` (invalid terms keep failing closed) and does not add a
+    status to :data:`ATTESTATION_STATUSES`; ``run_rules`` catches it per rule
+    and defers that rule without payment, rule-state increment or default.
+    """
+
+    def __init__(
+        self,
+        ref: str,
+        *,
+        failure_kind: str = "computation",
+        reason: str = "attestation_computation_pending",
+    ) -> None:
+        self.ref = str(ref)
+        self.failure_kind = str(failure_kind or "computation")
+        self.reason = str(reason or "attestation_computation_pending")
+        super().__init__(
+            f"attestation dependency pending for {self.ref}: {self.failure_kind}"
+        )
+
+    def safe_evidence(self) -> dict[str, str]:
+        """Audit-safe description: digest ref + failure category only."""
+
+        return {"ref": self.ref, "reason": self.failure_kind}
+
+
+def attestation_cycle_deferred() -> bool:
+    """Whether a whole-tick/cycle failure marker is active (read-only)."""
+
+    from ifrontier.services import attestation_reference as reference
+
+    return reference.attestation_cycle_failed()
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +676,12 @@ def evaluate_ref(ref: str, context: AttestationEvaluationContext) -> str:
     unbound, over budget, or when resolution returns a binding whose digest
     does not match the declared one.  Any reference-layer exception propagates
     so the caller's rule transaction rolls back without side effects.
+
+    Raises :class:`AttestationDependencyPending` (internal, caught per rule by
+    the contract runner) before resolution when the bound cases' result for
+    this cycle is unknown because of a system computation failure.  Ordinary
+    certification results (including NOT_FOUND / NO_REPORT / DEFAULT_PASS /
+    NOT_YET_ISSUED) and fixed historical versions resolve normally.
     """
 
     if not isinstance(context, AttestationEvaluationContext):
@@ -661,6 +709,18 @@ def evaluate_ref(ref: str, context: AttestationEvaluationContext) -> str:
 
     # Lazy import keeps legacy contracts entirely free of attestation imports.
     from ifrontier.services import attestation_reference as reference
+
+    dependency = reference.binding_dependency_deferred(
+        binding,
+        as_of=context.as_of,
+        contract_id=context.contract_id,
+    )
+    if dependency.get("deferred"):
+        raise AttestationDependencyPending(
+            ref,
+            failure_kind=str(dependency.get("failure_kind") or "computation"),
+            reason=str(dependency.get("reason") or "attestation_computation_pending"),
+        )
 
     result = reference.resolve_binding(
         binding,

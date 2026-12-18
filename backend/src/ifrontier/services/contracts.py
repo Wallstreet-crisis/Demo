@@ -1190,9 +1190,28 @@ class ContractService:
 
         self._refresh_settlement_for_accounts(affected_accounts)
 
-    def run_rules(self, *, contract_id: str, actor_id: str) -> None:
+    def run_rules(self, *, contract_id: str, actor_id: str) -> Dict[str, Any]:
+        """Run due rules for one contract as a single atomic transaction.
+
+        Returns a small execution summary (``executed_rules``,
+        ``evaluated_rules``, ``deferred_rules``) for scheduler/audit callers;
+        economic effects remain exactly those of the transaction (payments,
+        rule state, events, contract status).  A rule whose attestation
+        dependency is temporarily unavailable because of a system computation
+        failure is *deferred*: no transfer, no ``runs`` increment, no default
+        or settlement; the remaining rules continue.  Callers that ignore the
+        return value keep their previous behaviour.
+        """
+
         now = economic_now()
         affected_accounts: List[str] = [actor_id]
+        summary: Dict[str, Any] = {
+            "contract_id": contract_id,
+            "deferred": False,
+            "deferred_rules": [],
+            "evaluated_rules": [],
+            "executed_rules": [],
+        }
 
         # 一次 run_rules 是一个事务：读取合同状态、规则状态、划拨、事件、
         # 计数、违约与合同终态在同一事务内提交或一起回滚。先拿写锁再读取，
@@ -1207,7 +1226,7 @@ class ContractService:
 
             status = contract.status
             if status == ContractStatus.SETTLED.value:
-                return
+                return summary
             if status == ContractStatus.DEFAULTED.value:
                 raise ValueError("contract defaulted")
             if status != ContractStatus.ACTIVE.value:
@@ -1232,6 +1251,9 @@ class ContractService:
             attestation_spec = self._validate_attestation_terms(
                 terms, contract_id=contract_id
             )
+            attestation_refs = None
+            if attestation_spec.has_attestation:
+                from ifrontier.services import attestation_contract_refs as attestation_refs
 
             rules_raw = terms.get("rules")
             if rules_raw is None:
@@ -1242,7 +1264,7 @@ class ContractService:
             has_exec_rules = any(isinstance(x, dict) for x in rules_raw)
             if not has_exec_rules:
                 sqlite_set_contract_has_rules(contract_id, False)
-                return
+                return summary
 
             terms_evidence_fields = self._terms_evidence_fields(terms)
             rule_state_json = contract.rule_state_json
@@ -1256,6 +1278,24 @@ class ContractService:
             state_changed = False
             defaulted = False
             scheduled_actor = self._is_system_actor(actor_id)
+            # One read-only check per contract: during a whole-cycle
+            # certification failure the impact scope is unknown, so rules of a
+            # contract that declares/references attestation are deferred
+            # conservatively (contracts without any attestation reference run
+            # normally).  Local per-case failures are checked precisely per
+            # binding inside ``evaluate_ref``.
+            cycle_deferred = bool(
+                attestation_refs is not None
+                and attestation_refs.attestation_cycle_deferred()
+            )
+            # Empty tuple when the contract has no attestation surface: legacy
+            # contracts never import the module and their exceptions are not
+            # intercepted here (only ``AttestationDependencyPending`` defers).
+            pending_exc_type: Any = (
+                attestation_refs.AttestationDependencyPending
+                if attestation_refs is not None
+                else ()
+            )
             for rule in rules_raw:
 
                 if not isinstance(rule, dict):
@@ -1318,13 +1358,65 @@ class ContractService:
                     if attestation_spec.has_attestation
                     else None
                 )
-                cond_ok = bool(
-                    eval_condition(
-                        condition_norm, trace=cond_trace, attestation=attestation_ctx
+                if cycle_deferred:
+                    # Whole-cycle certification failure: defer without
+                    # evaluating any condition, transfer, runs increment or
+                    # default/settlement.  Only contracts with attestation
+                    # bindings/references reach this branch.
+                    deferred_entry = {
+                        "rule_id": rule_id,
+                        "refs": list(attestation_spec.refs),
+                        "reason": "attestation_cycle_failed",
+                    }
+                    summary["deferred"] = True
+                    summary["deferred_rules"].append(deferred_entry)
+                    if not scheduled_actor:
+                        self._emit_deferred_rule_event(
+                            contract_id=contract_id,
+                            rule_id=rule_id,
+                            actor_id=actor_id,
+                            now=now,
+                            defer_reason="attestation_cycle_failed",
+                            pending_refs=[
+                                {"ref": ref, "reason": "attestation_cycle_failed"}
+                                for ref in attestation_spec.refs
+                            ],
+                            terms_evidence_fields=terms_evidence_fields,
+                            runs_unchanged=int(st.get("runs") or 0),
+                        )
+                    continue
+                try:
+                    cond_ok = bool(
+                        eval_condition(
+                            condition_norm, trace=cond_trace, attestation=attestation_ctx
+                        )
                     )
-                )
+                except pending_exc_type as pending:
+                    # Local system failure affecting this rule's binding: the
+                    # condition result is unknown, so defer this rule only.
+                    # No transfer, runs increment, default or settlement.
+                    deferred_entry = {
+                        "rule_id": rule_id,
+                        "refs": [pending.ref],
+                        "reason": pending.failure_kind,
+                    }
+                    summary["deferred"] = True
+                    summary["deferred_rules"].append(deferred_entry)
+                    if not scheduled_actor:
+                        self._emit_deferred_rule_event(
+                            contract_id=contract_id,
+                            rule_id=rule_id,
+                            actor_id=actor_id,
+                            now=now,
+                            defer_reason="attestation_computation_pending",
+                            pending_refs=[pending.safe_evidence()],
+                            terms_evidence_fields=terms_evidence_fields,
+                            runs_unchanged=int(st.get("runs") or 0),
+                        )
+                    continue
                 condition_evidence: Dict[str, Any] = {"result": bool(cond_ok), **cond_trace}
                 if not cond_ok:
+                    summary["evaluated_rules"].append(rule_id)
                     if not scheduled_actor:
                         runs_unchanged = int(st.get("runs") or 0)
                         payload = ContractRuleExecutedPayload(
@@ -1394,6 +1486,8 @@ class ContractService:
                     if rule_defaulted
                     else self._all_rules_exhausted(rules_raw, rule_state)
                 )
+                summary["evaluated_rules"].append(rule_id)
+                summary["executed_rules"].append(rule_id)
                 payload = ContractRuleExecutedPayload(
                     contract_id=contract_id,
                     rule_id=rule_id,
@@ -1449,6 +1543,57 @@ class ContractService:
         # 只在事务成功提交后刷新账户估值与状态；若处于外层事务中，
         # 回滚时这些同一连接上的写入也会一起回滚，且此处不发送任何通知。
         self._refresh_settlement_for_accounts(affected_accounts)
+        return summary
+
+    def _emit_deferred_rule_event(
+        self,
+        *,
+        contract_id: str,
+        rule_id: str,
+        actor_id: str,
+        now: Any,
+        defer_reason: str,
+        pending_refs: List[Dict[str, Any]],
+        terms_evidence_fields: Dict[str, Any],
+        runs_unchanged: int,
+    ) -> None:
+        """Manual-trigger receipt for a rule deferred on certification state.
+
+        Mirrors the existing manual "schedule blocked"/"condition false"
+        receipts (same event type/payload shape) so a player who manually
+        triggers the rule sees why nothing was paid, without leaking case ids,
+        claim ids, material ids or working-paper content.  Never written by the
+        system scheduler (which would spam one event per tick).
+        """
+
+        payload = ContractRuleExecutedPayload(
+            contract_id=contract_id,
+            rule_id=rule_id,
+            evaluated=False,
+            executed=False,
+            reason="attestation pending",
+            settlement_event_id=None,
+            executed_at=now,
+            condition_evidence={
+                "deferred": True,
+                "defer_reason": defer_reason,
+                "pending_refs": list(pending_refs),
+                "reads": [],
+                "comparisons": [],
+            },
+            **terms_evidence_fields,
+            runs_before=runs_unchanged,
+            runs_after=runs_unchanged,
+            completes_contract=None,
+        )
+        env = EventEnvelope[ContractRuleExecutedPayload](
+            event_type=EventType.CONTRACT_RULE_EXECUTED,
+            occurred_at=now,
+            correlation_id=uuid4(),
+            actor=EventActor(user_id=actor_id),
+            payload=payload,
+        )
+        self._event_store.append(EventEnvelopeJson.from_envelope(env))
 
     def get_contract(self, *, contract_id: str) -> Dict[str, Any]:
         """获取单个合约的详细信息"""
