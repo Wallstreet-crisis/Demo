@@ -12,15 +12,13 @@ from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite import news_mutation as mut_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.services import news_patch
+from ifrontier.services.news_access import can_read_variant as _shared_can_read_variant
 from ifrontier.services.news_evidence_primitives import identity_variants, normalize_identity
 from ifrontier.services.news_mutation_claims import (
     ClaimValidationError,
     normalize_visible_claim,
 )
 from ifrontier.services.news_mutation_pricing import NewsMutationError
-
-
-_BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
 
 
 # ---------------------------------------------------------------------------
@@ -85,32 +83,6 @@ def _is_root(row: Dict[str, Any]) -> bool:
     return not str(row.get("parent_variant_id") or "").strip()
 
 
-def _delivered_to(variant_id: str, actor: Any) -> bool:
-    ids = sorted(identity_variants(actor))
-    if not ids:
-        return False
-    marks = ",".join("?" for _ in ids)
-    conn = get_connection()
-    row = conn.execute(
-        f"SELECT 1 FROM news_deliveries WHERE variant_id = ? AND to_player_id IN ({marks}) LIMIT 1",
-        (str(variant_id), *ids),
-    ).fetchone()
-    return row is not None
-
-
-def _has_public_broadcast(variant_id: str) -> bool:
-    conn = get_connection()
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM events WHERE event_type IN (?, ?) "
-            "AND json_extract(payload_json, '$.variant_id') = ? LIMIT 1",
-            (*_BROADCAST_EVENT_TYPES, str(variant_id)),
-        ).fetchone()
-    except Exception:
-        return False
-    return row is not None
-
-
 def _owns_card(card_id: str, actor: Any) -> bool:
     ids = sorted(identity_variants(actor))
     if not ids:
@@ -127,31 +99,12 @@ def _owns_card(card_id: str, actor: Any) -> bool:
 def can_read_variant(actor: Any, row: Optional[Dict[str, Any]]) -> bool:
     """Whether ``actor`` may lawfully read this specific version.
 
-    Read bases: the version's author/editor, a delivery of that version to the
-    actor, a public broadcast of that version, and - only for the root version
-    - current card ownership or being the card publisher.  Holding the original
-    card does **not** open the whole derived version chain.
+    Delegates to :func:`ifrontier.services.news_access.can_read_variant` so
+    mutation, views, patch inspection and the evidence resolver share one
+    rule.  Holding the original card does **not** open the whole derived
+    version chain.
     """
-    if not row or not row.get("variant_id"):
-        return False
-    if normalize_identity(actor) == "system":
-        # Trusted system caller (GM/studio/tests); not a player route identity.
-        return True
-    if identities_match_identity(actor, row.get("author_id")):
-        return True
-    variant_id = str(row.get("variant_id"))
-    card_id = str(row.get("card_id") or "")
-    if _delivered_to(variant_id, actor):
-        return True
-    if _has_public_broadcast(variant_id):
-        return True
-    if _is_root(row):
-        if card_id and _owns_card(card_id, actor):
-            return True
-        card = _card_row(card_id) if card_id else None
-        if card is not None and identities_match_identity(actor, card.get("publisher_id")):
-            return True
-    return False
+    return _shared_can_read_variant(actor, row)
 
 
 def identities_match_identity(actor: Any, other: Any) -> bool:
@@ -373,5 +326,3 @@ class InspectionOutcome:
             "inspection_id": self.inspection_id,
             "pricing": self.pricing,
         }
-
-

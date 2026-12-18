@@ -524,6 +524,22 @@ def publish_fact(
                     text=text,
                     correlation_id=corr,
                     now=now_dt,
+                    issuance={
+                        "issuer_kind": "WORLD_FACT",
+                        "source_type": "world_fact_publication",
+                        "source_ref": public_id,
+                        "issued_at": now_dt.isoformat(),
+                        "scope": {
+                            "relation": rel,
+                            "symbols": list(symbol_list),
+                            "fact_version": int(target.get("version") or 0),
+                            "publication_kind": kind_s,
+                        },
+                        "attributes": {
+                            "public_fact_id": public_id,
+                            "relation": rel,
+                        },
+                    },
                 )
                 marker_payload = {
                     **payload,

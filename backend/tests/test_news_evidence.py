@@ -663,11 +663,15 @@ def test_structured_search_for_holdings_and_evidence_packs(env):
     assert holdings["ok"] is True
     by_version = {h["version_id"]: h for h in holdings["holdings"]}
     assert {a1, a2, b1}.issubset(by_version)
-    assert "OWNERSHIP" in by_version[a1]["basis"] and "OWNERSHIP" in by_version[a2]["basis"]
+    # Ownership opens the root version only; the author's own retelling is
+    # readable through authorship, not through card ownership.
+    assert "OWNERSHIP" in by_version[a1]["basis"]
+    assert "AUTHOR" in by_version[a2]["basis"]
+    assert "OWNERSHIP" not in by_version[a2]["basis"]
     assert by_version[a1]["source_group"] == by_version[a2]["source_group"] == f"news:{card_a}"
     assert by_version[b1]["basis"] == ["INBOX"] and by_version[b1]["source_group"] == f"news:{card_b}"
     owned_only = svc.search_holdings("user:b", basis="OWNERSHIP")
-    assert {h["version_id"] for h in owned_only["holdings"]} == {a1, a2}
+    assert {h["version_id"] for h in owned_only["holdings"]} == {a1}
     inbox_only = svc.search_holdings("user:b", basis="INBOX")
     assert {h["version_id"] for h in inbox_only["holdings"]} == {b1}
     assert svc.search_holdings("user:b", source_group=f"news:{card_b}")["count"] == 1

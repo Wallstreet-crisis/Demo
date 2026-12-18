@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
@@ -19,8 +20,18 @@ from ifrontier.domain.events.payloads import (
 from ifrontier.domain.events.types import EventType
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite import news as news_db
+from ifrontier.infra.sqlite import news_issuance as issuance_db
 from ifrontier.infra.sqlite import news_mutation as mutation_db
-from ifrontier.services.news_mutation_claims import normalize_visible_claim
+from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.infra.sqlite.schema_guard import SchemaNotInitializedError
+from ifrontier.services.news_access import (
+    can_publicly_disclose_variant,
+    can_read_variant,
+    is_formal_source_tag,
+    is_trusted_system_actor,
+)
+from ifrontier.services.news_evidence_primitives import identities_match
+from ifrontier.services.news_mutation_claims import claim_panel_text, normalize_visible_claim
 from ifrontier.services.news_patch import diff_summary
 from ifrontier.services.game_time import economic_now, parse_time_utc
 
@@ -53,6 +64,30 @@ def _event_json_from_stored_row(row: Dict[str, Any]) -> EventEnvelopeJson:
         actor=actor if isinstance(actor, dict) else None,
         payload=payload if isinstance(payload, dict) else {},
     )
+
+
+def _card_has_formal_source(card: Any) -> bool:
+    """Whether a trusted system root on this card is a formal disclosure."""
+    kind = str(getattr(card, "kind", "") or "").upper()
+    if kind == "DISCLOSURE":
+        return True
+    tags = [str(tag or "") for tag in (getattr(card, "tags", []) or [])]
+    for tag in tags:
+        if is_formal_source_tag(tag):
+            return True
+    return False
+
+
+def _card_has_market_instances(card_id: str) -> bool:
+    """True when the card is a black-market holding (single-owner inventory)."""
+    try:
+        row = get_connection().execute(
+            "SELECT 1 FROM news_inventory_instances WHERE card_id = ? LIMIT 1",
+            (str(card_id),),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
 
 
 class NewsService:
@@ -389,6 +424,7 @@ class NewsService:
         correlation_id: UUID | None = None,
         now: datetime | str | None = None,
         visible_claim: Dict[str, Any] | None = None,
+        issuance: Dict[str, Any] | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
         now = _resolve_now(now)
         variant_id = str(uuid4())
@@ -429,6 +465,58 @@ class NewsService:
                 normalized_claim["claim_text"],
                 normalized_claim["claim_digest"],
             )
+
+        # Formal issuance credential: bound to this exact version.  Explicit
+        # trusted publishers (company/world disclosures) pass their source
+        # metadata; a trusted system root on a formal-disclosure card gets a
+        # generic system issuance.  Player derivatives/copies never reach this
+        # branch (parent link or non-trusted author), so they cannot inherit a
+        # formal seal by copying text, tags or card kind.
+        issuance_meta = dict(issuance) if isinstance(issuance, dict) else None
+        explicit_issuance = issuance_meta is not None
+        if explicit_issuance and not is_trusted_system_actor(author_id):
+            raise ValueError("formal issuance requires a trusted issuer")
+        if issuance_meta is None and parent_variant_id is None and is_trusted_system_actor(author_id):
+            if _card_has_formal_source(card):
+                tags = [str(tag or "") for tag in (getattr(card, "tags", []) or [])]
+                formal_tags = sorted(
+                    tag
+                    for tag in tags
+                    if is_formal_source_tag(tag)
+                )
+                issuance_meta = {
+                    "issuer_kind": "SYSTEM",
+                    "source_type": "system_disclosure",
+                    "source_ref": str(card_id),
+                    "scope": {
+                        "card_kind": str(getattr(card, "kind", "") or "").upper(),
+                        "formal_tags": formal_tags,
+                    },
+                }
+        if issuance_meta is not None:
+            try:
+                issuance_db.record_issuance(
+                    variant_id=variant_id,
+                    card_id=str(card_id),
+                    issuer_id=str(author_id),
+                    issuer_kind=str(issuance_meta.get("issuer_kind") or "SYSTEM"),
+                    source_type=str(issuance_meta.get("source_type") or "system_disclosure"),
+                    source_ref=issuance_meta.get("source_ref"),
+                    scope=issuance_meta.get("scope") if isinstance(issuance_meta.get("scope"), dict) else {},
+                    issued_at=str(issuance_meta.get("issued_at") or now.isoformat()),
+                    content_digest=issuance_meta.get("content_digest"),
+                    supersedes_variant_id=issuance_meta.get("supersedes_variant_id"),
+                    corrects_variant_id=issuance_meta.get("corrects_variant_id"),
+                    attributes=issuance_meta.get("attributes")
+                    if isinstance(issuance_meta.get("attributes"), dict)
+                    else {},
+                )
+            except SchemaNotInitializedError:
+                # Legacy rooms/tests that never ran init_schema: no formal
+                # credential is issued rather than failing the emit.  Explicit
+                # publishers still fail loudly.
+                if explicit_issuance:
+                    raise
 
         payload = NewsVariantEmittedPayload(
             card_id=card_id,
@@ -716,6 +804,15 @@ class NewsService:
                     delivered_count = 0
                 return delivered_count, event_json, True
 
+        variant = news_db.get_variant(variant_id)
+        if variant is None or not variant.get("card_id"):
+            raise ValueError("variant not found")
+        if not can_publicly_disclose_variant(actor_id, variant):
+            # Read access alone is not public-disclosure authority: a private
+            # recipient may forward privately, but must not publish someone
+            # else's private version to the global feed.
+            raise ValueError("variant not accessible for public disclosure")
+
         broadcast_id = str(uuid4())
         corr = correlation_id or uuid4()
         users = news_db.list_all_users(limit=int(limit_users))
@@ -779,6 +876,7 @@ class NewsService:
             claim_row = mutation_db.get_claim(str(item.get("variant_id") or ""))
             item["visible_claim"] = claim_row.get("claim") if claim_row else None
             item["claim_text"] = claim_row.get("claim_text") if claim_row else ""
+            item["claim_panel"] = claim_panel_text(item.get("visible_claim"))
             out.append(item)
         return out
 
@@ -828,6 +926,7 @@ class NewsService:
             "published_at": v.get("published_at") or v.get("created_at") or "",
             "visible_claim": claim_row.get("claim") if claim_row else None,
             "claim_text": claim_row.get("claim_text") if claim_row else "",
+            "claim_panel": claim_panel_text(claim_row.get("claim") if claim_row else None),
         }
 
     def grant_ownership(
@@ -840,6 +939,26 @@ class NewsService:
         now: datetime | str | None = None,
     ) -> EventEnvelopeJson:
         now = _resolve_now(now)
+        card = news_db.get_main_card(str(card_id))
+        if not is_trusted_system_actor(granter_id):
+            if card is None:
+                raise ValueError("card not found")
+            current_owner = news_db.get_card_owner(str(card_id))
+            is_owner = bool(current_owner and identities_match(granter_id, current_owner))
+            is_publisher = bool(
+                card.publisher_id and identities_match(granter_id, card.publisher_id)
+            )
+            initial_assignment = current_owner is None and is_publisher
+            if not (is_owner or initial_assignment):
+                raise ValueError(
+                    "only the current owner can grant ownership"
+                    if current_owner is not None
+                    else "only the publisher can assign an unowned card"
+                )
+            if _card_has_market_instances(str(card_id)):
+                raise ValueError(
+                    "market holdings are single-owner; use the inventory transfer boundary"
+                )
         news_db.grant_ownership(card_id=card_id, user_id=to_user_id, granter_id=granter_id)
 
         payload = NewsOwnershipGrantedPayload(
@@ -871,6 +990,10 @@ class NewsService:
     ) -> EventEnvelopeJson:
         if from_user_id == to_user_id:
             raise ValueError("from_user_id and to_user_id must be different")
+        if not is_trusted_system_actor(transferred_by) and not identities_match(
+            transferred_by, from_user_id
+        ):
+            raise ValueError("only the current owner can transfer ownership")
 
         now = _resolve_now(now)
         news_db.transfer_ownership(

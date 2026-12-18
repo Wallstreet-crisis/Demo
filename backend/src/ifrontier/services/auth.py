@@ -27,7 +27,14 @@ from ifrontier.infra.sqlite.db import get_connection
 AUTH_HEADER = "x-player-token"
 ADMIN_HEADER = "x-admin-token"
 RESERVED_PREFIXES = ("system:", "bot:", "gm:", "project:", "external:", "mm:", "market_maker:")
-RESERVED_IDS = {"author", "system", "user:author", "user:system"}
+RESERVED_IDS = {
+    "author",
+    "system",
+    "gm",
+    "user:author",
+    "user:system",
+    "user:gm",
+}
 
 
 class AuthError(ValueError):
@@ -78,6 +85,30 @@ def same_actor(a: object, b: object) -> bool:
     return bool(identity_variants(a) & identity_variants(b))
 
 
+def is_reserved_identity(value: object) -> bool:
+    """True for internal service identities that no player session may use.
+
+    Checking only the raw string missed aliases such as ``gm`` ->
+    ``user:gm`` and ``gm:audit`` -> ``user:gm:audit``.  Every alias is
+    checked here and ``verify_token`` also rejects tokens whose subject is
+    reserved, so a token issued before this hardening cannot impersonate a
+    trusted system actor.
+    """
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    for variant in identity_variants(raw):
+        if variant in RESERVED_IDS:
+            return True
+        if variant.startswith(RESERVED_PREFIXES):
+            return True
+        if variant.startswith("user:"):
+            inner = variant[len("user:") :]
+            if inner in RESERVED_IDS or inner.startswith(RESERVED_PREFIXES):
+                return True
+    return False
+
+
 def issue_token(actor_id: str, room_id: str) -> str:
     now = int(time.time())
     ttl = int(float(os.getenv("IF_AUTH_TTL_SECONDS") or 30 * 24 * 3600))
@@ -117,16 +148,17 @@ def verify_token(token: str | None, room_id: str) -> str | None:
     subject = payload.get("sub")
     if not isinstance(subject, str) or not subject.strip():
         return None
-    return subject.strip().lower()
+    subject = subject.strip().lower()
+    if is_reserved_identity(subject):
+        return None
+    return subject
 
 
 def resolve_claimable_actor(actor_id: str) -> str:
     raw = str(actor_id or "").strip().lower()
     if not raw:
         raise AuthError("actor_id is required", status_code=400)
-    if raw in RESERVED_IDS or raw.startswith(RESERVED_PREFIXES):
-        raise AuthError("this identity is reserved", status_code=403)
-    if raw.startswith("user:") and raw[5:] in {"author", "system"}:
+    if is_reserved_identity(raw):
         raise AuthError("this identity is reserved", status_code=403)
     candidates = [raw] if raw.startswith("user:") else [f"user:{raw}", raw]
     conn = get_connection()

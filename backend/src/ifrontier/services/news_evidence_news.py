@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from ifrontier.infra.sqlite.contracts import get_contract as get_contract_record
+from ifrontier.infra.sqlite import news_issuance as issuance_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.services.account_authority import account_readable_by
 from ifrontier.services.explanations.access import (
@@ -25,6 +26,12 @@ from ifrontier.services.explanations.access import (
     redact_transfer_evidence,
 )
 from ifrontier.services.game_time import economic_now, parse_time_utc
+from ifrontier.services.news_access import (
+    can_read_variant as _can_read_variant,
+    is_formal_source_tag,
+    news_access_basis,
+    variant_is_root,
+)
 
 from ifrontier.services.news_evidence_primitives import *  # noqa: F401,F403
 
@@ -212,6 +219,13 @@ def _variant_relation(variant: Mapping[str, Any]) -> str:
         return "original"
     if _mutation_event(str(variant.get("variant_id") or "")) is not None:
         return "correction"
+    issuance = issuance_db.get_issuance(str(variant.get("variant_id") or ""))
+    if issuance is not None and (
+        issuance.get("corrects_variant_id")
+        or issuance.get("supersedes_variant_id")
+        or "correction" in str(issuance.get("source_type") or "").lower()
+    ):
+        return "correction"
     return "retelling"
 
 
@@ -240,12 +254,62 @@ def _news_version_core(
     }
 
 
-def _source_class(card: Mapping[str, Any], broadcasts: Sequence[Mapping[str, Any]]) -> str:
-    tags = {str(t) for t in _json_list(card.get("tags_json"))}
-    kind = str(card.get("kind") or "").upper()
+def _issuance_view(
+    variant_id: str, variant: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Public-safe formal issuance credential for one exact version."""
+    issuance = issuance_db.get_issuance(str(variant_id or ""))
+    if issuance is None:
+        return None
+    text = None if variant is None else str(variant.get("text") or "")
+    digest_matches = (
+        None
+        if text is None
+        else sha256_hex(text) == str(issuance.get("content_digest") or "")
+    )
+    return {
+        "issuance_id": str(issuance.get("issuance_id") or ""),
+        "variant_id": str(issuance.get("variant_id") or ""),
+        "card_id": str(issuance.get("card_id") or ""),
+        "issuer_id": normalize_identity(issuance.get("issuer_id")),
+        "issuer_kind": str(issuance.get("issuer_kind") or ""),
+        "source_type": str(issuance.get("source_type") or ""),
+        "source_ref": str(issuance.get("source_ref") or "") or None,
+        "scope": dict(issuance.get("scope") or {}),
+        "content_digest": str(issuance.get("content_digest") or ""),
+        "content_digest_matches": digest_matches,
+        "issued_at": str(issuance.get("issued_at") or ""),
+        "supersedes_variant_id": issuance.get("supersedes_variant_id"),
+        "corrects_variant_id": issuance.get("corrects_variant_id"),
+    }
+
+
+def _source_class(
+    card: Mapping[str, Any],
+    broadcasts: Sequence[Mapping[str, Any]],
+    *,
+    variant_id: str | None = None,
+    variant: Mapping[str, Any] | None = None,
+) -> str:
+    """Authenticity class of *this exact version*, not of its card wrapper.
+
+    Only a version with its own trusted formal issuance row is a
+    ``FORMAL_ANNOUNCEMENT``.  A broadcast player rewrite, a copy on a new card
+    and a player derivative on an official card are ordinary public reports
+    even when the card kind/tags look official.
+    """
+    if variant_id:
+        issuance = issuance_db.get_issuance(str(variant_id))
+        if issuance is not None:
+            row = variant
+            if row is None:
+                row = _variant_row(str(variant_id))
+            issued_text = "" if row is None else str(row.get("text") or "")
+            if row is not None and sha256_hex(issued_text) == str(
+                issuance.get("content_digest") or ""
+            ):
+                return "FORMAL_ANNOUNCEMENT"
     if broadcasts:
-        if kind == "DISCLOSURE" or "company_disclosure" in tags or "world_fact" in tags:
-            return "FORMAL_ANNOUNCEMENT"
         return "PUBLIC_REPORT"
     return "PRIVATE_INTEL"
 
@@ -261,53 +325,23 @@ def _news_access(
     delivery_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve access bases and acquisition/delivery/disclosure times."""
-    public_observer = is_public_observer(actor)
-    bases: list[str] = []
-    if public_observer:
-        if broadcasts:
-            bases.append("PUBLIC_BROADCAST")
-        return {
-            "basis": bases,
-            "owned": False,
-            "delivered": [],
-            "authored": False,
-            "publisher": False,
-            "public": bool(broadcasts),
-            "public_observer": True,
-            "delivery_event_times": {},
-        }
-
-    ownership = _ownership_row(card_id, actor)
-    owned = ownership is not None
-    if owned:
-        bases.append("OWNERSHIP")
-    private_deliveries = [d for d in deliveries if str(d.get("delivery_reason") or "").upper() != "BROADCAST"]
-    if delivery_id is not None:
-        private_deliveries = [d for d in private_deliveries if str(d.get("delivery_id") or "") == delivery_id]
-    delivery_times = _delivery_times(str(variant.get("variant_id") or ""), private_deliveries)
-    if private_deliveries:
-        bases.append("INBOX")
-        if any(str(d.get("delivery_reason") or "").upper() == "PURCHASED" for d in private_deliveries):
-            bases.append("PURCHASED")
-    authored = identities_match(actor, variant.get("author_id"))
-    if authored:
-        bases.append("AUTHOR")
-    publisher = bool(card is not None and identities_match(actor, card.get("publisher_id")))
-    if publisher:
-        bases.append("PUBLISHER")
-    if broadcasts:
-        bases.append("PUBLIC_BROADCAST")
-    return {
-        "basis": bases,
-        "owned": owned,
-        "ownership": ownership,
-        "delivered": private_deliveries,
-        "delivery_event_times": delivery_times,
-        "authored": authored,
-        "publisher": publisher,
-        "public": bool(broadcasts),
-        "public_observer": False,
-    }
+    access = news_access_basis(
+        actor,
+        variant=variant,
+        card=card,
+        card_id=card_id,
+        deliveries=deliveries,
+        broadcasts=broadcasts,
+        delivery_id=delivery_id,
+    )
+    if access.get("public_observer"):
+        access["delivery_event_times"] = {}
+        return access
+    private_deliveries = list(access.get("delivered") or [])
+    access["delivery_event_times"] = _delivery_times(
+        str(variant.get("variant_id") or ""), private_deliveries
+    )
+    return access
 
 
 def _has_any_news_relation(actor: object, *, variant_id: str | None, card_id: str | None) -> bool:
@@ -382,7 +416,7 @@ def resolve_news_variant(
         # The card row (original wrapper) is gone: only a holder may be told.
         related = bool(
             deliveries
-            or _ownership_row(actual_card, actor)
+            or (variant_is_root(variant) and _ownership_row(actual_card, actor))
             or identities_match(actor, variant.get("author_id"))
             or broadcasts
         )
@@ -410,6 +444,10 @@ def resolve_news_variant(
     relation = _variant_relation(variant)
     card_chain = _root_card(actual_card, card)
     root_card_id = card_chain[0]
+    issuance_view = _issuance_view(vid, variant)
+    formal_seal = bool(
+        issuance_view is not None and issuance_view.get("content_digest_matches") is True
+    )
     core = _news_version_core(
         variant,
         card,
@@ -465,7 +503,14 @@ def resolve_news_variant(
         "text": text,
         "text_digest": sha256_hex(text),
         "card_kind": str(card.get("kind") or ""),
-        "tags": [str(t) for t in _json_list(card.get("tags_json"))],
+        # Card-level formal tags are wrapper metadata.  Unless this exact
+        # version has its own issuance credential, do not present them as a
+        # seal the version may have inherited.
+        "tags": [
+            str(t)
+            for t in _json_list(card.get("tags_json"))
+            if formal_seal or not is_formal_source_tag(t)
+        ],
         "symbols": [str(s) for s in _json_list(card.get("symbols_json"))],
         "publisher_id": normalize_identity(card.get("publisher_id")),
         "author_id": normalize_identity(variant.get("author_id")),
@@ -484,7 +529,10 @@ def resolve_news_variant(
         "public_first_at": first_broadcast,
         "suppressed": suppressed,
         "publicly_visible_now": bool(access["public"] and not suppressed),
-        "source_class": _source_class(card, broadcasts),
+        "source_class": _source_class(
+            card, broadcasts, variant_id=vid, variant=variant
+        ),
+        "issuance": issuance_view,
         "origin_author": origin_author,
         "holding": {
             "basis": list(access["basis"]),
@@ -557,7 +605,9 @@ def resolve_news_variant(
 # ---------------------------------------------------------------------------
 
 
-def _news_descendants(card_id: str, variant_id: str) -> list[dict[str, Any]]:
+def _news_descendants(
+    card_id: str, variant_id: str, *, actor: object | None = None
+) -> list[dict[str, Any]]:
     """Later versions whose parent chain includes ``variant_id`` (bounded)."""
     rows = _fetchall(
         "SELECT * FROM news WHERE card_id = ? AND variant_id IS NOT NULL "
@@ -585,14 +635,19 @@ def _news_descendants(card_id: str, variant_id: str) -> list[dict[str, Any]]:
                 break
             parent_id = str(parent.get("parent_variant_id") or "").strip()
         if found:
+            readable = actor is None or _can_read_variant(actor, row)
             out.append(
                 {
                     "variant_id": str(row.get("variant_id") or ""),
                     "parent_variant_id": str(row.get("parent_variant_id") or "") or None,
                     "relation": _variant_relation(row),
                     "published_at": iso(row.get("published_at") or row.get("created_at")),
-                    "author_id": normalize_identity(row.get("author_id")),
-                    "text_digest": sha256_hex(str(row.get("text") or "")),
+                    "readable": bool(readable),
+                    # Hidden descendants reveal that a later version exists
+                    # (rewrite state is free), but neither their author nor a
+                    # text-hash oracle for guessing hidden text.
+                    "author_id": normalize_identity(row.get("author_id")) if readable else None,
+                    "text_digest": sha256_hex(str(row.get("text") or "")) if readable else None,
                 }
             )
     return out

@@ -19,6 +19,7 @@ from ifrontier.infra.sqlite.market import init_market_schema
 from ifrontier.infra.sqlite.news import init_news_schema, init_news_relationships_schema
 from ifrontier.infra.sqlite.news_chain import init_news_chain_schema
 from ifrontier.infra.sqlite.news_evidence import init_news_evidence_schema
+from ifrontier.infra.sqlite.news_issuance import init_news_issuance_schema
 from ifrontier.infra.sqlite.news_market import init_news_market_schema
 from ifrontier.infra.sqlite.orders import init_order_schema
 from ifrontier.infra.sqlite.settings import init_settings_schema
@@ -26,6 +27,7 @@ from ifrontier.infra.sqlite.securities import init_securities_schema, load_secur
 from ifrontier.infra.sqlite.companies import init_company_schema
 from ifrontier.infra.sqlite.attestations import init_attestation_schema
 from ifrontier.infra.sqlite.world_facts import init_world_facts_schema
+from ifrontier.infra.sqlite.world_plot_instances import init_world_plot_instances_schema
 
 
 def _init_explanation_read_indexes(conn) -> None:
@@ -245,6 +247,10 @@ def init_schema() -> None:
     init_news_schema()
     init_news_relationships_schema()
     init_news_market_schema()
+    init_news_issuance_schema()
+    # Recurring world-event instances (world-war#1, world-war#2 ...) and
+    # exclusive outcome groups.  Read paths must never create these tables.
+    init_world_plot_instances_schema()
 
     # 新闻链条存储
     init_news_chain_schema()

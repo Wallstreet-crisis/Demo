@@ -374,6 +374,18 @@ def _publish_one(
                         text=public_text_for_disclosure(projection),
                         correlation_id=corr,
                         now=as_of,
+                        issuance={
+                            "issuer_kind": "COMPANY",
+                            "source_type": "company_disclosure",
+                            "source_ref": disclosure_id,
+                            "issued_at": as_of.isoformat(),
+                            "scope": {
+                                "symbol": symbol,
+                                "state": state,
+                                "disclosed_at": projection.get("disclosed_at"),
+                            },
+                            "attributes": {"disclosure_id": disclosure_id},
+                        },
                     )
                     marker = {
                         **{field: projection[field] for field in _PUBLIC_FIELDS},

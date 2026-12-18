@@ -106,7 +106,7 @@ def refresh_item_source(item: Mapping[str, Any], actor: object, *, attestation: 
                 variant, card, root_card_id=card_chain[0], root_variant_id=root_variant_id, relation=relation
             )
             current_digest = digest(core)
-            later = _news_descendants(str(variant.get("card_id") or ""), vid)
+            later = _news_descendants(str(variant.get("card_id") or ""), vid, actor=actor)
             return {
                 "source_status": STATUS_OK,
                 "digest_match": current_digest == digest_before,
@@ -278,7 +278,9 @@ def _held_variant_entries(owner_id: str, *, limit: int = 200) -> list[dict[str, 
     marks = ",".join("?" for _ in ids)
     entries: dict[str, dict[str, Any]] = {}
 
-    # Owned cards: the owner may read the whole version family.
+    # Owned cards: ownership opens only the root version.  Other versions the
+    # actor may lawfully read are added below via delivery or authorship; a
+    # card owner has no automatic right to someone else's private derivative.
     owned_cards = _fetchall(
         f"SELECT no.card_id, no.granted_at, no.granter_id FROM news_ownership no "
         f"WHERE no.user_id IN ({marks})", tuple(ids)
@@ -296,6 +298,7 @@ def _held_variant_entries(owner_id: str, *, limit: int = 200) -> list[dict[str, 
         owned_at = earliest(grant_times) or iso(owned.get("granted_at"))
         variants = _fetchall(
             "SELECT * FROM news WHERE card_id = ? AND variant_id IS NOT NULL "
+            "AND (parent_variant_id IS NULL OR trim(parent_variant_id) = '') "
             "ORDER BY published_at ASC, created_at ASC LIMIT ?",
             (card_id, _MAX_VARIANTS),
         )
@@ -304,7 +307,8 @@ def _held_variant_entries(owner_id: str, *, limit: int = 200) -> list[dict[str, 
             entry = entries.setdefault(
                 vid, {"variant": variant, "card": card, "bases": [], "owned": False, "deliveries": []}
             )
-            entry["bases"].append("OWNERSHIP")
+            if "OWNERSHIP" not in entry["bases"]:
+                entry["bases"].append("OWNERSHIP")
             entry["owned"] = True
             entry.setdefault("owned_at", owned_at)
         if not variants:
