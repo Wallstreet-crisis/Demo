@@ -179,6 +179,27 @@ def _blob(result: dict) -> str:
     return json.dumps(result, ensure_ascii=False, sort_keys=True)
 
 
+def _leaks_amount(result: dict, amount: int = 700) -> bool:
+    """True when a serialized result exposes ``amount`` as a standalone value.
+
+    Opaque UUIDs/digests are stripped first: a random hex token containing
+    ``700`` is not a leaked payment amount, but an unstructured ``700`` in a
+    message or a numeric field still is.
+    """
+
+    text = _blob(result)
+    text = re.sub(
+        r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", " ", text
+    )
+    text = re.sub(r"\b[0-9a-fA-F]{16,}\b", " ", text)
+    return bool(
+        re.search(
+            rf"(?<![0-9A-Za-z]){re.escape(str(amount))}(?:\.0+)?(?![0-9A-Za-z])",
+            text,
+        )
+    )
+
+
 def _normalise(value):
     if isinstance(value, dict):
         return {
@@ -446,14 +467,14 @@ def test_account_payment_and_third_party_result_only_scope(env):
     missing = verify_account_payment("user:carol", account_id="user:ghost", as_of=T2)
     assert denied["status"] == missing["status"] == "UNAUTHORIZED"
     assert _normalise({k: v for k, v in denied.items() if k != "object"}) == _normalise({k: v for k, v in missing.items() if k != "object"})
-    assert "700" not in _blob(denied) and "user:bob" not in _blob(denied) and "user:alice" not in _blob(denied["provenance"])
+    assert not _leaks_amount(denied) and "user:bob" not in _blob(denied) and "user:alice" not in _blob(denied["provenance"])
 
     # Third-party verification scoped to a readable contract: result-only.
     scoped = verify_account_payment("user:carol", account_id="user:alice", contract_id=cpay, period={"from": T1, "to": T2}, as_of=T2)
     assert scoped["status"] == "CONFIRMED" and scoped["outcome"]["occurred"] is True
     assert scoped["detail"]["paid"] is True and scoped["detail"]["redacted"]
-    assert "700" not in _blob(scoped["detail"]) and "user:bob" not in _blob(scoped["detail"])
-    assert "700" not in _blob(scoped["provenance"])
+    assert not _leaks_amount(scoped["detail"]) and "user:bob" not in _blob(scoped["detail"])
+    assert not _leaks_amount(scoped["provenance"])
     assert scoped["provenance"][0]["source_id"] is None
     assert scoped["provenance"][0]["details"] == {"paid": True}
     # Contract-scoped negative for another account (carol asks about bob under cpay).
