@@ -1,0 +1,62 @@
+﻿case,scale,metric,value,unit,count,note
+broadcast_fanout,100,broadcast_ms,259.528,ms,115,broadcast_variant_once to all 115 news users; no bot reaction
+broadcast_fanout,100,broadcast_per_recipient_ms,2.257,ms,115,
+sequential_deliver,100,deliver_ms,222.19,ms,100,N sequential deliver_variant writes (no reaction)
+sequential_deliver,100,deliver_per_recipient_ms,2.222,ms,100,
+broadcast_fanout,300,broadcast_ms,717.968,ms,315,broadcast_variant_once to all 315 news users; no bot reaction
+broadcast_fanout,300,broadcast_per_recipient_ms,2.279,ms,315,
+sequential_deliver,300,deliver_ms,718.996,ms,300,N sequential deliver_variant writes (no reaction)
+sequential_deliver,300,deliver_per_recipient_ms,2.397,ms,300,
+long_chain,30,chain_build_ms,176.468,ms,30,quote+commit per 1-char step; total fee=1.59
+long_chain,30,chain_build_per_step_ms,5.882,ms,30,
+long_chain,30,version_chain_read_ms,17.016,ms,1,chain entries=31
+deep_inspect,30,inspect_recent_ms,9.446,ms,1,"layer=1 window=(38,8) units=8 fee=0.53 changed=True"
+deep_inspect,30,inspect_recent_fee,0.53,cash,8,"window=(38,8)"
+deep_inspect,30,inspect_oldest_ms,16.41,ms,1,"layer=30 window=(16,8) units=8 fee=0.53 changed=True"
+deep_inspect,30,inspect_oldest_fee,0.53,cash,8,"window=(16,8)"
+long_chain,60,chain_build_ms,366.595,ms,60,quote+commit per 1-char step; total fee=27.68
+long_chain,60,chain_build_per_step_ms,6.11,ms,60,
+long_chain,60,version_chain_read_ms,41.877,ms,1,chain entries=61
+deep_inspect,60,inspect_recent_ms,11.895,ms,1,"layer=1 window=(68,8) units=8 fee=0.53 changed=True"
+deep_inspect,60,inspect_recent_fee,0.53,cash,8,"window=(68,8)"
+deep_inspect,60,inspect_oldest_ms,126.253,ms,1,"layer=60 window=(16,8) units=8 fee=0.53 changed=True"
+deep_inspect,60,inspect_oldest_fee,0.53,cash,8,"window=(16,8)"
+long_chain,80,chain_build_ms,861.025,ms,80,quote+commit per 1-char step; total fee=186.22
+long_chain,80,chain_build_per_step_ms,10.763,ms,80,
+long_chain,80,version_chain_read_ms,249.489,ms,1,chain entries=81
+deep_inspect,80,inspect_recent_ms,22.009,ms,1,"layer=1 window=(88,8) units=8 fee=0.53 changed=True"
+deep_inspect,80,inspect_recent_fee,0.53,cash,8,"window=(88,8)"
+deep_inspect,80,inspect_oldest_ms,251.255,ms,1,"layer=80 window=(16,8) units=8 fee=0.53 changed=True"
+deep_inspect,80,inspect_oldest_fee,0.53,cash,8,"window=(16,8)"
+concurrent_edits,6,elapsed_ms,192.024,ms,6,ok=6 errors=0 sample_errors=[]
+concurrent_edits,6,total_fee,0.6,cash,6,
+concurrent_inspections,6,elapsed_ms,111.242,ms,6,ok=6 errors=0 sample_errors=[]
+concurrent_inspections,6,total_fee,0.6,cash,6,
+multi_room_isolation,3,elapsed_ms,93.877,ms,3,"ok=3 errors=0 each_room_progress_fresh=True tuples=[('ok', 0, 1, 0, 4, 0.1, 0.23), ('ok', 0, 1, 0, 4, 0.1, 0.23), ('ok', 0, 1, 0, 4, 0.1, 0.23)]"
+multi_room_isolation,3,total_fee,0.99,cash,3,
+restart_reconnect,1,reopen_ms,89.391,ms,1,close_connection + RoomEngine.initialize_db
+restart_reconnect,1,quote_after_restart_ok,1.0,bool,1,units_before=1 units_after=2 fee=0.11
+restart_reconnect,1,progress_persisted_after_restart,1.0,bool,1,second edit units_before=1 (fresh would be 0)
+restart_reconnect,1,inspection_replay_after_restart,0.0,cash,0,replayed=True units_before=4 units_after=4 (existing purchase should be free)
+restart_reconnect,1,inspection_cumulative_after_restart,0.14,cash,2,units_before=4 units_after=6 fee=0.14 (cumulative coverage persisted)
+ledger_consistency,1,elapsed_ms,1210.623,ms,1,chain40 + 10 inspections + 3 promotions
+ledger_consistency,1,ledger_mismatch_accounts,0.0,count,9,mismatches=[]
+ledger_consistency,1,cash_delta_plus_fees,0.0,cash,9,sum cash delta=-234.42; fees=234.42
+ledger_consistency,1,position_drift,0.0,shares,9,initial=5900.0 final=5900.0
+ledger_consistency,1,ledger_entries,57.0,count,57,
+ledger_consistency,1,trades,1.0,count,1,
+ledger_consistency,1,room_db_kb,1452.0,kb,1,
+ledger_consistency,1,mutation_units,40.0,units,40,mutation_fee=44.26
+ledger_consistency,1,inspection_units,30.0,units,10,inspect_fee=5.66
+many_bots_reaction,20,promote_and_react_ms,712.607,ms,20,paid promotion cheap 1.0/0.5; delivered=20
+many_bots_reaction,20,per_bot_ms,35.63,ms,20,orders=20 bot_sell_trades=13
+many_bots_reaction,20,bot_orders,20.0,count,20,
+many_bots_reaction,20,room_db_kb,1376.0,kb,1,
+many_bots_reaction,50,promote_and_react_ms,5067.693,ms,50,paid promotion cheap 1.0/0.5; delivered=50
+many_bots_reaction,50,per_bot_ms,101.354,ms,50,orders=50 bot_sell_trades=13
+many_bots_reaction,50,bot_orders,50.0,count,50,
+many_bots_reaction,50,room_db_kb,1644.0,kb,1,
+many_bots_reaction,100,promote_and_react_ms,7702.747,ms,100,paid promotion cheap 1.0/0.5; delivered=100
+many_bots_reaction,100,per_bot_ms,77.027,ms,100,orders=100 bot_sell_trades=12
+many_bots_reaction,100,bot_orders,100.0,count,100,
+many_bots_reaction,100,room_db_kb,2160.0,kb,1,

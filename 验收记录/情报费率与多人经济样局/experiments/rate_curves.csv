@@ -1,0 +1,407 @@
+﻿rate_spec,rate_source,op,p,r,pricing_version,units,cumulative_cents,cumulative_fee,marginal_cents,marginal_fee,chargeable,storable,max_units,max_total_units
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,1,10,0.1,10,0.1,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,2,21,0.21,11,0.11,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,3,33,0.33,12,0.12,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,5,61,0.61,15,0.15,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,8,114,1.14,19,0.19,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,10,159,1.59,23,0.23,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,16,359,3.59,41,0.41,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,20,573,5.73,61,0.61,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,25,983,9.83,98,0.98,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,30,1645,16.45,159,1.59,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,40,4426,44.26,412,4.12,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,45,7189,71.89,663,6.63,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,57,22776,227.76,2079,20.79,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,60,30348,303.48,2768,27.68,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,65,48937,489.37,4458,44.58,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,69,71695,716.95,6527,65.27,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,71,86772,867.72,7897,78.97,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,79,186118,1861.18,16929,169.29,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,80,204740,2047.4,18622,186.22,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,96,941134,9411.34,85566,855.66,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,100,1377961,13779.61,125278,1252.78,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,120,9270807,92708.07,842810,8428.1,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,144,91315854,913158.54,8301450,83014.5,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,337,8898870736379880,>1e13_cash (beyond ledger/float range),808988248761816,8089882487618.16,True,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,338,9788757810017878,>1e13_cash (beyond ledger/float range),889887073637998,8898870736379.98,False,True,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,423,32292808853426498347,>1e13_cash (beyond ledger/float range),2935709895766045314,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,424,35522089738769148191,>1e13_cash (beyond ledger/float range),3229280885342649844,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,4096,3502986052152132046596117260482881027718178585406074506897277536192089082189312845816376036595469444745414255644538266615717081877958965805930258495751910127249054925705330,>1e13_cash (beyond ledger/float range),318453277468375640599647023680261911610743507764188591536116139653826280199028440528761457872315404067764932331321660601428825625268996891448205317795628193386277720518676,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+new_default,product_default,MUTATE,0.1,1.1,cumulative-cents-v3,8192,122709112815723795785999698412574892430861170087334529771821691512091289822340499599566083936613605043451763736375230218297440803997611724402410847881803416255608836029275562691116874693427379677800513438843244450398300139857638004125592072426538024646821270686800408603801179529807148122816896166658816453893547719644750110797263049813765702,>1e13_cash (beyond ledger/float range),11155373892338526889636336219324990220987379098848593615620153773826480892940045418142371266964873185768342157852293656208858254908873793127491895261982128750509894184479596608283352244857034516163683039894840404581663649077967091284144733856958002240620115516981855327618289048164286192983354196968983313990322519967704555527023913619433255,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,3,16,0.16,6,0.06,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,5,29,0.29,6,0.06,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,8,53,0.53,8,0.08,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,10,72,0.72,10,0.1,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,16,152,1.52,16,0.16,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,20,229,2.29,22,0.22,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,25,366,3.66,32,0.32,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,30,566,5.66,46,0.46,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,40,1295,12.95,100,1.0,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,45,1933,19.33,148,1.48,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,57,4961,49.61,372,3.72,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,60,6266,62.66,469,4.69,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,65,9236,92.36,689,6.89,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,69,12588,125.88,937,9.37,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,71,14693,146.93,1093,10.93,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,79,27250,272.5,2023,20.23,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,80,29435,294.35,2185,21.85,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,96,100993,1009.93,7485,74.85,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,100,137423,1374.23,10185,101.85,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,120,640750,6407.5,47468,474.68,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,144,4063443,40634.43,301001,3010.01,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,337,11473227797146,114732277971.46,849868725719,8498687257.19,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,338,12391086020923,123910860209.23,917858223777,9178582237.77,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,423,8592679006599544,>1e13_cash (beyond ledger/float range),636494741229600,6364947412296.0,True,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,424,9280093327127513,>1e13_cash (beyond ledger/float range),687414320527969,6874143205279.69,False,True,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,4096,5007056498294656306625583396218726453816732447422874062339634904596258018960102053546921778391817805729302982389666950708226458009679125596,>1e13_cash (beyond ledger/float range),370893073947752319009302473793979737319757959068361041654787770710833927330377929892364576177171689313281702399234588941350108000716972271,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+new_default,product_default,INSPECT,0.05,1.08,cumulative-cents-v3,8192,401129836433835928857911006931039930582015638390865310637405395200010525401691734026249966962020327834963996705253285624754615747600106413885514394245296570680971883471669273918930375074887450143249451854167315813813045859676145849987189418770973884775124501188925524557968864,>1e13_cash (beyond ledger/float range),29713321217321179915400815328225180043112269510434467454622621866667446326051239557499997552742246506293629385574317453685527092414822697324852918092244190420812732109012538808809657412954625936536996433642023393615781174790825618517569586575627695168527740828809298115405105,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,1,10,0.1,10,0.1,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,2,21,0.21,11,0.11,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,3,32,0.32,11,0.11,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,5,59,0.59,14,0.14,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,8,106,1.06,17,0.17,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,10,145,1.45,20,0.2,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,16,303,3.03,31,0.31,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,20,458,4.58,44,0.44,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,25,731,7.31,63,0.63,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,30,1133,11.33,93,0.93,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,40,2591,25.91,202,2.02,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,45,3865,38.65,296,2.96,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,57,9923,99.23,745,7.45,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,60,12532,125.32,937,9.37,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,65,18472,184.72,1377,13.77,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,69,25177,251.77,1875,18.75,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,71,29387,293.87,2186,21.86,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,79,54499,544.99,4046,40.46,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,80,58869,588.69,4370,43.7,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,96,201986,2019.86,14971,149.71,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,100,274845,2748.45,20368,203.68,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,120,1281499,12814.99,94935,949.35,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,144,8126885,81268.85,602001,6020.01,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,337,22946455594292,229464555942.92,1699737451438,16997374514.38,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,338,24782172041845,247821720418.45,1835716447553,18357164475.53,True,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,423,17185358013199089,>1e13_cash (beyond ledger/float range),1272989482459201,>1e13_cash (beyond ledger/float range),False,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,424,18560186654255026,>1e13_cash (beyond ledger/float range),1374828641055937,>1e13_cash (beyond ledger/float range),False,True,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,4096,10014112996589312613251166792437452907633464894845748124679269809192516037920204107093843556783635611458605964779333901416452916019358251191,>1e13_cash (beyond ledger/float range),741786147895504638018604947587959474639515918136722083309575541421667854660755859784729152354343378626563404798469177882700216001433944542,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.08,env_injection,MUTATE,0.1,1.08,cumulative-cents-v3,8192,802259672867671857715822013862079861164031276781730621274810790400021050803383468052499933924040655669927993410506571249509231495200212827771028788490593141361943766943338547837860750149774900286498903708334631627626091719352291699974378837541947769550249002377851049115937728,>1e13_cash (beyond ledger/float range),59426642434642359830801630656450360086224539020868934909245243733334892652102479114999995105484493012587258771148634907371054184829645394649705836184488380841625464218025077617619314825909251873073992867284046787231562349581651237035139173151255390337055481657618596230810211,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,3,16,0.16,6,0.06,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,5,29,0.29,6,0.06,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,8,53,0.53,8,0.08,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,10,72,0.72,10,0.1,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,16,152,1.52,16,0.16,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,20,229,2.29,22,0.22,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,25,366,3.66,32,0.32,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,30,566,5.66,46,0.46,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,40,1295,12.95,100,1.0,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,45,1933,19.33,148,1.48,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,57,4961,49.61,372,3.72,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,60,6266,62.66,469,4.69,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,65,9236,92.36,689,6.89,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,69,12588,125.88,937,9.37,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,71,14693,146.93,1093,10.93,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,79,27250,272.5,2023,20.23,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,80,29435,294.35,2185,21.85,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,96,100993,1009.93,7485,74.85,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,100,137423,1374.23,10185,101.85,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,120,640750,6407.5,47468,474.68,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,144,4063443,40634.43,301001,3010.01,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,337,11473227797146,114732277971.46,849868725719,8498687257.19,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,338,12391086020923,123910860209.23,917858223777,9178582237.77,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,423,8592679006599544,>1e13_cash (beyond ledger/float range),636494741229600,6364947412296.0,True,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,424,9280093327127513,>1e13_cash (beyond ledger/float range),687414320527969,6874143205279.69,False,True,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,4096,5007056498294656306625583396218726453816732447422874062339634904596258018960102053546921778391817805729302982389666950708226458009679125596,>1e13_cash (beyond ledger/float range),370893073947752319009302473793979737319757959068361041654787770710833927330377929892364576177171689313281702399234588941350108000716972271,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.08,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,8192,401129836433835928857911006931039930582015638390865310637405395200010525401691734026249966962020327834963996705253285624754615747600106413885514394245296570680971883471669273918930375074887450143249451854167315813813045859676145849987189418770973884775124501188925524557968864,>1e13_cash (beyond ledger/float range),29713321217321179915400815328225180043112269510434467454622621866667446326051239557499997552742246506293629385574317453685527092414822697324852918092244190420812732109012538808809657412954625936536996433642023393615781174790825618517569586575627695168527740828809298115405105,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,1,10,0.1,10,0.1,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,2,21,0.21,11,0.11,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,3,34,0.34,13,0.13,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,5,64,0.64,16,0.16,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,8,123,1.23,22,0.22,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,10,175,1.75,27,0.27,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,16,428,4.28,55,0.55,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,20,721,7.21,87,0.87,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,25,1333,13.33,151,1.51,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,30,2413,24.13,267,2.67,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,40,7671,76.71,831,8.31,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,45,13582,135.82,1464,14.64,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,57,53158,531.58,5705,57.05,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,60,74716,747.16,8014,80.14,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,65,131739,1317.39,14123,141.23,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,69,207342,2073.42,22224,222.24,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,71,260111,2601.11,27878,278.78,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,79,644149,6441.49,69025,690.25,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,80,721457,7214.57,77308,773.08,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,96,4423242,44232.42,473927,4739.27,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,100,6960105,69601.05,745734,7457.34,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,120,67139938,671399.38,7193574,71935.74,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,144,1019093386,10190933.86,109188586,1091885.86,True,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,337,3215824901428928388,>1e13_cash (beyond ledger/float range),344552668010242337,>1e13_cash (beyond ledger/float range),False,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,338,3601723889600399804,>1e13_cash (beyond ledger/float range),385898988171471416,>1e13_cash (beyond ledger/float range),False,True,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,423,54959445635973620028888,>1e13_cash (beyond ledger/float range),5888512032425745003104,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,424,61554579112290454432365,>1e13_cash (beyond ledger/float range),6595133476316834403477,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,4096,329488006725827322740558131364344429298457630902987674335900777507435150221389086946756682323461470817581276616208372560543997222265797808988782313203832400996491473344087535658132371864905031883265881819,>1e13_cash (beyond ledger/float range),35302286434910070293631228360465474567691889025320107964560797590082337523720259315723930248942300444740851066022325631486856845242764050963083819271839185821052657858295093106228468414096967701778487347,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,MUTATE,0.1,1.12,cumulative-cents-v3,8192,1302748158913905972804422525968489753307430721198848945508659906278957704692169495116546805607498588166923507976016462769108974532093604611855645566630491480531555126403110786597028863853987139920331413191090379996007859824319662479757113334283967606656214060368185688550491562504259498748281113717556488104642828862631795608189604870440469871564992031164055568579305919932127664378507413695712135118558125,>1e13_cash (beyond ledger/float range),139580159883632782800473842068052473568653291557019529875927847101316896931303874476772872029374848732170375854573192439547390128438600494127390596424695515771238049257476155706824521127212907848606937127616826428143699266891392408545405000101853672141737220753734180916124095982599232008744405041166766582640303092424835243734600521832907486239106289053291668062068491421299392611982937181683443048416951,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,3,16,0.16,6,0.06,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,5,29,0.29,6,0.06,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,8,53,0.53,8,0.08,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,10,72,0.72,10,0.1,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,16,152,1.52,16,0.16,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,20,229,2.29,22,0.22,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,25,366,3.66,32,0.32,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,30,566,5.66,46,0.46,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,40,1295,12.95,100,1.0,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,45,1933,19.33,148,1.48,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,57,4961,49.61,372,3.72,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,60,6266,62.66,469,4.69,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,65,9236,92.36,689,6.89,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,69,12588,125.88,937,9.37,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,71,14693,146.93,1093,10.93,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,79,27250,272.5,2023,20.23,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,80,29435,294.35,2185,21.85,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,96,100993,1009.93,7485,74.85,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,100,137423,1374.23,10185,101.85,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,120,640750,6407.5,47468,474.68,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,144,4063443,40634.43,301001,3010.01,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,337,11473227797146,114732277971.46,849868725719,8498687257.19,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,338,12391086020923,123910860209.23,917858223777,9178582237.77,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,423,8592679006599544,>1e13_cash (beyond ledger/float range),636494741229600,6364947412296.0,True,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,424,9280093327127513,>1e13_cash (beyond ledger/float range),687414320527969,6874143205279.69,False,True,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,4096,5007056498294656306625583396218726453816732447422874062339634904596258018960102053546921778391817805729302982389666950708226458009679125596,>1e13_cash (beyond ledger/float range),370893073947752319009302473793979737319757959068361041654787770710833927330377929892364576177171689313281702399234588941350108000716972271,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+mutation_r_1.12,env_injection,INSPECT,0.05,1.08,cumulative-cents-v3,8192,401129836433835928857911006931039930582015638390865310637405395200010525401691734026249966962020327834963996705253285624754615747600106413885514394245296570680971883471669273918930375074887450143249451854167315813813045859676145849987189418770973884775124501188925524557968864,>1e13_cash (beyond ledger/float range),29713321217321179915400815328225180043112269510434467454622621866667446326051239557499997552742246506293629385574317453685527092414822697324852918092244190420812732109012538808809657412954625936536996433642023393615781174790825618517569586575627695168527740828809298115405105,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,1,10,0.1,10,0.1,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,2,21,0.21,11,0.11,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,3,33,0.33,12,0.12,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,5,61,0.61,15,0.15,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,8,114,1.14,19,0.19,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,10,159,1.59,23,0.23,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,16,359,3.59,41,0.41,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,20,573,5.73,61,0.61,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,25,983,9.83,98,0.98,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,30,1645,16.45,159,1.59,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,40,4426,44.26,412,4.12,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,45,7189,71.89,663,6.63,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,57,22776,227.76,2079,20.79,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,60,30348,303.48,2768,27.68,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,65,48937,489.37,4458,44.58,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,69,71695,716.95,6527,65.27,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,71,86772,867.72,7897,78.97,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,79,186118,1861.18,16929,169.29,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,80,204740,2047.4,18622,186.22,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,96,941134,9411.34,85566,855.66,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,100,1377961,13779.61,125278,1252.78,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,120,9270807,92708.07,842810,8428.1,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,144,91315854,913158.54,8301450,83014.5,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,337,8898870736379880,>1e13_cash (beyond ledger/float range),808988248761816,8089882487618.16,True,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,338,9788757810017878,>1e13_cash (beyond ledger/float range),889887073637998,8898870736379.98,False,True,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,423,32292808853426498347,>1e13_cash (beyond ledger/float range),2935709895766045314,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,424,35522089738769148191,>1e13_cash (beyond ledger/float range),3229280885342649844,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,4096,3502986052152132046596117260482881027718178585406074506897277536192089082189312845816376036595469444745414255644538266615717081877958965805930258495751910127249054925705330,>1e13_cash (beyond ledger/float range),318453277468375640599647023680261911610743507764188591536116139653826280199028440528761457872315404067764932331321660601428825625268996891448205317795628193386277720518676,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,8192,122709112815723795785999698412574892430861170087334529771821691512091289822340499599566083936613605043451763736375230218297440803997611724402410847881803416255608836029275562691116874693427379677800513438843244450398300139857638004125592072426538024646821270686800408603801179529807148122816896166658816453893547719644750110797263049813765702,>1e13_cash (beyond ledger/float range),11155373892338526889636336219324990220987379098848593615620153773826480892940045418142371266964873185768342157852293656208858254908873793127491895261982128750509894184479596608283352244857034516163683039894840404581663649077967091284144733856958002240620115516981855327618289048164286192983354196968983313990322519967704555527023913619433255,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,3,16,0.16,6,0.06,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,5,28,0.28,6,0.06,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,8,49,0.49,7,0.07,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,10,66,0.66,9,0.09,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,16,128,1.28,12,0.12,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,20,184,1.84,15,0.15,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,25,274,2.74,20,0.2,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,30,395,3.95,27,0.27,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,40,774,7.74,49,0.49,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,45,1064,10.64,65,0.65,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,57,2225,22.25,131,1.31,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,60,2666,26.66,156,1.56,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,65,3595,35.95,208,2.08,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,69,4561,45.61,263,2.63,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,71,5135,51.35,295,2.95,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,79,8234,82.34,471,4.71,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,80,8733,87.33,499,4.99,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,96,22313,223.13,1267,12.67,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,100,28192,281.92,1601,16.01,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,120,90599,905.99,5133,51.33,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,144,367083,3670.83,20783,207.83,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,337,28112233207,281122332.07,1591258488,15912584.88,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,338,29798967205,297989672.05,1686733998,16867339.98,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,423,4218905143371,42189051433.71,238805951516,2388059515.16,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,424,4472039451979,44720394519.79,253134308608,2531343086.08,True,True,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,4096,3746647876531083303417850439649610397046888765954928733866192176036535339411504877570875757652973212490352,>1e13_cash (beyond ledger/float range),212074408105533017174595307904694928134729552789901626445256160907728415438387068541747684395451313914553,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.06,env_injection,INSPECT,0.05,1.06,cumulative-cents-v3,8192,168448443728578507652893863066803694589431821151786824027137903057932287729158023872654252192803126523786020668109514510562827374875318218918005865628104795238363453284512568217639989136762868778132264344819072,>1e13_cash (beyond ledger/float range),9534817569542179678465690362271907240911235159535103246819126588184846475235359841848353897705837350402982301968463085503556266502376502957622973526119139353114912450066749144394716366231860496875411189329386,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,1,10,0.1,10,0.1,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,2,21,0.21,11,0.11,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,3,33,0.33,12,0.12,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,5,61,0.61,15,0.15,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,8,114,1.14,19,0.19,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,10,159,1.59,23,0.23,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,16,359,3.59,41,0.41,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,20,573,5.73,61,0.61,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,25,983,9.83,98,0.98,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,30,1645,16.45,159,1.59,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,40,4426,44.26,412,4.12,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,45,7189,71.89,663,6.63,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,57,22776,227.76,2079,20.79,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,60,30348,303.48,2768,27.68,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,65,48937,489.37,4458,44.58,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,69,71695,716.95,6527,65.27,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,71,86772,867.72,7897,78.97,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,79,186118,1861.18,16929,169.29,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,80,204740,2047.4,18622,186.22,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,96,941134,9411.34,85566,855.66,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,100,1377961,13779.61,125278,1252.78,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,120,9270807,92708.07,842810,8428.1,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,144,91315854,913158.54,8301450,83014.5,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,337,8898870736379880,>1e13_cash (beyond ledger/float range),808988248761816,8089882487618.16,True,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,338,9788757810017878,>1e13_cash (beyond ledger/float range),889887073637998,8898870736379.98,False,True,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,423,32292808853426498347,>1e13_cash (beyond ledger/float range),2935709895766045314,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,424,35522089738769148191,>1e13_cash (beyond ledger/float range),3229280885342649844,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,4096,3502986052152132046596117260482881027718178585406074506897277536192089082189312845816376036595469444745414255644538266615717081877958965805930258495751910127249054925705330,>1e13_cash (beyond ledger/float range),318453277468375640599647023680261911610743507764188591536116139653826280199028440528761457872315404067764932331321660601428825625268996891448205317795628193386277720518676,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,MUTATE,0.1,1.1,cumulative-cents-v3,8192,122709112815723795785999698412574892430861170087334529771821691512091289822340499599566083936613605043451763736375230218297440803997611724402410847881803416255608836029275562691116874693427379677800513438843244450398300139857638004125592072426538024646821270686800408603801179529807148122816896166658816453893547719644750110797263049813765702,>1e13_cash (beyond ledger/float range),11155373892338526889636336219324990220987379098848593615620153773826480892940045418142371266964873185768342157852293656208858254908873793127491895261982128750509894184479596608283352244857034516163683039894840404581663649077967091284144733856958002240620115516981855327618289048164286192983354196968983313990322519967704555527023913619433255,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,2,11,0.11,6,0.06,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,3,17,0.17,6,0.06,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,5,31,0.31,8,0.08,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,8,57,0.57,10,0.1,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,10,80,0.8,12,0.12,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,16,180,1.8,21,0.21,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,20,286,2.86,30,0.3,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,25,492,4.92,50,0.5,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,30,822,8.22,79,0.79,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,40,2213,22.13,206,2.06,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,45,3595,35.95,332,3.32,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,57,11388,113.88,1040,10.4,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,60,15174,151.74,1384,13.84,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,65,24469,244.69,2229,22.29,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,69,35848,358.48,3264,32.64,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,71,43386,433.86,3949,39.49,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,79,93059,930.59,8464,84.64,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,80,102370,1023.7,9311,93.11,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,96,470567,4705.67,42783,427.83,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,100,688981,6889.81,62640,626.4,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,120,4635403,46354.03,421404,4214.04,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,144,45657927,456579.27,4150725,41507.25,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,337,4449435368189940,>1e13_cash (beyond ledger/float range),404494124380908,4044941243809.08,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,338,4894378905008939,>1e13_cash (beyond ledger/float range),444943536818999,4449435368189.99,True,True,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,423,16146404426713249173,>1e13_cash (beyond ledger/float range),1467854947883022656,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,424,17761044869384574096,>1e13_cash (beyond ledger/float range),1614640442671324923,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,4096,1751493026076066023298058630241440513859089292703037253448638768096044541094656422908188018297734722372707127822269133307858540938979482902965129247875955063624527462852665,>1e13_cash (beyond ledger/float range),159226638734187820299823511840130955805371753882094295768058069826913140099514220264380728936157702033882466165660830300714412812634498445724102658897814096693138860259338,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+inspection_r_1.10,env_injection,INSPECT,0.05,1.1,cumulative-cents-v3,8192,61354556407861897892999849206287446215430585043667264885910845756045644911170249799783041968306802521725881868187615109148720401998805862201205423940901708127804418014637781345558437346713689838900256719421622225199150069928819002062796036213269012323410635343400204301900589764903574061408448083329408226946773859822375055398631524906882851,>1e13_cash (beyond ledger/float range),5577686946169263444818168109662495110493689549424296807810076886913240446470022709071185633482436592884171078926146828104429127454436896563745947630991064375254947092239798304141676122428517258081841519947420202290831824538983545642072366928479001120310057758490927663809144524082143096491677098484491656995161259983852277763511956809716627,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,1,100,1.0,100,1.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,2,300,3.0,200,2.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,3,700,7.0,400,4.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,5,3100,31.0,1600,16.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,8,25500,255.0,12800,128.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,10,102300,1023.0,51200,512.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,16,6553500,65535.0,3276800,32768.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,20,104857500,1048575.0,52428800,524288.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,25,3355443100,33554431.0,1677721600,16777216.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,30,107374182300,1073741823.0,53687091200,536870912.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,40,109951162777500,1099511627775.0,54975581388800,549755813888.0,True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,45,3518437208883100,>1e13_cash (beyond ledger/float range),1759218604441600,>1e13_cash (beyond ledger/float range),True,True,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,57,14411518807585587100,>1e13_cash (beyond ledger/float range),7205759403792793600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,60,115292150460684697500,>1e13_cash (beyond ledger/float range),57646075230342348800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,65,3689348814741910323100,>1e13_cash (beyond ledger/float range),1844674407370955161600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,69,59029581035870565171100,>1e13_cash (beyond ledger/float range),29514790517935282585600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,71,236118324143482260684700,>1e13_cash (beyond ledger/float range),118059162071741130342400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,79,60446290980731458735308700,>1e13_cash (beyond ledger/float range),30223145490365729367654400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,80,120892581961462917470617500,>1e13_cash (beyond ledger/float range),60446290980731458735308800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,96,7922816251426433759354395033500,>1e13_cash (beyond ledger/float range),3961408125713216879677197516800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,100,126765060022822940149670320537500,>1e13_cash (beyond ledger/float range),63382530011411470074835160268800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,120,132922799578491587290380706028034457500,>1e13_cash (beyond ledger/float range),66461399789245793645190353014017228800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,144,2230074519853062314153571827264836150598041500,>1e13_cash (beyond ledger/float range),1115037259926531157076785913632418075299020800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,337,27996809277222552631968028507105553476520568715433119186249863762047398389752011817260968665895088947100,>1e13_cash (beyond ledger/float range),13998404638611276315984014253552776738260284357716559593124931881023699194876005908630484332947544473600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,338,55993618554445105263936057014211106953041137430866238372499727524094796779504023634521937331790177894300,>1e13_cash (beyond ledger/float range),27996809277222552631968028507105553476520568715433119186249863762047398389752011817260968665895088947200,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,423,2166148198531886609045636081361784143309716465137356699351937172355172896723145017999980004768859045388586883563596540491386060700,>1e13_cash (beyond ledger/float range),1083074099265943304522818040680892071654858232568678349675968586177586448361572508999990002384429522694293441781798270245693030400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,424,4332296397063773218091272162723568286619432930274713398703874344710345793446290035999960009537718090777173767127193080982772121500,>1e13_cash (beyond ledger/float range),2166148198531886609045636081361784143309716465137356699351937172355172896723145017999980004768859045388586883563596540491386060800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,4096,104438888141315250669175271071662438257996424904738378038423348328395390797155745684882681193499755834089010671443926283798757343818579360726323608785136527794595697654370999834036159013438371831442807001185594622637631883939771274567233468434458661749680790870580370407128404874011860911446797778359802900668693897688178778594690563019026094059957945343282346930302669644305902501597239986771421554169383555988529148631823791443449673408781187263949647510018904134900841706167509366833385055103297208826955076998361636941193301521379682583718809183365675122131849284636812555022599830041234478486259567449219461702380650591324561082573183538008760862210283427019769820231316901767800667519548507992163641937028537512478401490715913545998279051339961155179427110683113409058427288427979155484978295432353451706522326906139490598769300212296339568778287894844061600741294567491982305057164237715481632138063104590291613692670834285644073044789997190178146576347322385026725305989979599609079946920177462481771844986745565925017832907047311943316555080756822184657174637329688491281952031745700244092661691087414838507841192980452298185733897764810312608590300130241346718972667321649151113160292078173803343609024380470834040315419033500,>1e13_cash (beyond ledger/float range),52219444070657625334587635535831219128998212452369189019211674164197695398577872842441340596749877917044505335721963141899378671909289680363161804392568263897297848827185499917018079506719185915721403500592797311318815941969885637283616734217229330874840395435290185203564202437005930455723398889179901450334346948844089389297345281509513047029978972671641173465151334822152951250798619993385710777084691777994264574315911895721724836704390593631974823755009452067450420853083754683416692527551648604413477538499180818470596650760689841291859404591682837561065924642318406277511299915020617239243129783724609730851190325295662280541286591769004380431105141713509884910115658450883900333759774253996081820968514268756239200745357956772999139525669980577589713555341556704529213644213989577742489147716176725853261163453069745299384650106148169784389143947422030800370647283745991152528582118857740816069031552295145806846335417142822036522394998595089073288173661192513362652994989799804539973460088731240885922493372782962508916453523655971658277540378411092328587318664844245640976015872850122046330845543707419253920596490226149092866948882405156304295150065120673359486333660824575556580146039086901671804512190235417020157709516800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,MUTATE,1.0,2.0,cumulative-cents-v3,8192,109074813561941592946298424473378286244826416199623269243183278618972133184911929521626423452520198722395729179615702527310987082017718406361097976507755479907890629884219298953860982522804820515969685161359163819677188654260932456012129055390188630101790025253579991720001007960002653583680090529780588095235050163019547565391100531236456001484742603529355124584392891875276869627934408805561751569434994540667782514081490061610592025643850457801332649356583604724240738244281224513151775751916489922636574372243227736807502762788304520650179276170094569916849725787968385173704999690096112051565505011556127149149251534210574896662954703278632150573082843022166497032439613863525162640951616800542762343599630892169144618118740639531066540488573943483287742816740749537099351186875635997039011702182361674945862096985700626361208270671540815706657513728102702231092756491027675916052087830463241104936456875492096732298245918476342738379027244843801852697776494107271561158043469082745933999196141424274141059911742606055648376375631452761136265862838336862115799363802087853767554533678991569423443395566631507008721353547025567031200413072549583450835743965382893607708097855057891296790735278005493562156109079584517295411597292747987752773856000820411855893000477774872776185381351049384058186159865221160596030835640594182118971403786872621948149872760365361629885617482241303348543878532402475141941718301228107820972930353737280457437209522870362277636394529086980625842235514850757103961938744962986680818876966281577815307939317909314364834076173858181956300299442279075495506128881830843007964869323217915876591803556521615711540299212027615560787310793747746684152836298770869945015203123186259420308569383894465706134623670423402682110295895495119708707654618662279629453645162075650935101890602377382153953277620867697858973196633030889330466516943618507835064156833694453005143749131129883436726523859540490427345592872394952522718461740436785475461047437701976802557660588103807727070771794222197709038543858584409549211609985253890397465570394397308609093059696336076752996493841459818570596375456149735582781362383328890630900428801732142480866396267133352800923275835087305961411872378142210146019861574738685509689608918918044133955852482286754111321263879367556765034036297003193002339782846531854723824423202801518968966041882297600081543761065225427016359565087543385114712321422726660540358178146909080657646895058766199718650566547571579289500,>1e13_cash (beyond ledger/float range),54537406780970796473149212236689143122413208099811634621591639309486066592455964760813211726260099361197864589807851263655493541008859203180548988253877739953945314942109649476930491261402410257984842580679581909838594327130466228006064527695094315050895012626789995860000503980001326791840045264890294047617525081509773782695550265618228000742371301764677562292196445937638434813967204402780875784717497270333891257040745030805296012821925228900666324678291802362120369122140612256575887875958244961318287186121613868403751381394152260325089638085047284958424862893984192586852499845048056025782752505778063574574625767105287448331477351639316075286541421511083248516219806931762581320475808400271381171799815446084572309059370319765533270244286971741643871408370374768549675593437817998519505851091180837472931048492850313180604135335770407853328756864051351115546378245513837958026043915231620552468228437746048366149122959238171369189513622421900926348888247053635780579021734541372966999598070712137070529955871303027824188187815726380568132931419168431057899681901043926883777266839495784711721697783315753504360676773512783515600206536274791725417871982691446803854048927528945648395367639002746781078054539792258647705798646373993876386928000410205927946500238887436388092690675524692029093079932610580298015417820297091059485701893436310974074936380182680814942808741120651674271939266201237570970859150614053910486465176868640228718604761435181138818197264543490312921117757425378551980969372481493340409438483140788907653969658954657182417038086929090978150149721139537747753064440915421503982434661608957938295901778260807855770149606013807780393655396873873342076418149385434972507601561593129710154284691947232853067311835211701341055147947747559854353827309331139814726822581037825467550945301188691076976638810433848929486598316515444665233258471809253917532078416847226502571874565564941718363261929770245213672796436197476261359230870218392737730523718850988401278830294051903863535385897111098854519271929292204774605804992626945198732785197198654304546529848168038376498246920729909285298187728074867791390681191664445315450214400866071240433198133566676400461637917543652980705936189071105073009930787369342754844804459459022066977926241143377055660631939683778382517018148501596501169891423265927361912211601400759484483020941148800040771880532612713508179782543771692557356160711363330270179089073454540328823447529383099859325283273785789644800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,1,100,1.0,100,1.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,2,300,3.0,200,2.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,3,700,7.0,400,4.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,5,3100,31.0,1600,16.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,8,25500,255.0,12800,128.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,10,102300,1023.0,51200,512.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,16,6553500,65535.0,3276800,32768.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,20,104857500,1048575.0,52428800,524288.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,25,3355443100,33554431.0,1677721600,16777216.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,30,107374182300,1073741823.0,53687091200,536870912.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,40,109951162777500,1099511627775.0,54975581388800,549755813888.0,True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,45,3518437208883100,>1e13_cash (beyond ledger/float range),1759218604441600,>1e13_cash (beyond ledger/float range),True,True,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,57,14411518807585587100,>1e13_cash (beyond ledger/float range),7205759403792793600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,60,115292150460684697500,>1e13_cash (beyond ledger/float range),57646075230342348800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,65,3689348814741910323100,>1e13_cash (beyond ledger/float range),1844674407370955161600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,69,59029581035870565171100,>1e13_cash (beyond ledger/float range),29514790517935282585600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,71,236118324143482260684700,>1e13_cash (beyond ledger/float range),118059162071741130342400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,79,60446290980731458735308700,>1e13_cash (beyond ledger/float range),30223145490365729367654400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,80,120892581961462917470617500,>1e13_cash (beyond ledger/float range),60446290980731458735308800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,96,7922816251426433759354395033500,>1e13_cash (beyond ledger/float range),3961408125713216879677197516800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,100,126765060022822940149670320537500,>1e13_cash (beyond ledger/float range),63382530011411470074835160268800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,120,132922799578491587290380706028034457500,>1e13_cash (beyond ledger/float range),66461399789245793645190353014017228800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,144,2230074519853062314153571827264836150598041500,>1e13_cash (beyond ledger/float range),1115037259926531157076785913632418075299020800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,337,27996809277222552631968028507105553476520568715433119186249863762047398389752011817260968665895088947100,>1e13_cash (beyond ledger/float range),13998404638611276315984014253552776738260284357716559593124931881023699194876005908630484332947544473600,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,338,55993618554445105263936057014211106953041137430866238372499727524094796779504023634521937331790177894300,>1e13_cash (beyond ledger/float range),27996809277222552631968028507105553476520568715433119186249863762047398389752011817260968665895088947200,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,423,2166148198531886609045636081361784143309716465137356699351937172355172896723145017999980004768859045388586883563596540491386060700,>1e13_cash (beyond ledger/float range),1083074099265943304522818040680892071654858232568678349675968586177586448361572508999990002384429522694293441781798270245693030400,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,424,4332296397063773218091272162723568286619432930274713398703874344710345793446290035999960009537718090777173767127193080982772121500,>1e13_cash (beyond ledger/float range),2166148198531886609045636081361784143309716465137356699351937172355172896723145017999980004768859045388586883563596540491386060800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,4096,104438888141315250669175271071662438257996424904738378038423348328395390797155745684882681193499755834089010671443926283798757343818579360726323608785136527794595697654370999834036159013438371831442807001185594622637631883939771274567233468434458661749680790870580370407128404874011860911446797778359802900668693897688178778594690563019026094059957945343282346930302669644305902501597239986771421554169383555988529148631823791443449673408781187263949647510018904134900841706167509366833385055103297208826955076998361636941193301521379682583718809183365675122131849284636812555022599830041234478486259567449219461702380650591324561082573183538008760862210283427019769820231316901767800667519548507992163641937028537512478401490715913545998279051339961155179427110683113409058427288427979155484978295432353451706522326906139490598769300212296339568778287894844061600741294567491982305057164237715481632138063104590291613692670834285644073044789997190178146576347322385026725305989979599609079946920177462481771844986745565925017832907047311943316555080756822184657174637329688491281952031745700244092661691087414838507841192980452298185733897764810312608590300130241346718972667321649151113160292078173803343609024380470834040315419033500,>1e13_cash (beyond ledger/float range),52219444070657625334587635535831219128998212452369189019211674164197695398577872842441340596749877917044505335721963141899378671909289680363161804392568263897297848827185499917018079506719185915721403500592797311318815941969885637283616734217229330874840395435290185203564202437005930455723398889179901450334346948844089389297345281509513047029978972671641173465151334822152951250798619993385710777084691777994264574315911895721724836704390593631974823755009452067450420853083754683416692527551648604413477538499180818470596650760689841291859404591682837561065924642318406277511299915020617239243129783724609730851190325295662280541286591769004380431105141713509884910115658450883900333759774253996081820968514268756239200745357956772999139525669980577589713555341556704529213644213989577742489147716176725853261163453069745299384650106148169784389143947422030800370647283745991152528582118857740816069031552295145806846335417142822036522394998595089073288173661192513362652994989799804539973460088731240885922493372782962508916453523655971658277540378411092328587318664844245640976015872850122046330845543707419253920596490226149092866948882405156304295150065120673359486333660824575556580146039086901671804512190235417020157709516800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+old_rates,env_injection,INSPECT,1.0,2.0,cumulative-cents-v3,8192,109074813561941592946298424473378286244826416199623269243183278618972133184911929521626423452520198722395729179615702527310987082017718406361097976507755479907890629884219298953860982522804820515969685161359163819677188654260932456012129055390188630101790025253579991720001007960002653583680090529780588095235050163019547565391100531236456001484742603529355124584392891875276869627934408805561751569434994540667782514081490061610592025643850457801332649356583604724240738244281224513151775751916489922636574372243227736807502762788304520650179276170094569916849725787968385173704999690096112051565505011556127149149251534210574896662954703278632150573082843022166497032439613863525162640951616800542762343599630892169144618118740639531066540488573943483287742816740749537099351186875635997039011702182361674945862096985700626361208270671540815706657513728102702231092756491027675916052087830463241104936456875492096732298245918476342738379027244843801852697776494107271561158043469082745933999196141424274141059911742606055648376375631452761136265862838336862115799363802087853767554533678991569423443395566631507008721353547025567031200413072549583450835743965382893607708097855057891296790735278005493562156109079584517295411597292747987752773856000820411855893000477774872776185381351049384058186159865221160596030835640594182118971403786872621948149872760365361629885617482241303348543878532402475141941718301228107820972930353737280457437209522870362277636394529086980625842235514850757103961938744962986680818876966281577815307939317909314364834076173858181956300299442279075495506128881830843007964869323217915876591803556521615711540299212027615560787310793747746684152836298770869945015203123186259420308569383894465706134623670423402682110295895495119708707654618662279629453645162075650935101890602377382153953277620867697858973196633030889330466516943618507835064156833694453005143749131129883436726523859540490427345592872394952522718461740436785475461047437701976802557660588103807727070771794222197709038543858584409549211609985253890397465570394397308609093059696336076752996493841459818570596375456149735582781362383328890630900428801732142480866396267133352800923275835087305961411872378142210146019861574738685509689608918918044133955852482286754111321263879367556765034036297003193002339782846531854723824423202801518968966041882297600081543761065225427016359565087543385114712321422726660540358178146909080657646895058766199718650566547571579289500,>1e13_cash (beyond ledger/float range),54537406780970796473149212236689143122413208099811634621591639309486066592455964760813211726260099361197864589807851263655493541008859203180548988253877739953945314942109649476930491261402410257984842580679581909838594327130466228006064527695094315050895012626789995860000503980001326791840045264890294047617525081509773782695550265618228000742371301764677562292196445937638434813967204402780875784717497270333891257040745030805296012821925228900666324678291802362120369122140612256575887875958244961318287186121613868403751381394152260325089638085047284958424862893984192586852499845048056025782752505778063574574625767105287448331477351639316075286541421511083248516219806931762581320475808400271381171799815446084572309059370319765533270244286971741643871408370374768549675593437817998519505851091180837472931048492850313180604135335770407853328756864051351115546378245513837958026043915231620552468228437746048366149122959238171369189513622421900926348888247053635780579021734541372966999598070712137070529955871303027824188187815726380568132931419168431057899681901043926883777266839495784711721697783315753504360676773512783515600206536274791725417871982691446803854048927528945648395367639002746781078054539792258647705798646373993876386928000410205927946500238887436388092690675524692029093079932610580298015417820297091059485701893436310974074936380182680814942808741120651674271939266201237570970859150614053910486465176868640228718604761435181138818197264543490312921117757425378551980969372481493340409438483140788907653969658954657182417038086929090978150149721139537747753064440915421503982434661608957938295901778260807855770149606013807780393655396873873342076418149385434972507601561593129710154284691947232853067311835211701341055147947747559854353827309331139814726822581037825467550945301188691076976638810433848929486598316515444665233258471809253917532078416847226502571874565564941718363261929770245213672796436197476261359230870218392737730523718850988401278830294051903863535385897111098854519271929292204774605804992626945198732785197198654304546529848168038376498246920729909285298187728074867791390681191664445315450214400866071240433198133566676400461637917543652980705936189071105073009930787369342754844804459459022066977926241143377055660631939683778382517018148501596501169891423265927361912211601400759484483020941148800040771880532612713508179782543771692557356160711363330270179089073454540328823447529383099859325283273785789644800,>1e13_cash (beyond ledger/float range),False,False,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,3,15,0.15,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,5,25,0.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,8,40,0.4,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,10,50,0.5,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,16,80,0.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,20,100,1.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,25,125,1.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,30,150,1.5,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,40,200,2.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,45,225,2.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,57,285,2.85,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,60,300,3.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,65,325,3.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,69,345,3.45,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,71,355,3.55,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,79,395,3.95,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,80,400,4.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,96,480,4.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,100,500,5.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,120,600,6.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,144,720,7.2,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,337,1685,16.85,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,338,1690,16.9,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,423,2115,21.15,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,424,2120,21.2,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,4096,20480,204.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,MUTATE,0.05,1.0,cumulative-cents-v3,8192,40960,409.6,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,1,5,0.05,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,2,10,0.1,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,3,15,0.15,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,5,25,0.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,8,40,0.4,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,10,50,0.5,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,16,80,0.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,20,100,1.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,25,125,1.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,30,150,1.5,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,40,200,2.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,45,225,2.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,57,285,2.85,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,60,300,3.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,65,325,3.25,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,69,345,3.45,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,71,355,3.55,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,79,395,3.95,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,80,400,4.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,96,480,4.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,100,500,5.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,120,600,6.0,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,144,720,7.2,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,337,1685,16.85,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,338,1690,16.9,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,423,2115,21.15,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,424,2120,21.2,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,4096,20480,204.8,5,0.05,True,True,4096,8192
+linear_old,env_injection,INSPECT,0.05,1.0,cumulative-cents-v3,8192,40960,409.6,5,0.05,True,True,4096,8192
