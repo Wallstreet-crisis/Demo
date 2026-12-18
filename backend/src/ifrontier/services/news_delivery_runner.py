@@ -337,7 +337,118 @@ def _delivery_reason_for(step: Mapping[str, Any]) -> str:
     return f"INTELLIGENCE:{step['step_id']}"
 
 
-def _react_once(
+def deliver_targeted_recipient(
+    *,
+    plan_id: str,
+    step_id: str,
+    channel: str,
+    variant_id: str,
+    user_id: str,
+    from_actor: str,
+    visibility: str,
+    reason: str,
+    correlation_id: Any | None = None,
+    selection_source: str = "",
+    produced_at: datetime | None = None,
+    effective_delay_seconds: int = 0,
+    news_service: NewsService,
+    now: datetime,
+) -> dict[str, Any]:
+    """Deliver one exact version to one observer and persist its unified receipt.
+
+    Shared by the delivery-plan runner and the legacy promotion bridge.  The
+    receipt is keyed deterministically by ``(plan_id, step_id, variant_id,
+    user_id)`` so retries/restarts converge on the same actual delivery instead
+    of writing another one.  Callers handle delivery/permission failures.
+    """
+    corr = correlation_id or delivery_correlation_id(plan_id, step_id, variant_id, user_id)
+    existing_receipt = nd_db.get_receipt(plan_id, step_id, variant_id, user_id)
+    plan_receipt = nd_db.find_plan_receipt(plan_id, variant_id, user_id)
+    if existing_receipt is not None or plan_receipt is not None:
+        prior = existing_receipt or plan_receipt
+        return {
+            "user_id": user_id,
+            "prior_receipt": prior,
+            "delivery_id": str(prior.get("delivery_id") or ""),
+            "event": None,
+            "reaction_event": _find_delivered_event(corr),
+            "is_new": False,
+            "already_delivered": True,
+            "delivered_at": prior.get("delivered_at"),
+            "effective_at": prior.get("effective_at"),
+            "correlation_id": corr,
+            "selection_source": selection_source,
+        }
+    try:
+        variant = news_db.get_variant(str(variant_id))
+    except Exception:
+        variant = None
+    if not variant or not variant.get("card_id"):
+        raise ValueError("variant not found")
+    card_id = str(variant.get("card_id") or "")
+    if produced_at is None:
+        produced_at = _variant_produced_at(str(variant_id))
+    delivery_id, event = news_service.deliver_variant(
+        variant_id=str(variant_id),
+        to_player_id=str(user_id),
+        from_actor_id=str(from_actor),
+        visibility_level=str(visibility),
+        delivery_reason=str(reason),
+        correlation_id=corr,
+        **_now_kwargs(news_service.deliver_variant, now),
+    )
+    existing_delivery = None
+    if event is None:
+        try:
+            existing_delivery = news_db.find_delivery(
+                variant_id=str(variant_id),
+                to_player_id=str(user_id),
+                from_actor_id=str(from_actor),
+                delivery_reason=str(reason),
+            )
+        except Exception:
+            existing_delivery = None
+    delivered_dt = (
+        _parse_stored(event.occurred_at) if event is not None else None
+    ) or _parse_stored((existing_delivery or {}).get("delivered_at")) or now
+    effective_dt = delivered_dt + timedelta(seconds=int(effective_delay_seconds or 0))
+    nd_db.insert_receipt(
+        receipt_id=str(_uuid("receipt", plan_id, step_id, variant_id, user_id)),
+        plan_id=plan_id,
+        step_id=step_id,
+        card_id=card_id,
+        variant_id=str(variant_id),
+        user_id=str(user_id),
+        delivery_id=str(delivery_id or (existing_delivery or {}).get("delivery_id") or ""),
+        channel=channel,
+        delivery_reason=str(reason),
+        visibility_level=str(visibility),
+        selection_source=selection_source,
+        is_new=event is not None,
+        produced_at=_iso(produced_at) if produced_at else None,
+        delivered_at=_iso(delivered_dt),
+        effective_at=_iso(effective_dt),
+        now=_iso(now),
+    )
+    reaction_event = event
+    if reaction_event is None:
+        reaction_event = _find_delivered_event(corr)
+    return {
+        "user_id": user_id,
+        "prior_receipt": None,
+        "delivery_id": str(delivery_id or (existing_delivery or {}).get("delivery_id") or ""),
+        "event": event,
+        "reaction_event": reaction_event,
+        "is_new": event is not None,
+        "already_delivered": event is None,
+        "delivered_at": _iso(delivered_dt),
+        "effective_at": _iso(effective_dt),
+        "correlation_id": corr,
+        "selection_source": selection_source,
+    }
+
+
+def react_once(
     *,
     plan_id: str,
     step_id: str,
@@ -483,7 +594,7 @@ def _execute_broadcast(
         parsed = _parse_stored(event.occurred_at)
         if parsed is not None:
             broadcast_dt = parsed
-    emitted = _react_once(
+    emitted = react_once(
         plan_id=plan_id,
         step_id=step_id,
         variant_id=variant_id,
@@ -538,10 +649,29 @@ def _execute_targeted(
     for entry in selection["selected"]:
         user_id = str(entry["user_id"])
         corr = delivery_correlation_id(plan_id, step_id, variant_id, user_id)
-        existing_receipt = nd_db.get_receipt(plan_id, step_id, variant_id, user_id)
-        plan_receipt = nd_db.find_plan_receipt(plan_id, variant_id, user_id)
-        if existing_receipt is not None or plan_receipt is not None:
-            prior = existing_receipt or plan_receipt
+        try:
+            outcome = deliver_targeted_recipient(
+                plan_id=plan_id,
+                step_id=step_id,
+                channel=channel,
+                variant_id=variant_id,
+                user_id=user_id,
+                from_actor=from_actor,
+                visibility=visibility,
+                reason=reason,
+                correlation_id=corr,
+                selection_source=str(entry.get("source") or ""),
+                produced_at=produced_at,
+                effective_delay_seconds=effective_delay,
+                news_service=news_service,
+                now=now,
+            )
+        except Exception:
+            _log.exception("News delivery failed for %s/%s -> %s", plan_id, step_id, user_id)
+            recipient_rows.append({**entry, "delivery_id": "", "error": "DELIVERY_FAILED", "is_new": False})
+            continue
+        prior = outcome.get("prior_receipt")
+        if prior is not None:
             recipient_rows.append(
                 {
                     **entry,
@@ -550,102 +680,38 @@ def _execute_targeted(
                     "is_new": False,
                 }
             )
-            # A crash after the receipt was written but before the bot reaction
-            # can still converge: react once for the existing delivery event.
-            reaction_event = _find_delivered_event(corr)
-            if reaction_event is not None:
-                reaction_events.extend(
-                    _react_once(
-                        plan_id=plan_id,
-                        step_id=step_id,
-                        variant_id=variant_id,
-                        target=user_id,
-                        correlation_id=corr,
-                        event=reaction_event,
-                        kind="delivery",
-                        reactor=reactor,
-                        now=now,
-                        event_store=event_store,
-                    )
-                )
-            continue
-        try:
-            delivery_id, event = news_service.deliver_variant(
-                variant_id=variant_id,
-                to_player_id=user_id,
-                from_actor_id=from_actor,
-                visibility_level=visibility,
-                delivery_reason=reason,
-                correlation_id=corr,
-                **_now_kwargs(news_service.deliver_variant, now),
+        else:
+            if outcome["event"] is not None:
+                fresh_events.append(outcome["event"])
+            recipient_rows.append(
+                {
+                    **entry,
+                    "delivery_id": outcome["delivery_id"],
+                    "delivered_at": outcome["delivered_at"],
+                    "effective_at": outcome["effective_at"],
+                    "already_delivered": not outcome["is_new"],
+                    "is_new": outcome["is_new"],
+                }
             )
-        except Exception:
-            _log.exception("News delivery failed for %s/%s -> %s", plan_id, step_id, user_id)
-            recipient_rows.append({**entry, "delivery_id": "", "error": "DELIVERY_FAILED", "is_new": False})
-            continue
-        existing_delivery = None
-        if event is None:
-            try:
-                existing_delivery = news_db.find_delivery(
+        # One reaction per delivered/broadcast exposure.  When a receipt was
+        # written by a crashed attempt, the stored delivery event still drives
+        # the same once-only convergence path.
+        reaction_event = outcome.get("reaction_event")
+        if reaction_event is not None:
+            reaction_events.extend(
+                react_once(
+                    plan_id=plan_id,
+                    step_id=step_id,
                     variant_id=variant_id,
-                    to_player_id=user_id,
-                    from_actor_id=from_actor,
-                    delivery_reason=reason,
+                    target=user_id,
+                    correlation_id=corr,
+                    event=reaction_event,
+                    kind="delivery",
+                    reactor=reactor,
+                    now=now,
+                    event_store=event_store,
                 )
-            except Exception:
-                existing_delivery = None
-        delivered_dt = (
-            _parse_stored(event.occurred_at) if event is not None else None
-        ) or (
-            _parse_stored((existing_delivery or {}).get("delivered_at"))
-        ) or now
-        effective_dt = delivered_dt + timedelta(seconds=effective_delay)
-        nd_db.insert_receipt(
-            receipt_id=str(_uuid("receipt", plan_id, step_id, variant_id, user_id)),
-            plan_id=plan_id,
-            step_id=step_id,
-            card_id=str(step["card_id"]),
-            variant_id=variant_id,
-            user_id=user_id,
-            delivery_id=str(delivery_id or ""),
-            channel=channel,
-            delivery_reason=reason,
-            visibility_level=visibility,
-            selection_source=str(entry.get("source") or ""),
-            is_new=event is not None,
-            produced_at=_iso(produced_at) if produced_at else None,
-            delivered_at=_iso(delivered_dt),
-            effective_at=_iso(effective_dt),
-            now=_iso(now),
-        )
-        if event is not None:
-            fresh_events.append(event)
-        recipient_rows.append(
-            {
-                **entry,
-                "delivery_id": str(delivery_id or (existing_delivery or {}).get("delivery_id") or ""),
-                "delivered_at": _iso(delivered_dt),
-                "effective_at": _iso(effective_dt),
-                "already_delivered": event is None,
-                "is_new": event is not None,
-            }
-        )
-        reaction_event = event
-        if reaction_event is None:
-            reaction_event = _find_delivered_event(corr)
-        emitted = _react_once(
-            plan_id=plan_id,
-            step_id=step_id,
-            variant_id=variant_id,
-            target=user_id,
-            correlation_id=corr,
-            event=reaction_event,
-            kind="delivery",
-            reactor=reactor,
-            now=now,
-            event_store=event_store,
-        )
-        reaction_events.extend(emitted)
+            )
     receipts = [row for row in recipient_rows if not row.get("error")]
     delivered_rows = [row for row in recipient_rows if row.get("delivery_id")]
     delivered_count = len(delivered_rows)
@@ -1024,6 +1090,12 @@ def advance_deliveries(
     }
     for plan_row in nd_db.list_plans():
         plan_id = str(plan_row["plan_id"])
+        if plan_id.startswith("legacy:"):
+            # Legacy /news/propagate and /news/broadcast records use the same
+            # plan/step/receipt tables for observation and crash convergence,
+            # but they are executed synchronously by their route and must never
+            # be advanced (or treated as authored scenario steps) by the tick.
+            continue
         if wanted is not None and plan_id not in wanted:
             continue
         try:

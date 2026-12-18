@@ -3977,94 +3977,79 @@ async def news_propagate_quote(
     )
 
 
-def _propagate_core(req: NewsPropagateRequest) -> tuple[NewsPropagateResponse, list[EventEnvelopeJson]]:
-    """Select recipients, charge cash and write deliveries/events.
+async def _converge_legacy_promotion_replay(
+    req: NewsPropagateRequest,
+    request: Request | None,
+    payload: Dict[str, Any],
+) -> None:
+    """Converge once-only bot reactions for a cached/replayed keyed promotion."""
+    key = _idempotency_key(request, payload)
+    if not key:
+        return
+    from ifrontier.services import news_delivery_legacy as legacy_delivery
 
-    Runs inside the caller's database transaction so the cash charge, the
-    delivery rows, their events and the idempotency result commit atomically.
-    WebSocket fan-out happens after the commit in the endpoint.
-    """
-    requested_limit = int(req.limit)
-    if requested_limit <= 0:
-        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
-
-    # The sender must be able to read the exact version they forward.  This is
-    # checked before any cash is charged so a refused send has no side effects.
-    variant_row = _authorize_propagate_sender(req.variant_id, req.from_actor_id)
-
-    limit = requested_limit
-    per_delivery_cost: float | None = None
-
-    # 若提供 spend_cash，则按 mutation_depth 提高单次投递成本，并用预算限制可投递人数。
-    if req.spend_cash is not None:
-        depth = int(variant_row.get("mutation_depth") or 0)
-
-        base_unit = float(os.getenv("IF_NEWS_PROPAGATE_CASH_PER_DELIVERY") or "500.0")
-        mutation_mult = float(os.getenv("IF_NEWS_PROPAGATE_MUTATION_MULT") or "1.0")
-        per_delivery_cost = base_unit * (1.0 + (float(depth) * mutation_mult))
-        
-        budget = float(req.spend_cash)
-        if budget <= 0:
-            raise HTTPException(status_code=400, detail="spend_cash must be > 0")
-        
-        affordable = int(budget // per_delivery_cost)
-        if affordable < 0:
-            affordable = 0
-        if affordable < limit:
-            limit = affordable
-
-        if limit <= 0:
-            return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
-
-    from ifrontier.infra.sqlite import news as news_db
-
-    recipients: list[str] = []
     try:
-        followers = news_db.list_followers(followee_id=req.from_actor_id, limit=int(limit))
-        recipients = [u for u in followers if str(u) != str(req.from_actor_id)]
+        await asyncio.to_thread(
+            legacy_delivery.converge_promotion_reactions,
+            actor=req.from_actor_id,
+            request_key=key,
+            correlation_id=req.correlation_id,
+            reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+        )
     except Exception:
-        recipients = []
+        _log.exception("Legacy promotion replay reaction convergence failed")
 
-    if req.spend_cash is not None and len(recipients) < limit:
-        users = _get_room_news_service().list_users(limit=5000)
-        seen = set(recipients)
-        candidates = [u for u in users if u not in seen and str(u) != str(req.from_actor_id)]
-        random.shuffle(candidates)
-        recipients.extend(candidates[: max(0, int(limit - len(recipients)))])
 
-    if not recipients:
-        return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
+async def _converge_legacy_broadcast_replay(replayed: Any) -> None:
+    """Converge once-only bot reactions for a cached/replayed broadcast."""
+    from ifrontier.services import news_delivery_legacy as legacy_delivery
 
-    delivered_events: list[EventEnvelopeJson] = []
-    delivery_reason = "PAID_PROMOTION" if req.spend_cash is not None else "SOCIAL_PROPAGATION"
-    for to_player_id in recipients:
-        try:
-            _delivery_id, ev = _get_room_news_service().deliver_variant(
-                variant_id=req.variant_id,
-                to_player_id=to_player_id,
-                from_actor_id=req.from_actor_id,
-                visibility_level=req.visibility_level,
-                delivery_reason=delivery_reason,
-                correlation_id=req.correlation_id,
-            )
-            if ev is not None:
-                delivered_events.append(ev)
-        except ValueError:
-            continue
+    try:
+        await asyncio.to_thread(
+            legacy_delivery.converge_broadcast_reaction,
+            replayed,
+            reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+        )
+    except Exception:
+        _log.exception("Legacy broadcast replay reaction convergence failed")
 
-    # Bill only deliveries that were actually written.  If the charge fails the
-    # surrounding transaction rolls back both the deliveries and their events,
-    # so the promoted count, ledger and inbox stay consistent.
-    if req.spend_cash is not None and per_delivery_cost is not None and delivered_events:
-        total_cost = per_delivery_cost * float(len(delivered_events))
-        if total_cost > 0:
-            try:
-                spend_cash(account_id=req.from_actor_id, amount=float(total_cost), event_id=str(uuid4()))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    correlation_id = delivered_events[0].correlation_id if delivered_events else req.correlation_id
-    return NewsPropagateResponse(delivered=len(delivered_events), correlation_id=correlation_id), delivered_events
+def _propagate_core(
+    req: NewsPropagateRequest,
+    *,
+    request_key: str | None = None,
+    commit_hook: Any = None,
+) -> tuple[NewsPropagateResponse, list[EventEnvelopeJson]]:
+    """Delegate the legacy promotion body to the shared delivery bridge.
+
+    Actor authorization (the HTTP route pre-check keeps 403/404 semantics),
+    recipient selection, per-delivery pricing, real-ledger charging only for
+    actually written deliveries, unified deliveries/receipts and the
+    observational ``legacy:promote:*`` plan/step all live in
+    ``services.news_delivery_legacy.paid_promote_variant``.  ``commit_hook`` is
+    invoked inside that transaction so the HTTP idempotency result commits
+    atomically with the charge and delivery rows; once-only bot reactions run
+    after commit.  WebSocket fan-out stays in the endpoint.
+    """
+    from ifrontier.services import news_delivery_legacy as legacy_delivery
+
+    outcome = legacy_delivery.paid_promote_variant(
+        _get_room_news_service(),
+        variant_id=req.variant_id,
+        from_actor_id=req.from_actor_id,
+        limit=int(req.limit),
+        spend_cash=req.spend_cash,
+        visibility_level=req.visibility_level,
+        request_key=request_key,
+        correlation_id=req.correlation_id,
+        reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+        commit_hook=commit_hook,
+    )
+    response = NewsPropagateResponse(
+        delivered=int(outcome.get("delivered") or 0),
+        correlation_id=outcome.get("correlation_id"),
+    )
+    return response, list(outcome.get("events") or [])
 
 
 @router.post("/news/propagate")
@@ -4073,21 +4058,39 @@ async def news_propagate(req: NewsPropagateRequest, request: Request = None) -> 
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.from_actor_id, payload=payload)
     if replayed is not None:
+        await _converge_legacy_promotion_replay(req, request, payload)
         return replayed
     replayed = _assert_can_act_with_replay(
         request, endpoint=endpoint, actor=req.from_actor_id, payload=payload, player_id=req.from_actor_id
     )
     if replayed is not None:
+        await _converge_legacy_promotion_replay(req, request, payload)
         return replayed
     guard = _idempotent_begin(request, endpoint=endpoint, actor=req.from_actor_id, payload=payload)
     try:
         replayed = _replay_if_completed(guard)
         if replayed is not None:
+            await _converge_legacy_promotion_replay(req, request, payload)
             return replayed
+        request_key = _idempotency_key(request, payload)
         try:
-            with transaction():
-                response, delivered_events = _propagate_core(req)
-                guard.finalize(response)
+            # The sender must be able to read the exact version they forward.
+            # The route-level predicate keeps the legacy HTTP status (403/404)
+            # and the service re-checks before any delivery or charge.
+            if int(req.limit) > 0:
+                _authorize_propagate_sender(req.variant_id, req.from_actor_id)
+
+            def _finalize_propagate(outcome: Dict[str, Any]) -> None:
+                guard.finalize(
+                    NewsPropagateResponse(
+                        delivered=int(outcome.get("delivered") or 0),
+                        correlation_id=outcome.get("correlation_id"),
+                    )
+                )
+
+            response, delivered_events = _propagate_core(
+                req, request_key=request_key, commit_hook=_finalize_propagate
+            )
         except idem.IdempotencyError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except ValueError as exc:
@@ -4106,18 +4109,25 @@ async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> 
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
     if replayed is not None:
+        await _converge_legacy_broadcast_replay(replayed)
         return replayed
     replayed = _assert_can_act_with_replay(
         request, endpoint=endpoint, actor=req.actor_id, payload=payload, player_id=req.actor_id
     )
     if replayed is not None:
+        await _converge_legacy_broadcast_replay(replayed)
         return replayed
     guard = _idempotent_begin(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
     try:
         replayed = _replay_if_completed(guard)
         if replayed is not None:
+            await _converge_legacy_broadcast_replay(replayed)
             return replayed
         service_replayed = False
+        from ifrontier.infra.sqlite import news_delivery as nd_db
+        from ifrontier.services import news_delivery_legacy as legacy_delivery
+
+        nd_db.ensure_schema()
         try:
             with transaction():
                 # A private recipient may forward privately, but only the
@@ -4133,6 +4143,20 @@ async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> 
                     limit_users=int(req.limit_users),
                     correlation_id=req.correlation_id,
                 )
+                # Observational legacy plan/step + timings: distinguishable by
+                # its ``legacy:`` plan id, NULL owner_card_id and synthetic
+                # target, so tick advancement / authored suppression and
+                # observer views never treat it as a scenario step.
+                legacy_delivery.record_legacy_broadcast(
+                    plan_id=legacy_delivery.legacy_broadcast_plan_id(ev.correlation_id),
+                    variant_id=req.variant_id,
+                    event=ev,
+                    delivered_count=int(delivered),
+                    requested_channel=req.channel,
+                    visibility_level=req.visibility_level,
+                    actor_id=req.actor_id,
+                    replayed=bool(service_replayed),
+                )
                 response = NewsBroadcastResponse(
                     delivered=delivered,
                     event_id=ev.event_id,
@@ -4145,10 +4169,18 @@ async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> 
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # A correlation-id replay (another key, or a legacy no-key retry) is
-        # already fully persisted: do not re-publish it over WS or re-run bots.
+        # already fully persisted: do not re-publish it over WS.  Bot reactions
+        # still go through the shared once-only marker/correlation gate so a
+        # crash between commit and reaction converges on retry, while an
+        # already-reacted correlation (or a fresh exposure) keeps its existing
+        # semantics.
         if not service_replayed:
             await hub.broadcast_many(["events", str(EventType.NEWS_BROADCASTED)], ev.model_dump())
-            _commonbot_emergency_runner.maybe_react(broadcast_event=ev)
+        legacy_delivery.run_broadcast_reaction(
+            plan_id=legacy_delivery.legacy_broadcast_plan_id(ev.correlation_id),
+            event=ev,
+            reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+        )
         return response
     finally:
         guard.close()
