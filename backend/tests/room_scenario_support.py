@@ -176,6 +176,11 @@ class RoomTestEnv(RoomObservationMixin, RoomWaitMixin):
         mp.setenv("IF_HOLIDAY_EVERY_DAYS", "0")
         mp.setenv("IF_HOLIDAY_LENGTH_DAYS", "0")
         mp.setenv("IF_GAME_NOW_UTC", EPOCH.isoformat())
+        # Controlled test funding for formal onboarding fixtures: bootstrap
+        # normally grants server-drawn castes only and rejects explicit
+        # initial_cash.  This process-level flag is for the acceptance harness
+        # only; it never ships enabled in production.
+        mp.setenv("IF_ONBOARDING_TEST_FUNDING", "1")
         for key in (
             "IF_GAME_TIME_PAUSED",
             "IF_GAME_CLOCK_ANCHOR_REAL_UTC",
@@ -352,11 +357,16 @@ class RoomTestEnv(RoomObservationMixin, RoomWaitMixin):
 
         actor_id = normalize_actor(actor)
         player_id = actor_id[len("user:") :] if actor_id.startswith("user:") else actor_id
+        # First-time onboarding is public; repeats (or already-created accounts)
+        # present the real room token when the harness already claimed it.
+        cached = self._tokens.get((room, actor_id))
+        extra = {"X-Player-Token": cached} if cached else None
         resp = self.request(
             "POST",
             "/players/bootstrap",
             room=room,
             expect=200,
+            headers=extra,
             json={"player_id": player_id, "initial_cash": float(initial_cash)},
         )
         return resp.json()

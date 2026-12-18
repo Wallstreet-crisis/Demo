@@ -98,27 +98,15 @@ export default function OnboardingPage() {
     // 模拟抽取过程
     setTimeout(async () => {
       try {
-        setIsRolling(false)
-        
-        // 随机抽取阶级
-        const rand = Math.random()
-        let cumulative = 0
-        let selected = CASTES[CASTES.length - 1]
-        for (const c of CASTES) {
-          cumulative += c.weight
-          if (rand < cumulative) {
-            selected = c
-            break
-          }
-        }
+        // 入局阶级与初始资产由服务端按房间规则抽取/发放；客户端只展示结果，
+        // 不再提交 caste_id / initial_cash（正式房间会拒绝客户端自定资金与越级选择）。
+        const boot = await Api.playersBootstrap({ player_id: globalPlayerId })
+        const selected = CASTES.find(c => c.id === boot.caste_id) ?? CASTES[CASTES.length - 1]
         setResultCaste(selected)
+        setIsRolling(false)
         setIsSyncing(true)
         setSyncProgress(0)
-        
-        await Api.playersBootstrap({
-          player_id: globalPlayerId,
-          caste_id: selected.id,
-        })
+
         // Claim this player identity in the current room and keep the signed
         // session token for subsequent authenticated requests.
         try {

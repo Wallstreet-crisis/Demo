@@ -1164,7 +1164,7 @@ def test_public_bootstrap_rejects_reserved_identities(env, player_id):
     expected_account = f"user:{player_id.lower()}"
     resp = env.client.post(
         "/players/bootstrap",
-        json={"player_id": player_id, "caste_id": "WORKING"},
+        json={"player_id": player_id},
         headers=env.base_headers,
     )
     assert resp.status_code in {400, 403}, (player_id, resp.status_code, resp.text)
@@ -1180,10 +1180,11 @@ def test_public_bootstrap_rejects_reserved_identities(env, player_id):
 def test_public_bootstrap_still_creates_an_ordinary_player(env):
     resp = env.client.post(
         "/players/bootstrap",
-        json={"player_id": "newbie", "caste_id": "WORKING"},
+        json={"player_id": "newbie"},
         headers=env.base_headers,
     )
     assert resp.status_code == 200, resp.text
+    assert resp.json()["caste_id"] in {"ELITE", "MIDDLE", "WORKING"}
     assert env.count("SELECT COUNT(*) FROM accounts WHERE account_id = ?", ("user:newbie",)) == 1
     claim = env.client.post(
         "/auth/claim", json={"actor_id": "newbie"}, headers=env.base_headers

@@ -2028,6 +2028,113 @@ class PlayerAccountResponse(BaseModel):
     positions: Dict[str, float]
     caste_id: str | None = None
 
+_ONBOARDING_TEST_FUNDING_ENV = "IF_ONBOARDING_TEST_FUNDING"
+
+
+def _onboarding_test_funding_enabled() -> bool:
+    """Controlled test-only switch allowing explicit bootstrap funding."""
+    raw = str(os.getenv(_ONBOARDING_TEST_FUNDING_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _onboarding_explicit_funding_allowed(request: Request | None = None) -> bool:
+    """Explicit bootstrap funding is only allowed by controlled test config or admin."""
+    if _onboarding_test_funding_enabled():
+        return True
+    if request is None:
+        return False
+    from ifrontier.services.auth import admin_authorized
+
+    return admin_authorized({str(k).lower(): str(v) for k, v in request.headers.items()})
+
+
+def _canonical_onboarding_player(value: Any) -> tuple[str, str]:
+    """Validate/normalize a player id for onboarding and return ``(plain, account_id)``."""
+    from ifrontier.services.auth import is_reserved_identity
+
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 128 or any(
+        ch.isspace() or ch in "/\\\x00" or ord(ch) < 32 for ch in raw
+    ):
+        raise HTTPException(status_code=400, detail="player_id is invalid")
+    plain = raw
+    if plain.lower().startswith("user:"):
+        plain = plain[len("user:") :].strip()
+    if not plain or any(
+        ch.isspace() or ch in "/\\\x00" or ord(ch) < 32 for ch in plain
+    ):
+        raise HTTPException(status_code=400, detail="player_id is invalid")
+    account_id = f"user:{plain.lower()}"
+    if (
+        is_reserved_identity(raw)
+        or is_reserved_identity(plain)
+        or is_reserved_identity(account_id)
+    ):
+        raise HTTPException(status_code=403, detail="this identity is reserved")
+    return plain, account_id
+
+
+def _onboarding_policy_for_room(
+    room_id: str | None = None,
+) -> tuple[str, tuple[str, ...], Dict[str, float]]:
+    """Effective server-authoritative onboarding rules for the current room."""
+    from ifrontier.domain.players import caste as caste_rules
+    from ifrontier.infra.sqlite.db import room_id_var
+
+    rid = str(room_id if room_id is not None else room_id_var.get() or "default")
+    meta = load_room_meta(rid)
+    settings = meta.game_settings if meta is not None else None
+    try:
+        return caste_rules.resolve_onboarding_policy(
+            mode=(settings.onboarding_mode if settings is not None else None),
+            allowed_castes=(
+                settings.onboarding_allowed_castes if settings is not None else None
+            ),
+            weights=(settings.onboarding_caste_weights if settings is not None else None),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"invalid onboarding configuration: {exc}"
+        ) from exc
+
+
+def _onboarding_existing_access_ok(
+    request: Request | None,
+    *,
+    plain: str,
+    account_id: str,
+) -> bool:
+    """Authorize bootstrap access to an already-existing player account.
+
+    Formal rooms keep first-time onboarding public, but an existing account's
+    snapshot may only be requested with a valid token for that same actor in
+    this room.  Cross-room, missing, invalid or other-player tokens fail
+    (401/403).  Controlled test funding / admin paths may bypass for fixtures.
+    """
+    if _onboarding_explicit_funding_allowed(request):
+        return True
+    from ifrontier.infra.sqlite.db import room_id_var
+    from ifrontier.services.auth import same_actor, token_from_headers, verify_token
+
+    headers = (
+        {str(k).lower(): str(v) for k, v in request.headers.items()}
+        if request is not None
+        else {}
+    )
+    token = token_from_headers(headers)
+    actor = verify_token(token, str(room_id_var.get() or "default")) if token else None
+    if actor is None:
+        raise HTTPException(
+            status_code=401,
+            detail="existing player bootstrap requires a valid player token for this room",
+        )
+    if not same_actor(actor, plain) or not same_actor(actor, account_id):
+        raise HTTPException(
+            status_code=403, detail="player token does not match player_id"
+        )
+    return True
+
+
 
 class PlayerBootstrapRequest(BaseModel):
     player_id: str
@@ -2082,92 +2189,130 @@ async def _warm_player_bootstrap_data(*, player_id: str, account_id: str, prefer
 
 
 @router.post("/players/bootstrap")
-async def players_bootstrap(req: PlayerBootstrapRequest) -> PlayerAccountResponse:
-    # 隔离 author 账号，不允许其作为玩家参与对局逻辑
-    if str(req.player_id).lower() == "author":
-        # 如果是作者，直接返回一个模拟的“管理账户”，不进行数据库持久化
-        return PlayerAccountResponse(
-            player_id="author",
-            account_id="system:author",
-            cash=0.0,
-            positions={},
-            caste_id="ADMIN",
-            equity=0.0,
-            total_assets=0.0,
-            free_margin=0.0,
-        )
+async def players_bootstrap(req: PlayerBootstrapRequest, request: Request = None) -> PlayerAccountResponse:
+    import math
 
-    # 公开入局入口不得铸造系统/管理保留身份（system、author、gm、gm:*、bot:* …）。
-    # 这些身份可能被信任为系统签发者；若允许创建并认领会绕过读/披露/授予边界。
-    from ifrontier.services.auth import is_reserved_identity
+    from ifrontier.domain.players import caste as caste_rules
+    from ifrontier.infra.sqlite.db import transaction
 
-    if is_reserved_identity(req.player_id) or is_reserved_identity(
-        f"user:{str(req.player_id).lower()}"
-    ):
-        raise HTTPException(status_code=403, detail="this identity is reserved")
+    plain, account_id = _canonical_onboarding_player(req.player_id)
+    mode, allowed_castes, caste_weights = _onboarding_policy_for_room()
 
-    # 幂等：如果已存在则返回现有数据，不报错也不重复发放初始资产（除非阶级缺失）
-    account_id = f"user:{str(req.player_id).lower()}"
-    
-    # 检查是否已存在
+    # First-time onboarding stays public, but an existing account's snapshot
+    # may only be read with a valid same-actor token for this room (or the
+    # controlled test/admin funding override).  Check access before validating
+    # client fields so anonymous probes cannot read balances or turn a replay
+    # into another asset grant.
     try:
-        snap = get_snapshot(account_id)
-        # 如果已存在但数据库中没有阶级信息，说明这是个遗留空账户或者只占了个位
-        # 如果请求提供了 caste_id，则补全阶级并补发初始资金（如果当前 cash 为 0 且无持仓）
-        if snap.caste_id is None and req.caste_id is not None:
-            c_cfg = get_caste_config(req.caste_id)
-            bonus_cash = c_cfg.initial_cash if c_cfg else 0.0
-            
-            conn = get_connection()
-            with conn:
-                if snap.cash == 0 and not snap.positions:
-                    conn.execute("UPDATE accounts SET caste_id = ?, cash = ? WHERE account_id = ?", (req.caste_id, bonus_cash, account_id))
-                else:
-                    conn.execute("UPDATE accounts SET caste_id = ? WHERE account_id = ?", (req.caste_id, account_id))
-            snap = get_snapshot(account_id)
-            
-        asyncio.create_task(
-            _warm_player_bootstrap_data(
-                player_id=str(req.player_id),
-                account_id=account_id,
-                preferred_symbols=list((snap.positions or {}).keys()),
-            )
-        )
-            
-        return PlayerAccountResponse(
-            account_id=snap.account_id, 
-            cash=snap.cash, 
-            positions=snap.positions,
-            caste_id=snap.caste_id
-        )
+        existing_snap = get_snapshot(account_id)
     except ValueError:
-        # 不存在则创建
-        pass
+        existing_snap = None
+    if existing_snap is not None:
+        _onboarding_existing_access_ok(request, plain=plain, account_id=account_id)
 
-    # 如果提供 caste_id，优先使用阶级配置；否则回退到显式 initial_cash 或 0。
-    initial_cash = 0.0
-    positions: Dict[str, float] = {}
-    caste_id = req.caste_id
+    raw_caste = req.caste_id
+    requested_caste = str(raw_caste).strip().upper() if raw_caste is not None else ""
+    requested_caste = requested_caste or None
+    if requested_caste is not None:
+        if mode == "draw":
+            raise HTTPException(
+                status_code=400,
+                detail="caste is server-drawn in this room; client caste_id is not accepted",
+            )
+        if caste_rules.get_caste_config(requested_caste) is None:
+            raise HTTPException(status_code=400, detail=f"unknown caste_id: {req.caste_id}")
+        if requested_caste not in allowed_castes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"caste_id {requested_caste} is not allowed in this room",
+            )
+        if (
+            existing_snap is not None
+            and existing_snap.caste_id is not None
+            and str(existing_snap.caste_id).upper() != requested_caste
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="caste_id cannot be changed for an already-onboarded account",
+            )
 
-    if caste_id is not None:
-        cfg = get_caste_config(caste_id)
-        if cfg is not None:
-            initial_cash = cfg.initial_cash
-            positions = cfg.initial_positions
-    if req.initial_cash is not None:
-        initial_cash = req.initial_cash
+    explicit_funding = req.initial_cash is not None
+    if explicit_funding:
+        if not _onboarding_explicit_funding_allowed(request):
+            raise HTTPException(
+                status_code=400,
+                detail="explicit initial_cash is not allowed in formal onboarding",
+            )
+        if not math.isfinite(float(req.initial_cash)) or float(req.initial_cash) < 0:
+            raise HTTPException(
+                status_code=400, detail="initial_cash must be a finite non-negative number"
+            )
 
-    create_account(account_id, owner_type="user", initial_cash=float(initial_cash), caste_id=caste_id)
+    def _pick_caste():
+        if requested_caste is not None:
+            return caste_rules.get_caste_config(requested_caste)
+        return caste_rules.draw_onboarding_caste(
+            allowed_castes=allowed_castes, weights=caste_weights
+        )
 
-    if positions:
-        conn = get_connection()
-        with conn:
-            for symbol, qty in positions.items():
+    # One serialized transaction owns the existence check, draw and grant:
+    # concurrent first-time requests converge on one funded account (never a
+    # double grant), and repeat/bootstrap replay never tops up again.
+    with transaction():
+        try:
+            snap = get_snapshot(account_id)
+        except ValueError:
+            snap = None
+        if snap is None:
+            cfg = _pick_caste()
+            cash = float(req.initial_cash) if explicit_funding else float(cfg.initial_cash)
+            create_account(
+                account_id, owner_type="user", initial_cash=cash, caste_id=cfg.caste_id
+            )
+            if cfg.initial_positions:
+                conn = get_connection()
+                for symbol, qty in cfg.initial_positions.items():
+                    conn.execute(
+                        "INSERT INTO positions(account_id, symbol, quantity) VALUES (?, ?, ?) "
+                        "ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = quantity + excluded.quantity",
+                        (account_id, symbol, qty),
+                    )
+            snap = get_snapshot(account_id)
+        elif snap.caste_id is None:
+            cfg = _pick_caste()
+            conn = get_connection()
+            if snap.cash == 0 and not snap.positions:
+                # Empty legacy/placeholder account: complete onboarding once
+                # with the server-chosen caste and its initial assets (or the
+                # controlled explicit funding).
+                cash = float(req.initial_cash) if explicit_funding else float(cfg.initial_cash)
                 conn.execute(
-                    "INSERT INTO positions(account_id, symbol, quantity) VALUES (?, ?, ?) "
-                    "ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = quantity + excluded.quantity",
-                    (account_id, symbol, qty),
+                    "UPDATE accounts SET caste_id = ?, cash = ? WHERE account_id = ?",
+                    (cfg.caste_id, cash, account_id),
                 )
+                if cfg.initial_positions:
+                    for symbol, qty in cfg.initial_positions.items():
+                        conn.execute(
+                            "INSERT INTO positions(account_id, symbol, quantity) VALUES (?, ?, ?) "
+                            "ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = quantity + excluded.quantity",
+                            (account_id, symbol, qty),
+                        )
+            else:
+                # A legacy pre-funded account without caste only receives a
+                # server-assigned caste; bootstrap never adds assets to it.
+                conn.execute(
+                    "UPDATE accounts SET caste_id = ? WHERE account_id = ?",
+                    (cfg.caste_id, account_id),
+            snap = get_snapshot(account_id)
+                )
+    asyncio.create_task(
+        _warm_player_bootstrap_data(
+            player_id=str(plain),
+            account_id=account_id,
+            preferred_symbols=list((snap.positions or {}).keys()),
+        )
+    )
+
 
     # 确保 SQLite 中存在该玩家 User 记录，供新闻传播使用。
     try:
@@ -2176,30 +2321,27 @@ async def players_bootstrap(req: PlayerBootstrapRequest) -> PlayerAccountRespons
     except Exception:
         pass
 
-    snap = get_snapshot(account_id)
-    asyncio.create_task(
-        _warm_player_bootstrap_data(
-            player_id=str(req.player_id),
-            account_id=account_id,
-            preferred_symbols=list((snap.positions or {}).keys()),
-        )
-    )
     return PlayerAccountResponse(
-        account_id=snap.account_id, 
-        cash=snap.cash, 
+        account_id=snap.account_id,
+        cash=snap.cash,
         positions=snap.positions,
-        caste_id=snap.caste_id
+        caste_id=snap.caste_id,
     )
 
 
 @router.get("/players/{player_id}/account")
 async def get_player_account(player_id: str) -> PlayerAccountResponse:
-    account_id = f"user:{str(player_id).lower()}"
+    # Read-only view: never create placeholder accounts on GET (that would
+    # leave an anonymous zero-cash account and complicate onboarding/replays).
+    raw = str(player_id or "").strip()
+    plain = raw[len("user:") :] if raw.lower().startswith("user:") else raw
+    if not plain:
+        raise HTTPException(status_code=404, detail="player account not found")
+    account_id = f"user:{plain.lower()}"
     try:
         snap = get_snapshot(account_id)
     except ValueError:
-        create_account(account_id, owner_type="user", initial_cash=0.0)
-        snap = get_snapshot(account_id)
+        raise HTTPException(status_code=404, detail="player account not found")
     return PlayerAccountResponse(
         account_id=snap.account_id, 
         cash=snap.cash, 
@@ -2216,8 +2358,6 @@ class RoomJoinRequest(BaseModel):
 class RoomJoinResponse(BaseModel):
     status: str          # "needs_onboarding" | "already_onboarded"
     caste_id: str | None = None
-    cash: float = 0.0
-    positions: Dict[str, float] = {}
 
 
 @router.post("/rooms/join")
@@ -2227,23 +2367,15 @@ async def room_join(req: RoomJoinRequest) -> RoomJoinResponse:
     - 如果该房间 DB 中已存在该玩家的账户且有 caste_id → already_onboarded
     - 否则 → needs_onboarding
     """
-    account_id = f"user:{str(req.player_id).lower()}"
-    
-    # 确保玩家在 news_users 表中存在，这样才能收到广播新闻
-    try:
-        from ifrontier.infra.sqlite import news as news_db
-        news_db.create_user(account_id)
-    except Exception:
-        pass
-    
+    plain, account_id = _canonical_onboarding_player(req.player_id)
     try:
         snap = get_snapshot(account_id)
+            # Public onboarding probe: status/caste only, never balances or
+            # positions (those belong to the authenticated account view).
         if snap.caste_id:
             return RoomJoinResponse(
                 status="already_onboarded",
                 caste_id=snap.caste_id,
-                cash=snap.cash,
-                positions=dict(snap.positions or {}),
             )
     except ValueError:
         pass

@@ -1,10 +1,11 @@
 import json
+import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 class NewsStoreChainTreeNode(BaseModel):
     node_id: str
@@ -55,6 +56,90 @@ class RoomGameSettings(BaseModel):
     game_clock_anchor_logical_utc: Optional[str] = None
     game_clock_anchor_speed_multiplier: Optional[float] = None
     news_store_items: List[RoomNewsStoreItemConfig] = Field(default_factory=list)
+    # Formal onboarding is server-authoritative.  ``onboarding_mode`` defaults
+    # to "draw" (server-side lot); "choose" is an explicit room rule that lets
+    # the client pick only from ``onboarding_allowed_castes``.  Weights default
+    # to the server's 0.1 ELITE / 0.3 MIDDLE / 0.6 WORKING odds.
+    onboarding_mode: Optional[str] = None
+    onboarding_allowed_castes: Optional[List[str]] = None
+    onboarding_caste_weights: Optional[Dict[str, float]] = None
+
+    @field_validator("onboarding_mode")
+    @classmethod
+    def _validate_onboarding_mode(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        mode = str(value).strip().lower()
+        if mode not in ("draw", "choose"):
+            raise ValueError("onboarding_mode must be 'draw' or 'choose'")
+        return mode
+
+    @field_validator("onboarding_allowed_castes")
+    @classmethod
+    def _validate_onboarding_allowed_castes(cls, value: Any) -> Optional[List[str]]:
+        if value is None:
+            return None
+        from ifrontier.domain.players.caste import get_caste_config
+
+        normalized: List[str] = []
+        seen: set[str] = set()
+        for item in value:
+            cid = str(item or "").strip().upper()
+            if not cid or get_caste_config(cid) is None:
+                raise ValueError(f"unknown caste in onboarding_allowed_castes: {item!r}")
+            if cid not in seen:
+                seen.add(cid)
+                normalized.append(cid)
+        if not normalized:
+            raise ValueError("onboarding_allowed_castes must not be empty")
+        return normalized
+
+    @field_validator("onboarding_caste_weights")
+    @classmethod
+    def _validate_onboarding_caste_weights(cls, value: Any) -> Optional[Dict[str, float]]:
+        if value is None:
+            return None
+        from ifrontier.domain.players.caste import get_caste_config
+
+        normalized: Dict[str, float] = {}
+        for raw_key, raw_weight in value.items():
+            cid = str(raw_key or "").strip().upper()
+            if not cid or get_caste_config(cid) is None:
+                raise ValueError(f"unknown caste in onboarding_caste_weights: {raw_key!r}")
+            try:
+                weight = float(raw_weight)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid onboarding weight for {raw_key!r}: {raw_weight!r}"
+                ) from exc
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(
+                    f"onboarding weight for {raw_key!r} must be finite and >= 0"
+                )
+            normalized[cid] = weight
+        if not normalized or sum(normalized.values()) <= 0:
+            raise ValueError("onboarding_caste_weights needs at least one positive weight")
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_onboarding_policy(self) -> "RoomGameSettings":
+        from ifrontier.domain.players.caste import DEFAULT_CASTE_IDS
+
+        if self.onboarding_mode == "choose" and not self.onboarding_allowed_castes:
+            raise ValueError("onboarding_mode='choose' requires onboarding_allowed_castes")
+        allowed = list(self.onboarding_allowed_castes or DEFAULT_CASTE_IDS)
+        if self.onboarding_caste_weights is not None:
+            unknown = sorted(set(self.onboarding_caste_weights) - set(allowed))
+            if unknown:
+                raise ValueError(
+                    "onboarding_caste_weights keys must be within onboarding_allowed_castes; "
+                    f"unexpected: {unknown}"
+                )
+            if sum(self.onboarding_caste_weights.get(cid, 0.0) for cid in allowed) <= 0:
+                raise ValueError(
+                    "onboarding_caste_weights for allowed castes must sum to > 0"
+                )
+        return self
 
 
 class RoomMeta(BaseModel):

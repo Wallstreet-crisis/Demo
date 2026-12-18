@@ -111,8 +111,6 @@ export type RoomJoinRequest = {
 export type RoomJoinResponse = {
   status: 'needs_onboarding' | 'already_onboarded'
   caste_id: string | null
-  cash: number
-  positions: Record<string, number>
 }
 
 export type AccountValuationResponse = {
