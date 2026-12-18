@@ -6,6 +6,9 @@ from typing import Any, Dict, List, Optional
 
 from ifrontier.infra.sqlite import news_mutation as mut_db
 from ifrontier.infra.sqlite.db import get_connection
+from ifrontier.services import news_patch
+from ifrontier.services.news_intelligence import visible_text_polarity
+from ifrontier.services.news_mutation_claims import claim_change_view, claim_panel_text
 from ifrontier.services.news_mutation_core import (
     _card_kind,
     _card_row,
@@ -25,6 +28,48 @@ from ifrontier.services.news_mutation_pricing import (
     _GENERIC_VARIANT_ERROR,
     _max_window_units,
 )
+
+
+def claim_change_between_rows(
+    parent_row: Dict[str, Any],
+    child_row: Dict[str, Any],
+    *,
+    hidden: bool = False,
+) -> Dict[str, Any]:
+    """Claim-layer change metadata for one version layer.
+
+    Only called with ``hidden=True`` when the actor may not read both sides;
+    in that case no claim content, count or digest is returned.  When both
+    sides are readable the fixed claim panels and the deterministic billing
+    breakdown (including any direction waiver) are shown, so inspectors and
+    chain readers see exactly what a structured-claim edit changed.
+    """
+    if hidden:
+        return {"hidden": True}
+    parent_id = str(parent_row.get("variant_id") or "")
+    child_id = str(child_row.get("variant_id") or "")
+    parent_claim, _parent_text, _parent_digest = _claim_parts(parent_id)
+    child_claim, _child_text, _child_digest = _claim_parts(child_id)
+    parent_text = str(parent_row.get("text") or "")
+    child_text = str(child_row.get("text") or "")
+    meta = mut_db.get_version_meta(child_id)
+    if meta is not None:
+        diff = meta.get("diff") if isinstance(meta.get("diff"), dict) else {}
+        if "edit_units" in diff:
+            text_edit_units = int(diff.get("edit_units") or 0)
+        else:
+            # Legacy/incomplete metadata: recompute the body-text edit so the
+            # direction waiver still sees the real visible text change.
+            text_edit_units = int(news_patch.edit_distance(parent_text, child_text))
+    else:
+        text_edit_units = int(news_patch.edit_distance(parent_text, child_text))
+    return claim_change_view(
+        parent_claim,
+        child_claim,
+        parent_text_polarity=visible_text_polarity(parent_text),
+        child_text_polarity=visible_text_polarity(child_text),
+        text_edit_units=text_edit_units,
+    )
 
 
 class VersionViewsMixin:
@@ -59,6 +104,7 @@ class VersionViewsMixin:
             "published_at": _iso_row_time(row),
             "visible_claim": claim,
             "claim_text": claim_text,
+            "claim_panel": claim_panel_text(claim),
             "can_mutate": True,
         }
 
@@ -83,6 +129,26 @@ class VersionViewsMixin:
         card = _card_row(str(row.get("card_id") or ""))
         detail = self._variant_view(actor, row, card=card)
         self._redact_hidden_parent(actor, detail)
+        if parent_row is None:
+            claim_change: Dict[str, Any] = {
+                "hidden": False,
+                "changed": False,
+                "units": 0,
+                "waived_units": 0,
+                "charged_units": 0,
+                "text_edit_units": 0,
+                "total_edit_units": 0,
+                "before_panel": "",
+                "after_panel": "",
+                "before_claim_text": "",
+                "after_claim_text": "",
+                "direction_changes": [],
+                "atoms": [],
+            }
+        elif parent_readable:
+            claim_change = claim_change_between_rows(parent_row, row)
+        else:
+            claim_change = {"hidden": True}
         detail.update(
             {
                 "depth": depth,
@@ -108,6 +174,7 @@ class VersionViewsMixin:
                     "max_window_units": _max_window_units(),
                 },
                 "can_inspect": bool(parent_id and not missing and depth > 0),
+                "claim_change": claim_change,
             }
         )
         return detail
@@ -149,10 +216,25 @@ class VersionViewsMixin:
             parent_row = chain[parent_idx]
             both_readable = readable_flags[child_idx] and readable_flags[parent_idx]
             if not both_readable:
-                patch_trace.append({"layer": layer, "hidden": True, "inspectable": True})
+                patch_trace.append(
+                    {
+                        "layer": layer,
+                        "hidden": True,
+                        "inspectable": True,
+                        "claim_change": {"hidden": True},
+                    }
+                )
                 continue
             meta = mut_db.get_version_meta(str(child_row.get("variant_id") or ""))
             diff = meta.get("diff") if meta else {}
+            claim_change = claim_change_between_rows(parent_row, child_row)
+            text_units = int(claim_change.get("text_edit_units") or 0)
+            claim_charged = int(claim_change.get("charged_units") or 0)
+            total_units = (
+                int(meta.get("edit_units") or 0)
+                if meta is not None
+                else text_units + claim_charged
+            )
             patch_trace.append(
                 {
                     "layer": layer,
@@ -163,7 +245,12 @@ class VersionViewsMixin:
                     "parent_variant_id": str(parent_row.get("variant_id") or ""),
                     "editor_id": str(child_row.get("author_id") or ""),
                     "created_at": _iso_row_time(child_row),
-                    "edit_units": int(meta.get("edit_units") or 0) if meta else 0,
+                    "edit_units": total_units,
+                    "text_edit_units": text_units,
+                    "claim_edit_units": int(claim_change.get("units") or 0),
+                    "claim_waived_units": int(claim_change.get("waived_units") or 0),
+                    "claim_charged_units": claim_charged,
+                    "claim_change": claim_change,
                     "diff": {
                         "digest": str((meta or {}).get("diff_digest") or diff.get("digest") or ""),
                         "insert": int(diff.get("insert") or 0),

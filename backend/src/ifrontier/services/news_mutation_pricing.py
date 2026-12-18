@@ -3,6 +3,19 @@
 Kept separate from the service so the formula, rounding and environment
 configuration have one small, reviewable home.  Every value is read per call
 so tests can monkeypatch environment variables.
+
+Mutation units now cover both visible layers of a version:
+
+* body-text units are the visible grapheme edit distance (``news_patch``);
+* claim-panel units are the deterministic structured-claim edit units and
+  author-written free-text claim edits (``news_mutation_claims``), minus the
+  direction waiver when the body-text edit already expresses the same
+  direction change.
+
+Both share the same per-player, per-source-file cumulative sequence, so the
+existing ``F(n+k) - F(n)`` formula and configuration remain unchanged.  There
+is no per-symbol, price-impact or severity multiplier.  Inspection still
+counts only visible character windows.
 """
 
 from __future__ import annotations
@@ -19,7 +32,7 @@ from ifrontier.services.game_time import economic_now, parse_time_utc
 MUTATION_OP = OP_MUTATE
 INSPECTION_OP = OP_INSPECT
 _BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
-_PRICING_VERSION = "cumulative-cents-v1"
+_PRICING_VERSION = "cumulative-cents-v2"
 _GENERIC_PARENT_ERROR = "parent variant not found"
 _GENERIC_VARIANT_ERROR = "variant not accessible"
 _GENERIC_QUOTE_ERROR = "quote does not match submitted content; re-quote required"
@@ -134,7 +147,8 @@ class PricingPolicy:
         return {
             "version": _PRICING_VERSION,
             "op_type": self.op_type,
-            "unit": "visible_grapheme_edit",
+            "unit": "visible_edit_unit",
+            "claim_panel_included": self.op_type == MUTATION_OP,
             "first_char_cash": float(self.first_char_cash),
             "growth_ratio": float(self.growth_ratio),
             "first_char_cents": int(self.first_char_cents),

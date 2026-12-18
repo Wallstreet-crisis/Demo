@@ -525,7 +525,17 @@ def test_visible_claim_channel_rejects_hidden_fields_and_reaches_robot(mutation_
     child_id = good.json()["new_variant_id"]
     assert good.json()["claim_text"] == "作者主张：两条主干已断"
     assert good.json()["visible_claim"]["impact_map"] == {"BLUEGOLD": "DOWN"}
-    assert good.json()["cost_cents"] == 100  # "。" -> "！" = 1 unit
+    # Visible claim edits are now priced: "。" -> "！" = 1 text unit; the
+    # structured impact_map entry (1), author-written summary (11 graphemes)
+    # and author self-reported ttl_seconds (1) add 13 claim-panel units.
+    # The neutral text cannot explain a direction flip, so nothing is waived.
+    assert good.json()["text_edit_units"] == 1
+    assert good.json()["claim_edit_units"] == 13
+    assert good.json()["claim_waived_units"] == 0
+    assert good.json()["edit_units"] == 14
+    assert good.json()["cost_cents"] == 1638300  # F(14) = 16383 cash
+    assert good.json()["claim_panel"].startswith("【结构化主张】")
+    assert "BLUEGOLD 看跌 (DOWN)" in good.json()["claim_panel"]
 
     calls = _capture_bot_inputs(monkeypatch)
     runner = _runner(env)

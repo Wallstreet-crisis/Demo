@@ -185,6 +185,7 @@ def create_root_news(
     deliver_to: Iterable[str] = (),
     tags: Iterable[str] = ("test",),
     grant_ownership: bool = True,
+    visible_claim: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, str]:
     """Create a private card + root version readable by ``deliver_to``.
 
@@ -201,7 +202,12 @@ def create_root_news(
         tags=list(tags),
         actor_id=owner,
     )
-    root_id, _ = svc.emit_variant(card_id=card_id, author_id=owner, text=text)
+    root_id, _ = svc.emit_variant(
+        card_id=card_id,
+        author_id=owner,
+        text=text,
+        visible_claim=visible_claim,
+    )
     if grant_ownership:
         svc.grant_ownership(card_id=card_id, to_user_id=owner, granter_id="system")
     for recipient in deliver_to:

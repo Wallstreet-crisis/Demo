@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ifrontier.services.news_mutation_claims import (
     ClaimValidationError,
+    claim_panel_text,
+    default_claim_text,
     normalize_direction,
     normalize_visible_claim,
 )
@@ -38,6 +40,7 @@ class NewsSignal:
     source_group: str = ""
     claim_text_conflict: bool = False
     visible_claim_text: str = ""
+    visible_claim_panel: str = ""
 
 
 @dataclass
@@ -71,18 +74,26 @@ class ReaderView:
     symbols: Tuple[str, ...] = ()
     visible_claim: Optional[Dict[str, Any]] = None
     claim_text: str = ""
+    claim_panel: str = ""
     parent_variant_id: Optional[str] = None
     published_at: str = ""
 
     def robot_news_text(self) -> str:
-        """Visible text plus the author's visible claim, if one was published."""
+        """Visible body text + author summary + fixed structured-claim panel.
+
+        The structured panel is appended independently of the summary so a
+        custom ``claim_text`` can never hide or override a structured
+        recommendation (design 21 section 10).
+        """
         text = str(self.text or "")
+        parts: List[str] = [text] if text else []
         claim_text = str(self.claim_text or "").strip()
-        if not claim_text:
-            return text
-        if claim_text in text:
-            return text
-        return f"{text}\n{claim_text}" if text else claim_text
+        if claim_text and claim_text not in text:
+            parts.append(claim_text)
+        panel = str(self.claim_panel or "").strip() or claim_panel_text(self.visible_claim)
+        if panel and panel not in text and panel not in claim_text:
+            parts.append(panel)
+        return "\n".join(parts)
 
 
 # Deterministic visible-text polarity.  This is deliberately a small,
@@ -97,6 +108,7 @@ _NEGATIVE_TERMS: Tuple[str, ...] = tuple(
             "爆炸", "挤兑", "崩盘", "停产", "召回", "失败", "下调", "利空", "风险",
             "取消", "撤回", "终止", "拒绝", "延误", "延迟", "推迟", "削减", "裁员",
             "制裁", "处罚", "罚款", "断", "跌", "停",
+            "看跌", "看空", "做空", "卖出", "减持", "抛售",
             "outage", "shutdown", "default", "bankrupt", "lawsuit", "suspend",
             "bearish", "negative", "attack", "recall", "crisis", "crash", "drop",
             "fall", "halt", "leak", "loss", "probe", "fail", "down", "war", "ban",
@@ -110,6 +122,7 @@ _POSITIVE_TERMS: Tuple[str, ...] = tuple(
         {
             "恢复", "完好", "正常", "盈利", "增长", "成功", "突破", "签约", "订单",
             "上涨", "利好", "稳定", "安全", "上升", "改善", "超预期",
+            "看涨", "看多", "做多", "买入", "增持",
             "recovery", "breakthrough", "positive", "improve", "growth", "profit",
             "success", "stable", "order", "gain", "rise", "safe", "bull", "beat",
             "up", "deal",
@@ -188,34 +201,74 @@ def _claim_direction_score(claim: Optional[Dict[str, Any]]) -> Optional[float]:
     return None
 
 
+def _summary_polarity(view: ReaderView) -> float:
+    """Visible polarity of an author-written summary only.
+
+    The auto-derived summary (``default_claim_text``) is a restatement of the
+    structured fields and is deliberately excluded, so it can neither
+    double-count a direction nor manufacture a conflict.
+    """
+    claim = view.visible_claim or {}
+    text = str(view.claim_text or "").strip()
+    if not text or text == default_claim_text(claim):
+        return 0.0
+    return visible_text_polarity(text)
+
+
 def _reader_direction_map(view: ReaderView) -> Tuple[Dict[str, float], bool]:
-    """Public claim first, visible-text polarity otherwise; no hidden truth."""
+    """Structured public claim first, visible text polarity otherwise; no hidden truth.
+
+    * ``impact_map`` is the author's per-symbol structured statement; a
+      top-level ``direction`` fills card symbols not listed in ``impact_map``.
+    * With no structured direction, the visible body text polarity is used
+      (unchanged from the pre-claim behavior).  A summary without structured
+      fields is readable prose; it never overrides the body's deterministic
+      polarity and is never auto-extracted into a direction on its own.
+    * ``conflict`` is true when the body text or a custom summary visibly
+      contradicts the structured claim.  The claim's ``intensity``,
+      ``market_bias`` and ``ttl_seconds`` are author self-reports and never
+      enter the direction map or system strength.
+    """
     symbols = [str(symbol).upper() for symbol in view.symbols if str(symbol or "").strip()]
     claim = view.visible_claim or {}
     impact_map = claim.get("impact_map") if isinstance(claim.get("impact_map"), dict) else {}
-    text_score = visible_text_polarity(view.text)
+    direction_field = (
+        normalize_direction(claim.get("direction")) if claim.get("direction") is not None else None
+    )
+    body_score = visible_text_polarity(view.text)
+    summary_score = _summary_polarity(view)
     claim_score = _claim_direction_score(claim)
+    structured = claim_score is not None
     direction_map: Dict[str, float] = {}
     for symbol, direction in (impact_map or {}).items():
         direction_map[str(symbol).upper()] = NewsIntelligenceEngine._direction_to_score(direction)
     if not symbols:
         symbols = list(direction_map.keys())
     if direction_map:
-        fallback = claim_score if claim_score is not None else text_score
         for symbol in symbols:
-            direction_map.setdefault(symbol, float(fallback))
+            if symbol in direction_map:
+                continue
+            if direction_field is not None:
+                direction_map[symbol] = NewsIntelligenceEngine._direction_to_score(direction_field)
+            elif claim_score is not None:
+                direction_map[symbol] = float(claim_score)
+            else:
+                direction_map[symbol] = float(body_score)
     else:
-        base = claim_score if claim_score is not None else text_score
+        if claim_score is not None:
+            base = float(claim_score)
+        else:
+            base = float(body_score)
         for symbol in symbols:
-            direction_map[symbol] = float(base)
-    effective_claim = direction_map and claim_score is not None
-    text_conflict = bool(
-        effective_claim
-        and abs(text_score) > 0.15
-        and claim_score is not None
-        and text_score * claim_score < 0
-        and any(abs(value) > 0.15 for value in direction_map.values())
-    )
+            direction_map[symbol] = base
+    text_conflict = False
+    if structured and claim_score is not None and any(
+        abs(value) > 0.15 for value in direction_map.values()
+    ):
+        if abs(body_score) > 0.15 and body_score * claim_score < 0:
+            text_conflict = True
+        if abs(summary_score) > 0.15 and summary_score * claim_score < 0:
+            text_conflict = True
     return direction_map, text_conflict
 
 
@@ -224,6 +277,7 @@ def build_reader_view(*, variant_id: str, ctx: Dict[str, Any] | None) -> ReaderV
     source = dict(ctx or {})
     claim: Optional[Dict[str, Any]] = None
     claim_text = str(source.get("claim_text") or "")
+    claim_panel = ""
     raw_claim = source.get("visible_claim")
     if isinstance(raw_claim, dict) and raw_claim:
         try:
@@ -233,6 +287,7 @@ def build_reader_view(*, variant_id: str, ctx: Dict[str, Any] | None) -> ReaderV
         if normalized is not None:
             claim = normalized["claim"]
             claim_text = normalized["claim_text"]
+            claim_panel = normalized["claim_panel"]
     elif claim_text:
         claim_text = claim_text.strip()
     raw_symbols = source.get("symbols") or []
@@ -259,6 +314,7 @@ def build_reader_view(*, variant_id: str, ctx: Dict[str, Any] | None) -> ReaderV
         symbols=tuple(symbols),
         visible_claim=claim,
         claim_text=claim_text,
+        claim_panel=claim_panel,
         parent_variant_id=(str(source.get("parent_variant_id")) if source.get("parent_variant_id") else None),
         published_at=str(source.get("published_at") or ""),
     )
@@ -288,6 +344,12 @@ class NewsIntelligenceEngine:
         force: bool,
         now: datetime | None = None,
     ) -> NewsSignal:
+        """Trusted system-path signal builder (``truth_payload`` overrides).
+
+        Kept for internal/system callers and legacy tests; the robot reader
+        chain uses ``build_reader_signal`` and never passes hidden truth here.
+        Player-supplied claim fields are not routed through this builder.
+        """
         now = now or datetime.now(timezone.utc)
         payload = truth_payload or {}
         news_kind = str(payload.get("kind") or "UNKNOWN").upper()
@@ -393,6 +455,14 @@ class NewsIntelligenceEngine:
         plot facts are never consulted.  Same-source versions (root card id)
         share a cluster so forwards/retellings/rewrites of one source cannot
         masquerade as independent witnesses.
+
+        Player-supplied ``intensity``, ``market_bias`` and ``ttl_seconds`` in
+        the visible claim are author self-reports: they are displayed to
+        readers (see ``claim_panel_text``) but never set system shock
+        strength, market bias or TTL here.  Strength and TTL come from the
+        existing system parameters: card kind, ``force`` and the reader's own
+        strategy (``symbol_outlook``); a visible text/claim contradiction
+        only discounts intensity.
         """
         now = now or datetime.now(timezone.utc)
         direction_map, text_conflict = _reader_direction_map(view)
@@ -404,9 +474,9 @@ class NewsIntelligenceEngine:
             source_type = "bot"
         force_level = "HARD" if force else "NONE"
 
-        if "market_bias" in claim:
-            market_bias = float(claim.get("market_bias") or 0.0)
-        elif news_kind in {"WORLD_EVENT", "MAJOR_EVENT"} and any(
+        # System-derived market bias only; claim.market_bias is an author
+        # self-report and is ignored for signal strength.
+        if news_kind in {"WORLD_EVENT", "MAJOR_EVENT"} and any(
             abs(value) > 1e-9 for value in direction_map.values()
         ):
             market_bias = 0.2 if sum(direction_map.values()) >= 0 else -0.2
@@ -421,20 +491,18 @@ class NewsIntelligenceEngine:
             news_kind=news_kind,
             mutation_depth=view.mutation_depth,
         )
-        if "intensity" in claim:
-            intensity = float(claim.get("intensity") or 0.0)
-        else:
-            intensity = self._intensity(
-                news_kind=news_kind, force_level=force_level, news_text=view.text
-            )
+        # System-derived intensity only; claim.intensity is an author
+        # self-report and never sets shock strength.
+        intensity = self._intensity(
+            news_kind=news_kind, force_level=force_level, news_text=view.text
+        )
         if text_conflict:
             # Visible text and the published claim contradict each other;
             # readers can see the conflict, so the signal is weaker.
             intensity = max(0.1, intensity * 0.75)
-        if "ttl_seconds" in claim:
-            ttl_seconds = int(claim.get("ttl_seconds") or self._ttl_by_kind(news_kind))
-        else:
-            ttl_seconds = self._ttl_by_kind(news_kind)
+        # System-derived TTL only; a claimant cannot extend or shorten the
+        # system's attention window through claim.ttl_seconds.
+        ttl_seconds = self._ttl_by_kind(news_kind)
 
         if view.source_group:
             targets = ",".join(sorted(direction_map.keys() or [str(s) for s in view.symbols]))
@@ -467,6 +535,7 @@ class NewsIntelligenceEngine:
             source_group=str(view.source_group or ""),
             claim_text_conflict=bool(text_conflict),
             visible_claim_text=str(view.claim_text or ""),
+            visible_claim_panel=str(view.claim_panel or claim_panel_text(claim)),
         )
 
     def symbol_outlook(

@@ -13,6 +13,7 @@ permissions and billing cannot be bypassed.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
@@ -21,7 +22,14 @@ from ifrontier.infra.sqlite import news_mutation as mut_db
 from ifrontier.infra.sqlite.db import get_connection, transaction
 from ifrontier.infra.sqlite.ledger import spend_cash
 from ifrontier.services import news_patch
+from ifrontier.services.news_intelligence import visible_text_polarity
 from ifrontier.services.news import NewsService
+from ifrontier.services.news_mutation_claims import (
+    claim_billing,
+    claim_change_view,
+    claim_digest as claim_content_digest,
+    claim_panel_text,
+)
 from ifrontier.services.news_mutation_core import (
     InspectionOutcome,
     MutationOutcome,
@@ -55,7 +63,52 @@ from ifrontier.services.news_mutation_pricing import (
     _parse_iso,
     _pricing_for,
 )
-from ifrontier.services.news_mutation_views import VersionViewsMixin
+from ifrontier.services.news_mutation_views import (
+    VersionViewsMixin,
+    claim_change_between_rows,
+)
+
+
+@dataclass
+class _BilledMutationOutcome(MutationOutcome):
+    """``MutationOutcome`` plus the visible claim-layer billing trace.
+
+    Kept here (rather than editing the lead-owned core dataclass) so the
+    existing core contract stays untouched; it is still a ``MutationOutcome``.
+    """
+
+    claim_panel: str = ""
+    text_edit_units: int = 0
+    claim_edit_units: int = 0
+    claim_waived_units: int = 0
+    claim_charged_units: int = 0
+    claim_change: Dict[str, Any] = field(default_factory=dict)
+
+    def public(self) -> Dict[str, Any]:
+        payload = super().public()
+        payload.update(
+            {
+                "claim_panel": self.claim_panel,
+                "text_edit_units": int(self.text_edit_units),
+                "claim_edit_units": int(self.claim_edit_units),
+                "claim_waived_units": int(self.claim_waived_units),
+                "claim_charged_units": int(self.claim_charged_units),
+                "claim_change": self.claim_change,
+            }
+        )
+        return payload
+
+
+@dataclass
+class _BilledInspectionOutcome(InspectionOutcome):
+    """``InspectionOutcome`` plus readable-layer claim-change metadata."""
+
+    claim_change: Dict[str, Any] = field(default_factory=dict)
+
+    def public(self) -> Dict[str, Any]:
+        payload = super().public()
+        payload["claim_change"] = self.claim_change
+        return payload
 
 
 class NewsMutationService(VersionViewsMixin):
@@ -64,24 +117,100 @@ class NewsMutationService(VersionViewsMixin):
 
     # -- mutation quote -----------------------------------------------------
 
-    def _prepare_mutation(self, *, actor: str, parent_variant_id: str, new_text: Any, visible_claim: Any):
+    def _prepare_mutation_detail(
+        self, *, actor: str, parent_variant_id: str, new_text: Any, visible_claim: Any
+    ) -> Dict[str, Any]:
+        """Validate one mutation and price its visible text + claim-panel edits.
+
+        The body text and the structured claim panel are both visible, so both
+        enter the same cumulative edit-unit count.  The only exception is the
+        deterministic direction waiver in ``claim_billing``: when the body-text
+        edit itself flips visible polarity and parent/child structured
+        directions both agree with their respective body polarity, the
+        direction atom's unit is not charged twice.  A claim-only edit is
+        accepted when its claim-panel units are positive; an unchanged body and
+        unchanged claim is rejected as ``NO_VISIBLE_CHANGE``.
+        """
         parent = _variant_row(parent_variant_id)
         if parent is None or not parent.get("card_id") or not can_read_variant(actor, parent):
             raise NewsMutationError(_GENERIC_PARENT_ERROR, status_code=404, code="PARENT_NOT_ACCESSIBLE")
         source_id = str(parent["card_id"])
+        parent_id = str(parent["variant_id"])
         parent_text = str(parent.get("text") or "")
         text = str(new_text if new_text is not None else "")
         max_text = _max_text_units()
         if len(parent_text) > max_text or len(text) > max_text:
             raise NewsMutationError("text too long for mutation", code="TEXT_TOO_LONG")
         max_units = _pricing_for(MUTATION_OP).max_units
-        edit_units = news_patch.edit_distance(parent_text, text, max_units=max_units)
+        text_edit_units = news_patch.edit_distance(parent_text, text, max_units=max_units)
+        if text_edit_units > max_units:
+            raise NewsMutationError("edit exceeds maximum units", code="EDIT_TOO_LARGE")
+        if text_edit_units <= 0:
+            # Invisible formatting-only differences are not a visible text
+            # edit; keep the parent's visible text byte-for-byte so an
+            # accepted claim-only version cannot smuggle invisible body text.
+            text_edit_units = 0
+            text = parent_text
+        claim, claim_text, claim_digest = _normalize_claim_for_write(visible_claim)
+        parent_claim, _parent_claim_text, _parent_claim_digest = _claim_parts(parent_id)
+        parent_polarity = visible_text_polarity(parent_text)
+        child_polarity = visible_text_polarity(text)
+        billing = claim_billing(
+            parent_claim,
+            claim,
+            parent_text_polarity=parent_polarity,
+            child_text_polarity=child_polarity,
+            text_edit_units=text_edit_units,
+        )
+        edit_units = int(billing["total_edit_units"])
         if edit_units > max_units:
             raise NewsMutationError("edit exceeds maximum units", code="EDIT_TOO_LARGE")
         if edit_units <= 0:
             raise NewsMutationError("no visible change; no new version was created", code="NO_VISIBLE_CHANGE")
-        claim, claim_text, claim_digest = _normalize_claim_for_write(visible_claim)
-        return parent, source_id, parent_text, text, edit_units, (claim, claim_text, claim_digest)
+        claim_change = claim_change_view(
+            parent_claim,
+            claim,
+            parent_text_polarity=parent_polarity,
+            child_text_polarity=child_polarity,
+            text_edit_units=text_edit_units,
+        )
+        return {
+            "parent": parent,
+            "parent_id": parent_id,
+            "source_id": source_id,
+            "parent_text": parent_text,
+            "text": text,
+            "text_edit_units": int(text_edit_units),
+            "edit_units": int(edit_units),
+            "claim": claim,
+            "claim_text": claim_text,
+            "claim_digest": claim_digest,
+            "claim_panel": claim_panel_text(claim),
+            "parent_claim": parent_claim,
+            "claim_billing": billing,
+            "claim_change": claim_change,
+        }
+
+    def _prepare_mutation(self, *, actor: str, parent_variant_id: str, new_text: Any, visible_claim: Any):
+        """Backward-compatible tuple view used by the design-21 experiment.
+
+        ``edit_units`` is now the **total** chargeable visible edit units
+        (body text + claim panel after the direction waiver).
+        """
+        detail = self._prepare_mutation_detail(
+            actor=actor,
+            parent_variant_id=parent_variant_id,
+            new_text=new_text,
+            visible_claim=visible_claim,
+        )
+        return (
+            detail["parent"],
+            detail["source_id"],
+            detail["parent_text"],
+            detail["text"],
+            detail["edit_units"],
+            (detail["claim"], detail["claim_text"], detail["claim_digest"]),
+        )
 
     def quote_mutation(
         self,
@@ -94,14 +223,25 @@ class NewsMutationService(VersionViewsMixin):
     ) -> Dict[str, Any]:
         actor = _actor(editor_id)
         now_dt = _now_dt(now)
-        parent, source_id, parent_text, text, edit_units, (claim, claim_text, claim_digest) = (
-            self._prepare_mutation(
-                actor=actor,
-                parent_variant_id=parent_variant_id,
-                new_text=new_text,
-                visible_claim=visible_claim,
-            )
+        detail = self._prepare_mutation_detail(
+            actor=actor,
+            parent_variant_id=parent_variant_id,
+            new_text=new_text,
+            visible_claim=visible_claim,
         )
+        parent = detail["parent"]
+        parent_id = detail["parent_id"]
+        source_id = detail["source_id"]
+        parent_text = detail["parent_text"]
+        text = detail["text"]
+        edit_units = detail["edit_units"]
+        text_edit_units = detail["text_edit_units"]
+        claim = detail["claim"]
+        claim_text = detail["claim_text"]
+        claim_digest = detail["claim_digest"]
+        claim_panel = detail["claim_panel"]
+        billing = detail["claim_billing"]
+        claim_change = detail["claim_change"]
         policy = _pricing_for(MUTATION_OP)
         player_key = _player_key(actor)
         units_before = mut_db.get_progress(player_key, source_id, MUTATION_OP)
@@ -119,7 +259,7 @@ class NewsMutationService(VersionViewsMixin):
             "account_id": player_key,
             "source_id": source_id,
             "op_type": MUTATION_OP,
-            "parent_variant_id": str(parent["variant_id"]),
+            "parent_variant_id": parent_id,
             "variant_id": None,
             "layer": None,
             "window_start": None,
@@ -141,11 +281,15 @@ class NewsMutationService(VersionViewsMixin):
             "quote_id": quote_id,
             "kind": "mutation",
             "expires_at": expires,
-            "parent_variant_id": str(parent["variant_id"]),
+            "parent_variant_id": parent_id,
             "source_id": source_id,
             "parent_depth": parent_depth,
             "new_depth": parent_depth + 1,
             "edit_units": edit_units,
+            "text_edit_units": text_edit_units,
+            "claim_edit_units": int(billing["units"]),
+            "claim_waived_units": int(billing["waived_units"]),
+            "claim_charged_units": int(billing["charged_units"]),
             "units_before": units_before,
             "units_after": units_after,
             "cost_cents": cost_cents,
@@ -153,6 +297,8 @@ class NewsMutationService(VersionViewsMixin):
             "pricing": policy.public(),
             "visible_claim": claim,
             "claim_text": claim_text,
+            "claim_panel": claim_panel,
+            "claim_change": claim_change,
             "max_text_units": _max_text_units(),
         }
 
@@ -227,15 +373,25 @@ class NewsMutationService(VersionViewsMixin):
                     raise NewsMutationError(_GENERIC_QUOTE_ERROR, status_code=409, code="QUOTE_MISMATCH")
             if not parent_variant_id:
                 raise NewsMutationError(_GENERIC_PARENT_ERROR, status_code=404, code="PARENT_NOT_ACCESSIBLE")
-            parent, source_id, parent_text, text, edit_units, (claim, claim_text, claim_digest) = (
-                self._prepare_mutation(
-                    actor=actor,
-                    parent_variant_id=parent_variant_id,
-                    new_text=new_text,
-                    visible_claim=visible_claim,
-                )
+            detail = self._prepare_mutation_detail(
+                actor=actor,
+                parent_variant_id=parent_variant_id,
+                new_text=new_text,
+                visible_claim=visible_claim,
             )
-            parent_id = str(parent["variant_id"])
+            parent = detail["parent"]
+            parent_id = detail["parent_id"]
+            source_id = detail["source_id"]
+            parent_text = detail["parent_text"]
+            text = detail["text"]
+            edit_units = detail["edit_units"]
+            text_edit_units = detail["text_edit_units"]
+            claim = detail["claim"]
+            claim_text = detail["claim_text"]
+            claim_digest = detail["claim_digest"]
+            claim_panel = detail["claim_panel"]
+            billing = detail["claim_billing"]
+            claim_change = detail["claim_change"]
             policy = _pricing_for(MUTATION_OP)
             player_key = _player_key(actor)
             units_before = mut_db.get_progress(player_key, source_id, MUTATION_OP)
@@ -269,11 +425,21 @@ class NewsMutationService(VersionViewsMixin):
                 except ValueError as exc:
                     raise NewsMutationError(str(exc), code="INSUFFICIENT_CASH") from exc
             summary = news_patch.diff_summary(parent_text, text)
+            summary_for_meta = dict(summary)
+            summary_for_meta["claim"] = {
+                "changed": bool(billing["units"] > 0),
+                "units": int(billing["units"]),
+                "waived_units": int(billing["waived_units"]),
+                "charged_units": int(billing["charged_units"]),
+                "text_edit_units": int(text_edit_units),
+                "parent_claim_digest": claim_content_digest(detail["parent_claim"]),
+                "child_claim_digest": claim_digest,
+            }
             pricing_public = policy.public()
             version_meta = {
                 "edit_units": edit_units,
                 "diff_digest": str(summary.get("digest") or ""),
-                "diff_json": json.dumps(summary, ensure_ascii=False),
+                "diff_json": json.dumps(summary_for_meta, ensure_ascii=False),
                 "units_before": units_before,
                 "units_after": units_after,
                 "cost_cents": cost_cents,
@@ -288,11 +454,11 @@ class NewsMutationService(VersionViewsMixin):
                 risk_roll=risk_roll,
                 correlation_id=correlation_id,
                 now=now_dt,
-                visible_claim=visible_claim,
+                visible_claim=claim,
                 version_meta=version_meta,
             )
             mut_db.set_progress(player_key, source_id, MUTATION_OP, units_after)
-        return MutationOutcome(
+        return _BilledMutationOutcome(
             new_variant_id=str(new_variant_id),
             parent_variant_id=parent_id,
             source_id=source_id,
@@ -308,6 +474,12 @@ class NewsMutationService(VersionViewsMixin):
             pricing=pricing_public,
             diff=summary,
             event_json=event_json,
+            claim_panel=claim_panel,
+            text_edit_units=text_edit_units,
+            claim_edit_units=int(billing["units"]),
+            claim_waived_units=int(billing["waived_units"]),
+            claim_charged_units=int(billing["charged_units"]),
+            claim_change=claim_change,
         )
 
     # -- emit on existing card (parent -> billed mutation; no parent -> new issuance) ----
@@ -356,6 +528,7 @@ class NewsMutationService(VersionViewsMixin):
         if card is None or not _can_issue_on_card(actor, card):
             raise NewsMutationError("card not accessible", status_code=404, code="CARD_NOT_ACCESSIBLE")
         claim, claim_text, claim_digest = _normalize_claim_for_write(visible_claim)
+        claim_panel = claim_panel_text(claim)
         variant_id, event_json = self._news.emit_variant(
             card_id=card_id,
             author_id=actor,
@@ -365,7 +538,7 @@ class NewsMutationService(VersionViewsMixin):
             risk_roll=risk_roll,
             correlation_id=correlation_id,
             now=now_dt,
-            visible_claim=visible_claim,
+            visible_claim=claim,
         )
         return {
             "variant_id": str(variant_id),
@@ -379,6 +552,26 @@ class NewsMutationService(VersionViewsMixin):
             "cost_cash": 0.0,
             "visible_claim": claim,
             "claim_text": claim_text,
+            "claim_panel": claim_panel,
+            "text_edit_units": 0,
+            "claim_edit_units": 0,
+            "claim_waived_units": 0,
+            "claim_charged_units": 0,
+            "claim_change": {
+                "hidden": False,
+                "changed": False,
+                "units": 0,
+                "waived_units": 0,
+                "charged_units": 0,
+                "text_edit_units": 0,
+                "total_edit_units": 0,
+                "before_panel": "",
+                "after_panel": claim_panel,
+                "before_claim_text": "",
+                "after_claim_text": claim_text,
+                "direction_changes": [],
+                "atoms": [],
+            },
             "billed": False,
             "event_type": str(event_json.event_type),
             "event_id": str(event_json.event_id),
@@ -531,6 +724,9 @@ class NewsMutationService(VersionViewsMixin):
             "created_at": created,
         }
         mut_db.save_quote(row)
+        claim_change = claim_change_between_rows(
+            ctx["parent_row"], ctx["child_row"], hidden=not bool(ctx["free"])
+        )
         return {
             "quote_id": quote_id,
             "kind": "inspection",
@@ -551,6 +747,7 @@ class NewsMutationService(VersionViewsMixin):
             "cost_cash": _cost_cash(cost_cents),
             "pricing": policy.public(),
             "max_window_units": _max_window_units(),
+            "claim_change": claim_change,
         }
 
     def _validate_inspection_quote(
@@ -700,7 +897,10 @@ class NewsMutationService(VersionViewsMixin):
                             self._covered_intervals(new_positions),
                         )
                         mut_db.set_progress(player_key, source_id, INSPECTION_OP, units_after)
-        return InspectionOutcome(
+            claim_change = claim_change_between_rows(
+                ctx["parent_row"], ctx["child_row"], hidden=not free
+            )
+        return _BilledInspectionOutcome(
             variant_id=current_id,
             layer=layer_i,
             depth=int(ctx["depth"]),
@@ -722,6 +922,7 @@ class NewsMutationService(VersionViewsMixin):
             quote_id=str(quote_id) if quote_id else None,
             inspection_id=inspection_id,
             pricing=policy.public(),
+            claim_change=claim_change,
         )
 
 
@@ -788,4 +989,3 @@ def emit_variant_authorized(
         max_spend_cash=max_spend_cash,
         now=now,
     )
-
