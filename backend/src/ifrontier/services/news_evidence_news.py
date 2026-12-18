@@ -29,6 +29,7 @@ from ifrontier.services.game_time import economic_now, parse_time_utc
 from ifrontier.services.news_access import (
     can_read_variant as _can_read_variant,
     is_formal_source_tag,
+    market_original_disclosure_right,
     news_access_basis,
     variant_is_root,
 )
@@ -565,10 +566,21 @@ def resolve_news_variant(
         },
         "parent_chain_missing": missing_parent,
     }
+    # Market/inventory originals (and same-source rewrites on that card) keep
+    # their holding-level public-disclosure rule: buyer-as-author does not
+    # bypass a disclose:false item; trusted system, already-public sources and
+    # a current holder with effective ``disclose`` are allowed.
+    market_public = market_original_disclosure_right(actor, variant, root_row=root_variant)
+    if market_public is None:
+        public_disclosure = bool(
+            access["owned"] or access["authored"] or access["publisher"] or access["public"]
+        )
+    else:
+        public_disclosure = bool(market_public)
     permissions = permission_map(
         read=True,
         hold=holds,
-        public_disclosure=bool(access["owned"] or access["authored"] or access["publisher"] or access["public"]),
+        public_disclosure=public_disclosure,
         resale=bool(access["owned"]),
     )
     origin = {

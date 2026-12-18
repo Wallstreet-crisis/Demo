@@ -749,8 +749,28 @@ def test_suppress_replay_adds_budget_and_event_once(env):
 
 
 def test_emit_variant_replay_creates_one_variant_and_event(env):
-    purchased = _purchase(env)
-    card_id = purchased["card_id"]
+    # A parent-less emit is a free first root: use fresh empty cards (the old
+    # purchase-then-emit setup would now be a refused free re-issue on a card
+    # that already has a root).  Replay/different-key idempotency is unchanged.
+    service = NewsService(SqliteEventStore())
+    card_id, _ = service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "emit idempotency"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
+    second_card_id, _ = service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "emit idempotency 2"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
     key = f"emit-{uuid4()}"
     body = {"card_id": card_id, "author_id": ALICE, "text": "extra variant"}
     variants_before = _table_count("news", "variant_id IS NOT NULL")
@@ -770,7 +790,21 @@ def test_emit_variant_replay_creates_one_variant_and_event(env):
     assert _table_count("news", "variant_id IS NOT NULL") == variants_before + 1
     assert _events("news.variant_emitted") == events_before + 1
 
-    second = _post(env, "/news/variants/emit", body, key=f"emit2-{uuid4()}")
+    # Same card with a new key is now an intentional 409: the card already has
+    # a root, so no second free root is created.
+    same_card = _post(env, "/news/variants/emit", body, key=f"emit-same-{uuid4()}")
+    assert same_card.status_code == 409, same_card.text
+    assert "already has a published version" in same_card.json()["detail"]
+    assert _table_count("news", "variant_id IS NOT NULL") == variants_before + 1
+    assert _events("news.variant_emitted") == events_before + 1
+
+    # A different key on a fresh card is a legitimate new first-root operation.
+    second = _post(
+        env,
+        "/news/variants/emit",
+        {**body, "card_id": second_card_id},
+        key=f"emit2-{uuid4()}",
+    )
     assert second.status_code == 200, second.text
     assert second.json()["variant_id"] != first_body["variant_id"]
     assert _table_count("news", "variant_id IS NOT NULL") == variants_before + 2
@@ -783,8 +817,30 @@ def test_emit_variant_replay_creates_one_variant_and_event(env):
 
 
 def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots(env, monkeypatch):
-    purchased = _purchase(env)
-    variant_id = purchased["variant_id"]
+    # Broadcast idempotency uses an ordinary authored non-market card: a
+    # default (disclose:false) market purchase can no longer be broadcast by
+    # its buyer-as-author under the strict market disclosure rule.
+    service = NewsService(SqliteEventStore())
+    card_id, _ = service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "broadcast idempotency"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
+    variant_id, _ = service.emit_variant(
+        card_id=card_id, author_id=ALICE, text="idempotent broadcast root"
+    )
+    service.grant_ownership(card_id=card_id, to_user_id=ALICE, granter_id="system")
+    service.deliver_variant(
+        variant_id=variant_id,
+        to_player_id=ALICE,
+        from_actor_id="system",
+        visibility_level="NORMAL",
+        delivery_reason="DIRECT",
+    )
     calls: list[str] = []
 
     def _record_react(*, broadcast_event, force: bool = False):
@@ -795,7 +851,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
 
     concurrent_users = _table_count("news_users")
     assert concurrent_users == 3
-    assert _table_count("news_deliveries") == 1  # purchase copy
+    assert _table_count("news_deliveries") == 1  # initial copy
     assert _events("news.broadcasted") == 0
 
     corr1 = str(uuid4())
@@ -1355,8 +1411,23 @@ def test_legacy_requests_without_key_keep_repeat_semantics(env):
     assert _table_count("news") == 6
     assert idem.count_records() == 0
 
-    # Unkeyed broadcast keeps the legacy per-call broadcast event.
-    variant_id = first.json()["variant_id"]
+    # Unkeyed broadcast keeps the legacy per-call broadcast event.  Use an
+    # ordinary authored non-market card: the default disclose:false market
+    # purchase above cannot be re-broadcast by its buyer-as-author under the
+    # strict market disclosure rule.
+    service = NewsService(SqliteEventStore())
+    card_id, _ = service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "legacy unkeyed broadcast"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
+    variant_id, _ = service.emit_variant(
+        card_id=card_id, author_id=ALICE, text="legacy unkeyed broadcast root"
+    )
     no_key_body = {
         "variant_id": variant_id,
         "actor_id": ALICE,

@@ -17,6 +17,7 @@ never creates tables or events.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 from typing import Any, Mapping, Sequence
 
@@ -31,14 +32,17 @@ from ifrontier.services.news_evidence_primitives import (
 __all__ = [
     "BROADCAST_EVENT_TYPES",
     "FORMAL_SOURCE_TAGS",
+    "MARKET_DISCLOSE_REQUIRES_RIGHT_ENV",
     "is_formal_source_tag",
     "TRUSTED_SYSTEM_ACTORS",
     "is_trusted_system_actor",
+    "market_disclose_requires_right",
     "variant_is_root",
     "card_owner_row",
     "private_deliveries_for",
     "broadcast_rows_for",
     "news_access_basis",
+    "market_original_disclosure_right",
     "can_read_variant",
     "can_publicly_disclose_variant",
 ]
@@ -46,6 +50,21 @@ __all__ = [
 BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
 TRUSTED_SYSTEM_ACTORS = frozenset({"system", "author", "gm"})
 FORMAL_SOURCE_TAGS = frozenset({"company_disclosure", "world_fact"})
+#: Toggle for the not-yet-final product rule on market/inventory originals.
+#: ``1`` (default, strict): the exact original delivered by a holding may only
+#: be publicly disclosed by its current holder when the holding carries an
+#: effective ``disclose`` right (buyer-as-author does not bypass it).
+#: ``0`` (legacy control): the ordinary author/owner/publisher speech rule
+#: applies, which lets a buyer who authored the delivered variant broadcast it.
+MARKET_DISCLOSE_REQUIRES_RIGHT_ENV = "IF_NEWS_MARKET_DISCLOSE_REQUIRES_RIGHT"
+
+
+def market_disclose_requires_right() -> bool:
+    """Whether a market/inventory original needs the holding's disclose right."""
+    raw = str(os.getenv(MARKET_DISCLOSE_REQUIRES_RIGHT_ENV) or "").strip().lower()
+    if not raw:
+        return True
+    return raw not in {"0", "false", "no", "off"}
 
 
 def is_formal_source_tag(tag: object) -> bool:
@@ -260,6 +279,101 @@ def news_access_basis(
     )
 
 
+def _inventory_rows_for_variant(card_id: str, variant_id: str) -> list[dict[str, Any]]:
+    if not card_id or not variant_id:
+        return []
+    try:
+        rows = get_connection().execute(
+            "SELECT * FROM news_inventory_instances WHERE card_id = ? AND variant_id = ?",
+            (str(card_id), str(variant_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def _root_variant_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Walk parent links to the root of the same-source version chain."""
+    if variant_is_root(row):
+        return dict(row)
+    seen: set[str] = set()
+    cursor: Mapping[str, Any] | None = row
+    for _ in range(128):
+        parent_id = str((cursor or {}).get("parent_variant_id") or "").strip()
+        if not parent_id:
+            return dict(cursor) if cursor is not None else None
+        if parent_id in seen:
+            return None
+        seen.add(parent_id)
+        try:
+            fetched = get_connection().execute(
+                "SELECT * FROM news WHERE variant_id = ? LIMIT 1", (parent_id,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if fetched is None:
+            return None
+        cursor = dict(fetched)
+    return None
+
+
+def market_original_disclosure_right(
+    actor: object,
+    row: Mapping[str, Any] | None,
+    *,
+    root_row: Mapping[str, Any] | None = None,
+) -> bool | None:
+    """Public-disclosure rule for a market/inventory original and its descendants.
+
+    Returns ``None`` when the version is not part of a market/inventory-backed
+    source (an ordinary card, or its fresh-card retelling), so the normal
+    author/owner/publisher rule applies.  For the exact inventory-delivered
+    original *and* same-source rewrites on that card, the not-yet-final product
+    rule (``IF_NEWS_MARKET_DISCLOSE_REQUIRES_RIGHT``, default strict) applies:
+
+    * trusted system actors may always publish;
+    * an exact version that is already public stays publishable;
+    * otherwise the actor must currently hold the inventory instance and its
+      effective rights must include ``disclose``.  The buyer being the author
+      of the delivered original, or a former holder after resale, does not
+      bypass the restriction.
+
+    Once the root of the source is already publicly broadcast, a private
+    descendant is no longer treated as restricted here: it falls through to
+    the ordinary author/owner/publisher rule (an author may publish their own
+    rewrite; an unrelated private recipient still may not leak it).
+
+    Fresh independent cards are outside the market source and remain a valid
+    personal retelling route.
+    """
+    if not row or not market_disclose_requires_right():
+        return None
+    root = root_row if root_row is not None else _root_variant_row(row)
+    if not root:
+        return None
+    card_id = str(root.get("card_id") or row.get("card_id") or "")
+    root_id = str(root.get("variant_id") or "")
+    variant_id = str(row.get("variant_id") or "")
+    instances = _inventory_rows_for_variant(card_id, root_id)
+    if not instances:
+        return None
+    if is_trusted_system_actor(actor):
+        return True
+    if variant_id and broadcast_rows_for(variant_id):
+        return True
+    if variant_id != root_id and broadcast_rows_for(root_id):
+        # The source itself is public: descendants follow the ordinary rule.
+        return None
+    from ifrontier.services.news_market_common import effective_rights
+
+    for instance in instances:
+        if not identities_match(actor, instance.get("owner_id")):
+            continue
+        if bool(effective_rights(instance).get("disclose")):
+            return True
+    return False
+
+
 def _has_any_ownership(card_id: str, actor: object) -> bool:
     return card_owner_row(card_id, actor) is not None
 
@@ -298,6 +412,12 @@ def can_publicly_disclose_variant(actor: object, row: Mapping[str, Any] | None) 
     Public disclosure is an originator/owner right (or a version that is
     already public); a private recipient may forward privately but may not
     turn someone else's private material into a global broadcast.
+
+    Market/inventory originals are special: the exact delivered version and
+    same-source rewrites on that card are governed by the holding disclosure
+    right under the configurable product rule (see
+    :func:`market_original_disclosure_right`).  A fresh independent card is not
+    part of that source and remains a normal retelling.
     """
     if not row or not row.get("variant_id"):
         return False
@@ -305,6 +425,9 @@ def can_publicly_disclose_variant(actor: object, row: Mapping[str, Any] | None) 
         return True
     if not can_read_variant(actor, row):
         return False
+    market_right = market_original_disclosure_right(actor, row)
+    if market_right is not None:
+        return market_right
     variant_id = str(row.get("variant_id"))
     if identities_match(actor, row.get("author_id")):
         return True

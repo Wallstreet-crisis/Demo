@@ -403,12 +403,22 @@ def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env)
     assert secret_orig not in sent and secret_truth not in sent
     assert "truth_payload" not in sent and "owners" not in sent
 
-    # 再次 emit 私有变体不会进入公开 WS 频道
+    # 再次 emit 私有变体不会进入公开 WS 频道。用新的独立空卡发行首根：
+    # 同一张卡已有根版本后不能免费再发一个根版本（须计费改稿或另开新卡）。
     before_calls = sock.send_text.await_count
     secret_emit = _marker("PRIVATE-2")
+    private_card_id, _ = ns.create_card(
+        kind="EARNINGS",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"secret": _marker("PRIVATE-2-TRUTH")},
+        symbols=["BLUEGOLD"],
+        tags=[],
+        actor_id=ALICE,
+    )
     asyncio.run(
         api.news_emit_variant(
-            api.NewsEmitVariantRequest(card_id=card_id, author_id=ALICE, text=secret_emit)
+            api.NewsEmitVariantRequest(card_id=private_card_id, author_id=ALICE, text=secret_emit)
         )
     )
     assert sock.send_text.await_count == before_calls

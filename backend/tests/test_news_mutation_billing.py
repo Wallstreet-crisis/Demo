@@ -938,12 +938,23 @@ def test_parent_linked_emit_is_billed_and_unrelated_injection_is_denied(mutation
     assert guess.status_code == 404 and guess.json()["detail"] == "parent variant not found"
     assert "secret other file" not in guess.text
 
-    # The publisher may still issue an initial/own top-level version for free.
+    # The publisher may still issue the first root of a fresh (empty) card for
+    # free.  Once a card already has a root, a second parent-less emit is a
+    # free re-issue and is refused (billed rewrite or new card required).
+    fresh_card_id, _ = svc.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "fresh publisher card"},
+        symbols=["BLUEGOLD"],
+        tags=["test"],
+        actor_id="user:alice",
+    )
     alice0 = cash("user:alice")
     own = env.client.post(
         "/news/mutations/emit",
-        json={"card_id": card_id, "author_id": "user:alice", "text": "本行尚未收到挤兑报告。"},
-        headers=env.auth("user:alice", key=f"own-{uuid4()}"),
+        json={"card_id": fresh_card_id, "author_id": "user:alice", "text": "本行尚未收到挤兑报告。"},
+        headers=env.auth("user:alice", key=f"own-first-{uuid4()}"),
     )
     assert own.status_code == 200, own.text
     own_body = own.json()
@@ -952,6 +963,16 @@ def test_parent_linked_emit_is_billed_and_unrelated_injection_is_denied(mutation
     assert own_body["depth"] == 0 and own_body["edit_units"] == 0 and own_body["cost_cents"] == 0
     assert cash("user:alice") == alice0
     assert news_db.get_variant(own_body["variant_id"])["parent_variant_id"] is None
+
+    second_root = env.client.post(
+        "/news/mutations/emit",
+        json={"card_id": card_id, "author_id": "user:alice", "text": "SECOND-FREE-ROOT"},
+        headers=env.auth("user:alice", key=f"own-second-{uuid4()}"),
+    )
+    assert second_root.status_code == 409, second_root.text
+    assert "already has a published version" in second_root.json()["detail"]
+    assert "SECOND-FREE-ROOT" not in second_root.text
+    assert cash("user:alice") == alice0
 
 
 def test_main_app_wires_new_routes_and_bills_legacy_mutate_and_parent_emit(mutation_env):

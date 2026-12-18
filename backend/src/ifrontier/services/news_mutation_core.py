@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -12,7 +13,10 @@ from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite import news_mutation as mut_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.services import news_patch
-from ifrontier.services.news_access import can_read_variant as _shared_can_read_variant
+from ifrontier.services.news_access import (
+    can_read_variant as _shared_can_read_variant,
+    is_trusted_system_actor,
+)
 from ifrontier.services.news_evidence_primitives import identity_variants, normalize_identity
 from ifrontier.services.news_mutation_claims import (
     ClaimValidationError,
@@ -113,30 +117,97 @@ def identities_match_identity(actor: Any, other: Any) -> bool:
     return bool(actor_ids & other_ids)
 
 
-def _can_issue_on_card(actor: Any, card: Dict[str, Any]) -> bool:
-    """Parent-less emit is a fresh issuance, not a free rewrite of a parent.
+def _card_has_any_variant(card_id: str) -> bool:
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT 1 FROM news WHERE card_id = ? AND variant_id IS NOT NULL LIMIT 1",
+        (str(card_id),),
+    ).fetchone()
+    return row is not None
 
-    Only the card's publisher (or the trusted system caller) may issue another
-    top-level version on the card.  Everyone else must use the billed mutation
-    path (parent link) so that no uncharged rewrite/variant can be injected.
+
+def _card_has_pending_holding(card_id: str) -> bool:
+    """A market/inventory-backed card whose delivered version is not out yet.
+
+    MANUAL holdings activate through the inventory boundary (and AUTO_CHAIN
+    system chains emit their runtime root in the tick).  A player must not
+    pre-empt that server-authored first version with a free parent-less emit.
     """
-    if normalize_identity(actor) == "system":
-        return True
-    if identities_match_identity(actor, card.get("publisher_id")):
-        return True
+    try:
+        row = get_connection().execute(
+            "SELECT 1 FROM news_inventory_instances "
+            "WHERE card_id = ? AND variant_id IS NULL LIMIT 1",
+            (str(card_id),),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
+
+
+def _card_is_system_scheduled(card: Dict[str, Any]) -> bool:
+    """A template/chain card whose runtime root is published by the tick."""
+    return bool(
+        str(card.get("scheduled_at") or "").strip()
+        or str(card.get("parent_card_id") or "").strip()
+    )
+
+
+def _can_issue_on_card(actor: Any, card: Dict[str, Any]) -> bool:
+    """Whether ``actor`` may emit a parent-less root on ``card`` right now.
+
+    The first (root) version may be issued for free by the card's publisher or
+    by a current owner of an empty card.  Once the card already has a root
+    version, a non-trusted publisher/owner must not mint another free
+    parent-less root: they use the billed parent-linked mutation path (or a
+    new independent card).  Trusted system formal corrections/issuances may
+    still add a new parent-less root.  Unrelated actors are refused generically
+    (the caller answers "card not accessible").
+
+    Two system-owned first-root paths are also reserved for the trusted
+    machinery: a pending market/inventory holding (MANUAL activation or
+    AUTO_CHAIN) and a system-scheduled/prewritten scenario or chain card.
+    The player-facing emit must not pre-empt their server-authored root.
+
+    Raises a specific business error (``CARD_ALREADY_ISSUED`` /
+    ``MARKET_ACTIVATION_REQUIRED`` / ``SYSTEM_SCHEDULED_CARD``) only for an
+    actor already related to the card (publisher or current owner), so the
+    refusal is explainable without leaking anything about unrelated cards.
+    """
     card_id = str(card.get("card_id") or "")
     if not card_id:
         return False
-    # A player-owned original with no publisher identity may issue the first
-    # version of their own file; once a root exists they must rewrite through
-    # the billed parent path (or republish as a new card).
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT 1 FROM news WHERE card_id = ? AND variant_id IS NOT NULL LIMIT 1", (card_id,)
-    ).fetchone()
-    if row is None and _owns_card(card_id, actor):
+    if is_trusted_system_actor(actor):
         return True
-    return False
+    related = identities_match_identity(actor, card.get("publisher_id")) or _owns_card(
+        card_id, actor
+    )
+    if _card_has_any_variant(card_id):
+        if related:
+            raise NewsMutationError(
+                "this card already has a published version; edit it through a billed rewrite "
+                "or publish a new independent card",
+                status_code=409,
+                code="CARD_ALREADY_ISSUED",
+            )
+        return False
+    if _card_has_pending_holding(card_id):
+        if related:
+            raise NewsMutationError(
+                "this card is a market holding; activate it through the inventory boundary",
+                status_code=409,
+                code="MARKET_ACTIVATION_REQUIRED",
+            )
+        return False
+    if _card_is_system_scheduled(card):
+        if related:
+            raise NewsMutationError(
+                "this card is a system-scheduled or prewritten scenario card; "
+                "its version is published by the scenario tick",
+                status_code=409,
+                code="SYSTEM_SCHEDULED_CARD",
+            )
+        return False
+    return related
 
 
 def _chain_rows(
