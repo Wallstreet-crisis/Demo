@@ -238,6 +238,124 @@ def _broadcast_variant_with_replay(service: Any, **kwargs: Any) -> tuple[int, Ev
     return delivered, event, False
 
 
+# ---------------------------------------------------------------------------
+# Legacy /news permission guards
+# ---------------------------------------------------------------------------
+#
+# The old player-facing /news routes predate the P2/P3 read/disclosure/ownership
+# model.  These small helpers close the remaining bypasses at the HTTP boundary
+# by delegating to the shared service predicates in ``services.news_access`` and
+# ``services.auth``; the services themselves enforce the same rules for direct
+# callers.  Each guard runs *before* any charge/event/delivery is written so a
+# refused attack leaves no side effects.
+
+
+def _news_variant_row(variant_id: str) -> Dict[str, Any] | None:
+    from ifrontier.infra.sqlite import news as news_db
+
+    try:
+        return news_db.get_variant(str(variant_id))
+    except Exception:
+        return None
+
+
+def _authorize_public_broadcast(variant_id: str, actor_id: str) -> None:
+    """Legacy ``/news/broadcast``: read + public-disclosure right required.
+
+    The version author, the root card owner/publisher, an already public
+    version and trusted system actors may publish; a private recipient may
+    forward privately through ``/news/propagate`` but must not turn someone
+    else's private material into a global broadcast.
+    """
+    from ifrontier.services.news_access import (
+        can_publicly_disclose_variant,
+        is_trusted_system_actor,
+    )
+
+    row = _news_variant_row(variant_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="variant not found")
+    if is_trusted_system_actor(actor_id):
+        return
+    if not can_publicly_disclose_variant(actor_id, row):
+        raise HTTPException(status_code=403, detail="not allowed to publicly disclose this version")
+
+
+def _authorize_propagate_sender(variant_id: str, from_actor_id: str) -> Dict[str, Any]:
+    """Legacy ``/news/propagate``: the sender must be able to read the version.
+
+    A private recipient may forward privately (the delivery itself grants the
+    recipient read access); public broadcast still requires the disclosure
+    right checked by :func:`_authorize_public_broadcast`.
+    """
+    from ifrontier.services.news_access import can_read_variant, is_trusted_system_actor
+
+    row = _news_variant_row(variant_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="variant not found")
+    if is_trusted_system_actor(from_actor_id):
+        return row
+    if not can_read_variant(from_actor_id, row):
+        raise HTTPException(status_code=403, detail="sender cannot read this version")
+    return row
+
+
+def _authorize_legacy_grant(card_id: str, granter_id: str) -> None:
+    """Legacy ``/news/ownership/grant``: only the card owner/publisher may grant.
+
+    Black-market holdings are single-owner inventory items: their ownership
+    must move through the inventory transfer boundary, never by adding a
+    co-owner through the old grant route.  Trusted system callers (store
+    purchase, scenario issuance) keep their existing behaviour.
+    """
+    from ifrontier.services.auth import same_actor
+    from ifrontier.services.news_access import card_owner_row, is_trusted_system_actor
+
+    card = get_main_card(card_id)
+    if card is None:
+        raise HTTPException(status_code=404, detail="card not found")
+    if is_trusted_system_actor(granter_id):
+        return
+    if not same_actor(granter_id, card.publisher_id) and card_owner_row(card_id, granter_id) is None:
+        raise HTTPException(status_code=403, detail="only the current owner or publisher can grant ownership")
+    try:
+        has_market_holding = (
+            get_connection()
+            .execute(
+                "SELECT 1 FROM news_inventory_instances WHERE card_id = ? LIMIT 1",
+                (str(card_id),),
+            )
+            .fetchone()
+            is not None
+        )
+    except Exception:
+        has_market_holding = False
+    if has_market_holding:
+        raise HTTPException(
+            status_code=409,
+            detail="market holdings are single-owner; use the inventory transfer boundary",
+        )
+
+
+def _require_news_operator(request: Request | None, actor_id: str | None = None) -> None:
+    """Guard legacy world-operator routes (tick / chain start / suppression).
+
+    Under strict player auth these are author/system operations: only a valid
+    ``X-Admin-Token`` may call them (the authz middleware lets an admin token
+    through on the operator paths; player tokens reach this guard and are
+    refused with 403).  With ``IF_AUTH_REQUIRED=0`` the development
+    compatibility switch keeps the old behaviour so legacy scripts/tests run.
+    """
+    from ifrontier.services.auth import admin_authorized, auth_required
+
+    if not auth_required():
+        return
+    headers = dict(getattr(request, "headers", {}) or {}) if request is not None else {}
+    if admin_authorized(headers):
+        return
+    raise HTTPException(status_code=403, detail="admin authorization required for news operator routes")
+
+
 def _get_room_news_tick_engine():
     """获取当前房间的 NewsTickEngine 实例。"""
     from ifrontier.infra.sqlite.db import room_id_var
@@ -1003,6 +1121,16 @@ class NewsInboxResponseItem(BaseModel):
     owns_card: bool = False
     rarity: str = "COMMON"
     faction: Optional[str] = None
+    # Reader-visible rewrite state and the author's public claim (service-level
+    # list_inbox already computes these; the legacy response model used to drop
+    # them).  ``claim_panel`` is an optional display string supplied by the
+    # mutation service; hidden truth/risk data is never part of the model.
+    visible_claim: Optional[Dict[str, Any]] = None
+    claim_text: Optional[str] = None
+    claim_panel: Optional[str] = None
+    is_rewritten: Optional[bool] = None
+    rewrite_layers: Optional[int] = None
+    issuance: Optional[str] = None
 
 class NewsInboxResponse(BaseModel):
     items: List[NewsInboxResponseItem]
@@ -1968,6 +2096,15 @@ async def players_bootstrap(req: PlayerBootstrapRequest) -> PlayerAccountRespons
             total_assets=0.0,
             free_margin=0.0,
         )
+
+    # 公开入局入口不得铸造系统/管理保留身份（system、author、gm、gm:*、bot:* …）。
+    # 这些身份可能被信任为系统签发者；若允许创建并认领会绕过读/披露/授予边界。
+    from ifrontier.services.auth import is_reserved_identity
+
+    if is_reserved_identity(req.player_id) or is_reserved_identity(
+        f"user:{str(req.player_id).lower()}"
+    ):
+        raise HTTPException(status_code=403, detail="this identity is reserved")
 
     # 幂等：如果已存在则返回现有数据，不报错也不重复发放初始资产（除非阶级缺失）
     account_id = f"user:{str(req.player_id).lower()}"
@@ -3409,16 +3546,26 @@ async def news_activate_card(card_id: str, req: NewsActivateCardRequest) -> News
     if owner_id is None and not privileged_actor:
         raise HTTPException(status_code=403, detail="card has no owner")
 
-    text = req.text or card.text or _get_room_news_service().get_preset_template(kind=card.kind, symbols=card.symbols)
-    variant_id, variant_event = _get_room_news_service().emit_variant(
-        card_id=card.card_id,
-        author_id=req.actor_id,
-        text=text,
-        parent_variant_id=None,
-        influence_cost=0.0,
-        risk_roll=None,
-        correlation_id=req.correlation_id,
+    # Legacy activation issues the card's server-authored content only.  Client
+    # ``text`` is ignored (the market/inventory branch already refuses content
+    # overrides) and the issuance goes through the authorised emit helper so
+    # ``_can_issue_on_card`` applies; a player cannot inject a free variant.
+    text = card.text or _get_room_news_service().get_preset_template(
+        kind=card.kind, symbols=card.symbols
     )
+    try:
+        outcome = emit_variant_authorized(
+            _get_room_news_service(),
+            card_id=card.card_id,
+            author_id=req.actor_id,
+            text=text,
+            parent_variant_id=None,
+            correlation_id=req.correlation_id,
+        )
+    except NewsMutationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    variant_event = outcome.pop("event_json")
+    variant_id = outcome["variant_id"]
     await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_EMITTED)], variant_event.model_dump())
 
     delivery_target = owner_id or req.actor_id
@@ -3792,7 +3939,9 @@ class NewsBroadcastResponse(BaseModel):
 
 
 @router.post("/news/propagate/quote")
-async def news_propagate_quote(req: NewsPropagateQuoteRequest) -> NewsPropagateQuoteResponse:
+async def news_propagate_quote(
+    req: NewsPropagateQuoteRequest, request: Request = None
+) -> NewsPropagateQuoteResponse:
     requested_limit = int(req.limit)
     if requested_limit <= 0:
         raise HTTPException(status_code=400, detail="limit must be > 0")
@@ -3801,8 +3950,10 @@ async def news_propagate_quote(req: NewsPropagateQuoteRequest) -> NewsPropagateQ
     if budget <= 0:
         raise HTTPException(status_code=400, detail="spend_cash must be > 0")
 
-    ctx = _get_room_news_service().get_variant_context(variant_id=req.variant_id) or {}
-    depth = int(ctx.get("mutation_depth") or 0)
+    # A quote reveals the version's rewrite depth, so the requester must be
+    # able to read that exact version (same non-leaking answer as mutate/emit).
+    variant_row = _authorize_propagate_sender(req.variant_id, req.from_actor_id)
+    depth = int(variant_row.get("mutation_depth") or 0)
 
     base_unit = float(os.getenv("IF_NEWS_PROPAGATE_CASH_PER_DELIVERY") or "500.0")
     mutation_mult = float(os.getenv("IF_NEWS_PROPAGATE_MUTATION_MULT") or "1.0")
@@ -3837,13 +3988,16 @@ def _propagate_core(req: NewsPropagateRequest) -> tuple[NewsPropagateResponse, l
     if requested_limit <= 0:
         return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
 
+    # The sender must be able to read the exact version they forward.  This is
+    # checked before any cash is charged so a refused send has no side effects.
+    variant_row = _authorize_propagate_sender(req.variant_id, req.from_actor_id)
+
     limit = requested_limit
     per_delivery_cost: float | None = None
 
     # 若提供 spend_cash，则按 mutation_depth 提高单次投递成本，并用预算限制可投递人数。
     if req.spend_cash is not None:
-        ctx = _get_room_news_service().get_variant_context(variant_id=req.variant_id) or {}
-        depth = int(ctx.get("mutation_depth") or 0)
+        depth = int(variant_row.get("mutation_depth") or 0)
 
         base_unit = float(os.getenv("IF_NEWS_PROPAGATE_CASH_PER_DELIVERY") or "500.0")
         mutation_mult = float(os.getenv("IF_NEWS_PROPAGATE_MUTATION_MULT") or "1.0")
@@ -3881,14 +4035,6 @@ def _propagate_core(req: NewsPropagateRequest) -> tuple[NewsPropagateResponse, l
     if not recipients:
         return NewsPropagateResponse(delivered=0, correlation_id=req.correlation_id), []
 
-    if req.spend_cash is not None and per_delivery_cost is not None:
-        total_cost = per_delivery_cost * float(len(recipients))
-        if total_cost > 0:
-            try:
-                spend_cash(account_id=req.from_actor_id, amount=float(total_cost), event_id=str(uuid4()))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     delivered_events: list[EventEnvelopeJson] = []
     delivery_reason = "PAID_PROMOTION" if req.spend_cash is not None else "SOCIAL_PROPAGATION"
     for to_player_id in recipients:
@@ -3905,6 +4051,17 @@ def _propagate_core(req: NewsPropagateRequest) -> tuple[NewsPropagateResponse, l
                 delivered_events.append(ev)
         except ValueError:
             continue
+
+    # Bill only deliveries that were actually written.  If the charge fails the
+    # surrounding transaction rolls back both the deliveries and their events,
+    # so the promoted count, ledger and inbox stay consistent.
+    if req.spend_cash is not None and per_delivery_cost is not None and delivered_events:
+        total_cost = per_delivery_cost * float(len(delivered_events))
+        if total_cost > 0:
+            try:
+                spend_cash(account_id=req.from_actor_id, amount=float(total_cost), event_id=str(uuid4()))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     correlation_id = delivered_events[0].correlation_id if delivered_events else req.correlation_id
     return NewsPropagateResponse(delivered=len(delivered_events), correlation_id=correlation_id), delivered_events
@@ -3963,6 +4120,10 @@ async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> 
         service_replayed = False
         try:
             with transaction():
+                # A private recipient may forward privately, but only the
+                # version author / root owner-publisher (or a trusted operator)
+                # may turn a version into a global broadcast.
+                _authorize_public_broadcast(req.variant_id, req.actor_id)
                 delivered, ev, service_replayed = _broadcast_variant_with_replay(
                     _get_room_news_service(),
                     variant_id=req.variant_id,
@@ -4010,6 +4171,7 @@ class NewsSuppressResponse(BaseModel):
 
 @router.post("/news/suppress")
 async def news_suppress(req: NewsSuppressRequest, request: Request = None) -> NewsSuppressResponse:
+    _require_news_operator(request, req.actor_id)
     endpoint = "POST /news/suppress"
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
@@ -4107,7 +4269,8 @@ class NewsTickResponse(BaseModel):
 
 
 @router.post("/news/chains/start")
-async def news_chain_start(req: NewsChainStartRequest) -> NewsChainStartResponse:
+async def news_chain_start(req: NewsChainStartRequest, request: Request = None) -> NewsChainStartResponse:
+    _require_news_operator(request, req.actor_id)
     t0_at: datetime | None = None
     if req.t0_at:
         try:
@@ -4148,7 +4311,8 @@ async def news_chain_start(req: NewsChainStartRequest) -> NewsChainStartResponse
 
 
 @router.post("/news/tick")
-async def news_tick(req: NewsTickRequest) -> NewsTickResponse:
+async def news_tick(req: NewsTickRequest, request: Request = None) -> NewsTickResponse:
+    _require_news_operator(request)
     now: datetime | None = None
     if req.now_iso:
         try:
@@ -4170,6 +4334,11 @@ async def news_ownership_grant(req: NewsOwnershipGrantRequest, request: Request 
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.granter_id, payload=payload)
     if replayed is not None:
         return replayed
+    replayed = _assert_can_act_with_replay(
+        request, endpoint=endpoint, actor=req.granter_id, payload=payload, player_id=req.granter_id
+    )
+    if replayed is not None:
+        return replayed
     guard = _idempotent_begin(request, endpoint=endpoint, actor=req.granter_id, payload=payload)
     try:
         replayed = _replay_if_completed(guard)
@@ -4177,6 +4346,10 @@ async def news_ownership_grant(req: NewsOwnershipGrantRequest, request: Request 
             return replayed
         try:
             with transaction():
+                # Only the current card owner/publisher may grant ownership; a
+                # market-backed holding is single-owner and must move through
+                # the inventory transfer boundary instead.
+                _authorize_legacy_grant(req.card_id, req.granter_id)
                 event_json = _get_room_news_service().grant_ownership(
                     card_id=req.card_id,
                     to_user_id=req.to_user_id,
@@ -4217,6 +4390,15 @@ async def news_ownership_transfer(req: NewsOwnershipTransferRequest, request: Re
         payload = req.model_dump(mode="json")
         replayed = _idempotent_early_replay(
             request, endpoint=endpoint, actor=req.from_user_id, payload=payload
+        )
+        if replayed is not None:
+            return replayed
+        replayed = _assert_can_act_with_replay(
+            request,
+            endpoint=endpoint,
+            actor=req.from_user_id,
+            payload=payload,
+            player_id=req.from_user_id,
         )
         if replayed is not None:
             return replayed

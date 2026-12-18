@@ -138,7 +138,9 @@ def test_news_broadcast_delivers_to_all_known_users() -> None:
         "/news/broadcast",
         json={
             "variant_id": variant_id,
-            "actor_id": u1,
+            # The variant was authored by the trusted system; a regular player
+            # may not turn someone else's version into a global broadcast.
+            "actor_id": "system",
             "channel": "GLOBAL_MANDATORY",
             "visibility_level": "NORMAL",
             "limit_users": 5000,

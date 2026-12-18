@@ -40,6 +40,12 @@ ADMIN_PREFIXES = (
     "/hosting/debug",
     "/admin",
 )
+# Legacy world-operator routes living under the player-facing ``/news`` space.
+# They are author/system operations, not player actions: with strict auth the
+# admin token alone is accepted (and the route handler re-checks it, returning
+# 403 to player tokens).  Without an admin token they fall through to the
+# normal player-token path so the handler can refuse them explicitly.
+OPERATOR_PATHS = frozenset({"/news/tick", "/news/chains/start", "/news/suppress"})
 PUBLIC_EXEMPT_PREFIXES = (
     "/auth/",
     "/health",
@@ -253,6 +259,12 @@ def _authorize_request(
             if not admin_authorized(headers):
                 return 403, "studio/debug access requires a valid admin token"
             return None
+    if path.rstrip("/") in OPERATOR_PATHS and admin_authorized(headers):
+        # Trusted operator call: skip the player token/actor-field checks so an
+        # admin client can drive tick/chain-start/suppress with a system or
+        # author audit actor.  The route handler independently enforces admin
+        # authorization when auth is required.
+        return None
 
     if path == "/auth/claim" or path == "/health":
         return None

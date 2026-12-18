@@ -48,6 +48,7 @@ from ifrontier.services.news import NewsService
 ALICE = "user:idem:alice"
 BOB = "user:idem:bob"
 CAROL = "user:idem:carol"
+ADMIN_TOKEN = "news-idem-admin-token"
 
 PURCHASE_ENDPOINT = "POST /news/store/purchase"
 MUTATE_ENDPOINT = "POST /news/variants/mutate"
@@ -81,7 +82,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("IF_GLOBAL_STUDIO_DB", str(tmp_path / "global_studio.db"))
     monkeypatch.setenv("IF_AUTH_REQUIRED", "1")
     monkeypatch.setenv("IF_AUTH_SECRET", f"news-idem-secret-{uuid4().hex}")
-    monkeypatch.delenv("IF_ADMIN_TOKEN", raising=False)
+    # The legacy world-operator routes (chains/start, tick, suppress) require
+    # the admin token under strict player auth.
+    monkeypatch.setenv("IF_ADMIN_TOKEN", ADMIN_TOKEN)
     monkeypatch.setenv("IF_NEWS_MUTATE_CASH_PER_CHAR", "0.5")
     # P2 billing: keep the legacy linear rate for these idempotency tests so
     # the charge for a 4-unit edit is 0.5 * 4 = 2.0 (the old expected amount),
@@ -139,6 +142,11 @@ def env(tmp_path, monkeypatch):
             headers["Idempotency-Key"] = key
         return headers
 
+    def admin_auth(actor: str = ALICE, *, key: str | None = None) -> dict[str, str]:
+        headers = auth(actor, key=key)
+        headers["X-Admin-Token"] = ADMIN_TOKEN
+        return headers
+
     # Keep the room context for direct DB assertions in the test body.
     token = db.room_id_var.set(room)
     try:
@@ -147,6 +155,7 @@ def env(tmp_path, monkeypatch):
             room=room,
             headers=base_headers,
             auth=auth,
+            admin_auth=admin_auth,
             tokens=tokens,
             tmp_path=tmp_path,
         )
@@ -168,8 +177,17 @@ def _buy_body(buyer: str, price: float = 1000.0, **overrides):
     return body
 
 
-def _post(env, path: str, body: dict, *, actor: str = ALICE, key: str | None = None, header: bool = True):
-    headers = env.auth(actor)
+def _post(
+    env,
+    path: str,
+    body: dict,
+    *,
+    actor: str = ALICE,
+    key: str | None = None,
+    header: bool = True,
+    admin: bool = False,
+):
+    headers = env.admin_auth(actor) if admin else env.auth(actor)
     if key is not None:
         if header:
             headers["Idempotency-Key"] = key
@@ -513,8 +531,20 @@ def test_mutate_replay_charges_once_and_second_key_charges_again(env):
 
 
 def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env, monkeypatch):
-    purchased = _purchase(env, initial_text="base")
-    parent = purchased["variant_id"]
+    # Non-market card + root version seeded directly; a purchased holding is
+    # single-owner inventory and the legacy grant route refuses to co-own it.
+    news_service = NewsService(SqliteEventStore())
+    card_id, _ = news_service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "mutate rollback"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
+    parent, _ = news_service.emit_variant(card_id=card_id, author_id=ALICE, text="base")
+    news_service.grant_ownership(card_id=card_id, to_user_id=ALICE, granter_id="system")
     erin = f"user:idem:erin:{uuid4().hex[:6]}"
     # Make the 4-unit edit cost 4000 (p=1000 linear) so an ACTIVE Erin with
     # 3000 really fails with insufficient cash even though the client budget is
@@ -524,10 +554,10 @@ def test_mutate_failure_rolls_back_charge_and_retry_with_same_key_succeeds(env, 
     token = _claim_token(env.client, env.room, erin)
     erin_headers = {"X-Room-Id": env.room, "X-Player-Token": token}
     # Erin must be able to read the parent version she rewrites (root of the
-    # purchased card): grant her the card/root read relation.
+    # non-market card): grant her the card/root read relation as co-owner.
     grant = env.client.post(
         "/news/ownership/grant",
-        json={"card_id": purchased["card_id"], "to_user_id": erin, "granter_id": ALICE},
+        json={"card_id": card_id, "to_user_id": erin, "granter_id": ALICE},
         headers=env.auth(ALICE),
     )
     assert grant.status_code == 200, grant.text
@@ -661,6 +691,7 @@ def test_propagate_replay_charges_once_and_new_key_charges_again(env):
 
 
 def test_suppress_replay_adds_budget_and_event_once(env):
+    # chains/start and suppress are operator/author actions under strict auth.
     started = env.client.post(
         "/news/chains/start",
         json={
@@ -672,7 +703,7 @@ def test_suppress_replay_adds_budget_and_event_once(env):
             "grant_count": 1,
             "seed": 7,
         },
-        headers=env.auth(ALICE),
+        headers=env.admin_auth(ALICE),
     )
     assert started.status_code == 200, started.text
     chain_id = started.json()["chain_id"]
@@ -690,14 +721,14 @@ def test_suppress_replay_adds_budget_and_event_once(env):
     key = f"suppress-{uuid4()}"
     body = {"actor_id": ALICE, "chain_id": chain_id, "spend_influence": 2.0, "scope": "chain"}
 
-    first = _post(env, "/news/suppress", body, key=key)
+    first = _post(env, "/news/suppress", body, key=key, admin=True)
     assert first.status_code == 200, first.text
     assert first.headers.get("Idempotent-Replayed") is None
     first_body = first.json()
     assert _budget() == (2, 2.0)
     assert _events("news.propagation_suppressed") == 1
 
-    retry = _post(env, "/news/suppress", body, key=key)
+    retry = _post(env, "/news/suppress", body, key=key, admin=True)
     assert retry.status_code == 200, retry.text
     assert retry.headers.get("Idempotent-Replayed") == "true"
     assert retry.json() == first_body
@@ -705,13 +736,13 @@ def test_suppress_replay_adds_budget_and_event_once(env):
     assert _events("news.propagation_suppressed") == 1
 
     # Different key: existing rules add the suppression budget again.
-    second = _post(env, "/news/suppress", body, key=f"suppress2-{uuid4()}")
+    second = _post(env, "/news/suppress", body, key=f"suppress2-{uuid4()}", admin=True)
     assert second.status_code == 200, second.text
     assert second.json()["event_id"] != first_body["event_id"]
     assert _budget() == (4, 4.0)
     assert _events("news.propagation_suppressed") == 2
 
-    conflict = _post(env, "/news/suppress", {**body, "spend_influence": 3.0}, key=key)
+    conflict = _post(env, "/news/suppress", {**body, "spend_influence": 3.0}, key=key, admin=True)
     assert conflict.status_code == 409, conflict.text
     assert _budget() == (4, 4.0)
     assert _events("news.propagation_suppressed") == 2
@@ -928,35 +959,64 @@ def test_ownership_grant_and_transfer_are_idempotent_per_key(env):
     assert _table_count("news_ownership", "card_id = ?", (card_a,)) == 1
     assert _events("news.ownership_granted") == 2
 
+    # Legacy grant is for non-market cards.  A purchased holding is a
+    # single-owner inventory item (news_inventory_instances row): the old grant
+    # route must refuse to add a co-owner, and the sanctioned transfer below
+    # moves holding + ownership together.
+    news_service = NewsService(SqliteEventStore())
+    grant_card, _ = news_service.create_card(
+        kind="RUMOR",
+        image_anchor_id=None,
+        image_uri=None,
+        truth_payload={"note": "grantable non-market card"},
+        symbols=["BLUEGOLD"],
+        tags=["idem"],
+        actor_id=ALICE,
+    )
+    news_service.emit_variant(card_id=grant_card, author_id=ALICE, text="grantable root")
+    news_service.grant_ownership(card_id=grant_card, to_user_id=ALICE, granter_id="system")
+    assert _events("news.ownership_granted") == 3
+    assert _table_count("news_ownership", "card_id = ?", (grant_card,)) == 1
+
+    market_grant = _post(
+        env,
+        "/news/ownership/grant",
+        {"card_id": card_a, "to_user_id": BOB, "granter_id": ALICE},
+        key=f"market-grant-{uuid4()}",
+    )
+    assert market_grant.status_code in {400, 403, 409}, market_grant.text
+    assert _table_count("news_ownership", "card_id = ?", (card_a,)) == 1
+    assert _events("news.ownership_granted") == 3
+
     # Grant: same key replays; a different key is a legitimate re-grant.
     grant_key = f"grant-{uuid4()}"
-    grant_body = {"card_id": card_a, "to_user_id": BOB, "granter_id": ALICE}
+    grant_body = {"card_id": grant_card, "to_user_id": BOB, "granter_id": ALICE}
     first_grant = _post(env, "/news/ownership/grant", grant_body, key=grant_key)
     assert first_grant.status_code == 200, first_grant.text
     assert first_grant.headers.get("Idempotent-Replayed") is None
     first_grant_body = first_grant.json()
-    assert _table_count("news_ownership", "card_id = ?", (card_a,)) == 2
-    assert _table_count("news_ownership", "card_id = ? AND user_id = ?", (card_a, BOB)) == 1
-    assert _events("news.ownership_granted") == 3
+    assert _table_count("news_ownership", "card_id = ?", (grant_card,)) == 2
+    assert _table_count("news_ownership", "card_id = ? AND user_id = ?", (grant_card, BOB)) == 1
+    assert _events("news.ownership_granted") == 4
 
     grant_retry = _post(env, "/news/ownership/grant", grant_body, key=grant_key)
     assert grant_retry.status_code == 200, grant_retry.text
     assert grant_retry.headers.get("Idempotent-Replayed") == "true"
     assert grant_retry.json() == first_grant_body
-    assert _table_count("news_ownership", "card_id = ?", (card_a,)) == 2
-    assert _events("news.ownership_granted") == 3
+    assert _table_count("news_ownership", "card_id = ?", (grant_card,)) == 2
+    assert _events("news.ownership_granted") == 4
 
     second_grant = _post(env, "/news/ownership/grant", grant_body, key=f"grant2-{uuid4()}")
     assert second_grant.status_code == 200, second_grant.text
     assert second_grant.json()["event_id"] != first_grant_body["event_id"]
-    assert _table_count("news_ownership", "card_id = ?", (card_a,)) == 2  # INSERT OR REPLACE
-    assert _events("news.ownership_granted") == 4
+    assert _table_count("news_ownership", "card_id = ?", (grant_card,)) == 2  # INSERT OR REPLACE
+    assert _events("news.ownership_granted") == 5
 
     grant_conflict = _post(
         env, "/news/ownership/grant", {**grant_body, "to_user_id": CAROL}, key=grant_key
     )
     assert grant_conflict.status_code == 409, grant_conflict.text
-    assert _events("news.ownership_granted") == 4
+    assert _events("news.ownership_granted") == 5
 
     # Transfer: first success is replayable even though the sender no longer
     # owns the card (a new unkeyed retry would fail with 400).
