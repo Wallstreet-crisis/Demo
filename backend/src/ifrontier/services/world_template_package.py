@@ -50,6 +50,7 @@ from ifrontier.services.world_template_common import (  # noqa: F401
     chain_node_instance_id,
     error,
     iter_reference_entries,
+    looks_like_room_known_card_ref,
     materialize_world_package,
     normalize_schedule,
     package_content_hash,
@@ -242,6 +243,70 @@ def _validate_card_refs(
                     f"{key} references unknown card local id {raw!r}",
                 )
             )
+    _validate_world_action_refs(
+        refs_obj,
+        path=path,
+        card_locals=card_locals,
+        errors=errors,
+    )
+
+
+def _validate_world_action_refs(
+    obj: Any,
+    *,
+    path: str,
+    card_locals: Set[str],
+    errors: List[Dict[str, str]],
+) -> None:
+    """Validate ``world_action.card_id`` local refs without breaking old raw ids."""
+
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            key_str = str(key)
+            child_path = f"{path}.{key_str}" if path else key_str
+            if key_str == "world_action" and isinstance(value, dict):
+                raw = value.get("card_id")
+                if raw is not None:
+                    if not isinstance(raw, str):
+                        errors.append(
+                            error(
+                                "INVALID_WORLD_ACTION_CARD_REF",
+                                f"{child_path}.card_id",
+                                "world_action.card_id must be a string",
+                            )
+                        )
+                    else:
+                        candidate = raw.strip()
+                        if (
+                            candidate
+                            and candidate not in card_locals
+                            and not candidate.startswith("external:")
+                            and not looks_like_room_known_card_ref(candidate)
+                        ):
+                            errors.append(
+                                error(
+                                    "DANGLING_CARD_REFERENCE",
+                                    f"{child_path}.card_id",
+                                    f"world_action.card_id references unknown card local id {candidate!r}; "
+                                    "use external:<id> for an external/room-known card",
+                                )
+                            )
+            if isinstance(value, (dict, list)):
+                _validate_world_action_refs(
+                    value,
+                    path=child_path,
+                    card_locals=card_locals,
+                    errors=errors,
+                )
+    elif isinstance(obj, list):
+        for index, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                _validate_world_action_refs(
+                    item,
+                    path=f"{path}[{index}]",
+                    card_locals=card_locals,
+                    errors=errors,
+                )
 
 
 def _validate_chain_tree(

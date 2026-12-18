@@ -521,6 +521,7 @@ def _publication_result(effect: Any) -> dict[str, Any] | None:
         "variant_id": getattr(effect, "variant_id", None),
         "disclosed_at": getattr(effect, "disclosed_at", None),
         "idempotent": bool(getattr(effect, "idempotent", False)),
+        "error": getattr(effect, "error", None),
     }
 
 
@@ -529,6 +530,7 @@ def execute_world_action(
     *,
     news_service: Any = None,
     event_store: Any = None,
+    reactor: Callable[[Any], Any] | None = None,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Execute the trusted world action of one consumed holding, atomically.
@@ -540,6 +542,17 @@ def execute_world_action(
     ignored.  The caller is expected to already have consumed the credential
     inside the same transaction; on any error this function raises and the
     caller rolls the transaction back.
+
+    A notification/broadcast failure after the world fact is committed is
+    representable by the publication result (``BROADCAST_FAILED`` /
+    ``REACTION_FAILED``) and is non-fatal: the occurrence, credential and
+    publication rows commit and can be retried without re-consuming or
+    duplicating the fact.  When ``card_id`` links an authored scenario card,
+    that card/delivery/guidance owns the single economic reaction; any
+    ``reactor`` passed for the linked action is intentionally suppressed on
+    the direct fact report so the same occurrence cannot trigger duplicate bot
+    or market-maker reactions.  Standalone actions default to report-only
+    (``reactor=None``); RoomEngine does not inject a reactor by default.
     """
     from ifrontier.services import world_facts, world_plot, world_publication
     from ifrontier.services.news import NewsService
@@ -805,6 +818,7 @@ def execute_world_action(
                         approved_by=publication_cfg.get("approved_by") or "host:world-intervention",
                         news_service=news_service,
                         event_store=event_store,
+                        reactor=reactor if not scenario_card_id else None,
                         now=now_value,
                         disclosed_at=now_value,
                         actor_id="system",
@@ -815,7 +829,16 @@ def execute_world_action(
                         f"world publication failed: {exc}",
                         status_code=500,
                     ) from exc
-                if str(published.status) not in {"PUBLISHED", "ALREADY_PUBLISHED"}:
+                # Fact/credential/publication rows commit together even when
+                # the optional notification or bot reaction failed.  Only a
+                # hard publication failure (no persisted report) rolls back;
+                # BROADCAST_FAILED/REACTION_FAILED can be retried later.
+                if str(published.status) not in {
+                    "PUBLISHED",
+                    "ALREADY_PUBLISHED",
+                    "BROADCAST_FAILED",
+                    "REACTION_FAILED",
+                }:
                     raise _error(
                         "WORLD_ACTION_PUBLICATION_FAILED",
                         f"world publication ended as {published.status}: {published.error or 'unknown error'}",
@@ -980,7 +1003,10 @@ def simulated_effect(
 
 
 def build_world_hook(
-    *, news_service: Any = None, event_store: Any = None
+    *,
+    news_service: Any = None,
+    event_store: Any = None,
+    reactor: Callable[[Any], Any] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Return a room-scoped hook for :class:`NewsInventoryService`.
 
@@ -991,7 +1017,10 @@ def build_world_hook(
 
     def _hook(payload: Mapping[str, Any]) -> dict[str, Any]:
         return execute_world_action(
-            payload, news_service=news_service, event_store=event_store
+            payload,
+            news_service=news_service,
+            event_store=event_store,
+            reactor=reactor,
         )
 
     return _hook

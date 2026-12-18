@@ -13,7 +13,7 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 
 WORLD_PACKAGE_FORMAT = "ifrontier.world_package"
@@ -328,6 +328,81 @@ def _ref_value_strings(value: Any) -> List[str]:
     return []
 
 
+def _path_is_world_action(path: str) -> bool:
+    """True for the dictionary path of a ``world_action`` mapping."""
+
+    tail = str(path or "").rsplit(".", 1)[-1]
+    return tail == "world_action"
+
+
+def looks_like_room_known_card_ref(value: str) -> bool:
+    """Whether a raw external/room-known card id is clearly namespace-qualified.
+
+    Package-local card ids win the mapping lookup first.  A bare identifier
+    which is not a local card and is not prefixed with ``external:`` is
+    treated as a dangling local reference; namespaced ids (``scn:war:1``) and
+    UUID instance ids remain accepted for compatibility with existing rooms.
+    """
+
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("external:") or ":" in raw:
+        return True
+    try:
+        UUID(raw)
+        return True
+    except ValueError:
+        return False
+
+
+def _map_world_action_card_ref(
+    value: str,
+    card_map: Dict[str, str],
+    *,
+    errors: Optional[List[Dict[str, str]]] = None,
+    path: str = "",
+) -> str:
+    """Remap ``world_action.card_id``: local id -> instance, external -> raw id.
+
+    Unlike generic ``*_card_local_id`` keys, ``world_action.card_id`` has a
+    long-standing meaning as a runtime/room-known id.  Local package ids win;
+    ``external:<id>`` becomes the raw id; qualified room-known ids pass through
+    unchanged for backward compatibility.
+    """
+
+    if value in card_map:
+        return card_map[value]
+    if value.startswith("external:"):
+        return value[len("external:") :]
+    if errors is not None and not looks_like_room_known_card_ref(value):
+        errors.append(
+            error(
+                "DANGLING_CARD_REFERENCE",
+                path,
+                f"world_action.card_id references unknown card local id {value!r}; "
+                "use external:<id> for an external/room-known card",
+            )
+        )
+    return value
+
+
+def _reverse_world_action_card_ref(value: str, reverse_card_map: Dict[str, str]) -> str:
+    """Reverse-map a runtime ``world_action.card_id`` without breaking externals."""
+
+    if value in reverse_card_map:
+        return reverse_card_map[value]
+    if value.startswith("external:"):
+        return value
+    if looks_like_room_known_card_ref(value):
+        # Namespaced and UUID room-known ids keep their raw form (old packages
+        # such as ``scn:war:1`` round-trip unchanged).
+        return value
+    # A bare unknown runtime id is an external ref; make the export explicit so
+    # a later import does not treat it as a dangling package-local id.
+    return "external:" + value
+
+
 def iter_reference_entries(obj: Any, path: str = ""):
     """Yield ``(path, key, value, owning_dict)`` for card-reference keys."""
 
@@ -384,8 +459,17 @@ def remap_references(
         out: Dict[str, Any] = {}
         mapped_primary: List[str] = []
         companion_primary: Optional[str] = None
+        world_action_context = _path_is_world_action(path)
         for key, value in obj.items():
             key_str = str(key)
+            if world_action_context and key_str == "card_id" and isinstance(value, str):
+                out[key] = _map_world_action_card_ref(
+                    value,
+                    card_map,
+                    errors=errors,
+                    path=f"{path}.{key_str}" if path else key_str,
+                )
+                continue
             if _ref_key_matches(key_str) and isinstance(value, (str, list, tuple)):
                 if isinstance(value, str):
                     mapped = _map_ref_value(value, card_map, external_prefix=external_prefix, errors=errors, path=f"{path}.{key_str}" if path else key_str)
@@ -446,6 +530,7 @@ def reverse_remap_references(
     reverse_card_map: Dict[str, str],
     *,
     add_external_prefix_for_unknown: bool = True,
+    path: str = "",
 ) -> Any:
     """Map runtime instance card ids back to package-local ids for export."""
 
@@ -461,19 +546,35 @@ def reverse_remap_references(
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         has_ref_key = False
+        world_action_context = _path_is_world_action(path)
         for key, value in obj.items():
             key_str = str(key)
+            if world_action_context and key_str == "card_id" and isinstance(value, str):
+                out[key] = _reverse_world_action_card_ref(value, reverse_card_map)
+                continue
             if _ref_key_matches(key_str) and isinstance(value, (str, list, tuple)):
                 has_ref_key = True
                 if isinstance(value, str):
                     out[key] = _reverse_value(value)
                 else:
                     out[key] = [
-                        _reverse_value(item) if isinstance(item, str) else reverse_remap_references(item, reverse_card_map, add_external_prefix_for_unknown=add_external_prefix_for_unknown)
-                        for item in value
+                        _reverse_value(item)
+                        if isinstance(item, str)
+                        else reverse_remap_references(
+                            item,
+                            reverse_card_map,
+                            add_external_prefix_for_unknown=add_external_prefix_for_unknown,
+                            path=f"{path}.{key_str}[{idx}]" if path else f"{key_str}[{idx}]",
+                        )
+                        for idx, item in enumerate(value)
                     ]
             else:
-                out[key] = reverse_remap_references(value, reverse_card_map, add_external_prefix_for_unknown=add_external_prefix_for_unknown)
+                out[key] = reverse_remap_references(
+                    value,
+                    reverse_card_map,
+                    add_external_prefix_for_unknown=add_external_prefix_for_unknown,
+                    path=f"{path}.{key_str}" if path else key_str,
+                )
         if has_ref_key and "card_id" in obj and isinstance(obj.get("card_id"), str):
             raw_card_id = obj.get("card_id")
             if raw_card_id in reverse_card_map:
@@ -483,8 +584,13 @@ def reverse_remap_references(
         return out
     if isinstance(obj, list):
         return [
-            reverse_remap_references(item, reverse_card_map, add_external_prefix_for_unknown=add_external_prefix_for_unknown)
-            for item in obj
+            reverse_remap_references(
+                item,
+                reverse_card_map,
+                add_external_prefix_for_unknown=add_external_prefix_for_unknown,
+                path=f"{path}[{idx}]" if path else f"[{idx}]",
+            )
+            for idx, item in enumerate(obj)
         ]
     return obj
 
