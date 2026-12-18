@@ -19,6 +19,9 @@ from ifrontier.domain.events.payloads import (
 from ifrontier.domain.events.types import EventType
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite import news as news_db
+from ifrontier.infra.sqlite import news_mutation as mutation_db
+from ifrontier.services.news_mutation_claims import normalize_visible_claim
+from ifrontier.services.news_patch import diff_summary
 from ifrontier.services.game_time import economic_now, parse_time_utc
 
 from ifrontier.domain.news.prototypes import NewsPrototype, prototype_registry
@@ -385,6 +388,7 @@ class NewsService:
         risk_roll: Dict[str, Any] | None = None,
         correlation_id: UUID | None = None,
         now: datetime | str | None = None,
+        visible_claim: Dict[str, Any] | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
         now = _resolve_now(now)
         variant_id = str(uuid4())
@@ -393,6 +397,18 @@ class NewsService:
         if card is None:
             raise ValueError("card not found")
 
+        # A version emitted with a parent is a derived version; its depth must
+        # follow the chain (design 22: no zero-depth parent links).  Ordinary
+        # ownership transfer never reaches this path and never changes depth.
+        mutation_depth = 0
+        if parent_variant_id:
+            parent = news_db.get_variant(parent_variant_id)
+            if parent is None or str(parent.get("card_id") or "") != str(card_id):
+                raise ValueError("parent variant not found")
+            mutation_depth = int(parent.get("mutation_depth") or 0) + 1
+
+        normalized_claim = normalize_visible_claim(visible_claim) if visible_claim is not None else None
+
         news_db.save_news(
             card_id=card_id,
             variant_id=variant_id,
@@ -400,11 +416,19 @@ class NewsService:
             text=text,
             author_id=author_id,
             parent_variant_id=parent_variant_id,
-            mutation_depth=0,
+            mutation_depth=mutation_depth,
             influence_cost=float(influence_cost),
             risk_roll=risk_roll,
             published_at=now.isoformat(),
         )
+        if normalized_claim is not None:
+            mutation_db.save_claim(
+                variant_id,
+                str(card_id),
+                normalized_claim["claim"],
+                normalized_claim["claim_text"],
+                normalized_claim["claim_digest"],
+            )
 
         payload = NewsVariantEmittedPayload(
             card_id=card_id,
@@ -437,7 +461,16 @@ class NewsService:
         risk_roll: Dict[str, Any] | None = None,
         correlation_id: UUID | None = None,
         now: datetime | str | None = None,
+        visible_claim: Dict[str, Any] | None = None,
+        version_meta: Dict[str, Any] | None = None,
     ) -> tuple[str, EventEnvelopeJson]:
+        """Low-level append-only mutation.
+
+        This helper is for trusted internal callers (evidence/scenario tests,
+        the billing service).  Player-facing routes must go through
+        ``services.news_mutation.NewsMutationService`` which enforces read
+        permission, visible-diff pricing, quotes and cumulative billing.
+        """
         now = _resolve_now(now)
         new_variant_id = str(uuid4())
 
@@ -451,6 +484,22 @@ class NewsService:
             raise ValueError("card not found")
         # Depth increases by 1
         new_depth = int(parent.get("mutation_depth", 0)) + 1
+        normalized_claim = normalize_visible_claim(visible_claim) if visible_claim is not None else None
+
+        if version_meta is None:
+            summary = diff_summary(str(parent.get("text") or ""), new_text)
+            meta: Dict[str, Any] = {
+                "edit_units": int(summary["edit_units"]),
+                "diff_digest": str(summary["digest"]),
+                "diff_json": json.dumps(summary, ensure_ascii=False),
+                "units_before": 0,
+                "units_after": 0,
+                "cost_cents": 0,
+                "pricing_json": "{}",
+                "quote_id": None,
+            }
+        else:
+            meta = dict(version_meta)
 
         news_db.save_news(
             card_id=card_id,
@@ -464,6 +513,14 @@ class NewsService:
             risk_roll=risk_roll,
             published_at=now.isoformat(),
         )
+        if normalized_claim is not None:
+            mutation_db.save_claim(
+                new_variant_id,
+                card_id,
+                normalized_claim["claim"],
+                normalized_claim["claim_text"],
+                normalized_claim["claim_digest"],
+            )
         payload = NewsVariantMutatedPayload(
             card_id=card_id,
             new_variant_id=new_variant_id,
@@ -483,6 +540,22 @@ class NewsService:
         )
         event_json = EventEnvelopeJson.from_envelope(envelope)
         self._event_store.append(event_json)
+        mutation_db.save_version_meta(
+            variant_id=new_variant_id,
+            source_id=card_id,
+            parent_variant_id=parent_variant_id,
+            editor_id=str(editor_id),
+            depth=new_depth,
+            edit_units=int(meta.get("edit_units") or 0),
+            diff_digest=str(meta.get("diff_digest") or ""),
+            diff_json=str(meta.get("diff_json") or "{}"),
+            units_before=int(meta.get("units_before") or 0),
+            units_after=int(meta.get("units_after") or 0),
+            cost_cents=int(meta.get("cost_cents") or 0),
+            pricing_json=str(meta.get("pricing_json") or "{}"),
+            quote_id=meta.get("quote_id"),
+            created_at=now.isoformat(),
+        )
         return new_variant_id, event_json
 
     def deliver_variant(
@@ -684,9 +757,39 @@ class NewsService:
         return count, event_json, False
 
     def list_inbox(self, *, player_id: str, limit: int = 50) -> List[Dict[str, Any]]:
-        return news_db.list_inbox(user_id=player_id, limit=int(limit))
+        """Player inbox projection.
+
+        Hidden card truth and writer-supplied risk data are never returned to
+        readers; free rewrite state (is this a rewritten copy, how many layers)
+        and the author's *visible* claim are included instead.  Old稿/隐藏层
+        content is not part of the inbox.
+        """
+        items = news_db.list_inbox(user_id=player_id, limit=int(limit))
+        out: List[Dict[str, Any]] = []
+        for raw in items:
+            item = {
+                key: value
+                for key, value in raw.items()
+                if key not in {"truth_payload", "truth_payload_json", "risk_roll", "risk_roll_json"}
+            }
+            depth = int(item.get("mutation_depth") or 0)
+            item["is_rewritten"] = depth > 0
+            item["rewrite_layers"] = depth
+            item["issuance"] = "rewritten" if depth > 0 else "original_issuance"
+            claim_row = mutation_db.get_claim(str(item.get("variant_id") or ""))
+            item["visible_claim"] = claim_row.get("claim") if claim_row else None
+            item["claim_text"] = claim_row.get("claim_text") if claim_row else ""
+            out.append(item)
+        return out
 
     def get_variant_context(self, *, variant_id: str) -> Dict[str, Any] | None:
+        """Reader-visible context used by robots and reader-facing tools.
+
+        Deliberately excludes the card's hidden ``truth_payload`` (world truth,
+        direction, risk data) and writer-supplied ``risk_roll``.  Only the
+        visible text, visible version metadata, source identity for clustering
+        and the author's public claim are exposed.
+        """
         v = news_db.get_variant(variant_id)
         if v is None:
             return None
@@ -698,14 +801,33 @@ class NewsService:
         if card is None:
             return None
 
-        truth_payload_json = json.dumps(card.truth_payload or {}, ensure_ascii=False)
+        claim_row = mutation_db.get_claim(variant_id)
+        root_variant_id = variant_id
+        cursor = v
+        seen = {variant_id}
+        for _ in range(128):
+            parent_id = str(cursor.get("parent_variant_id") or "").strip()
+            if not parent_id or parent_id in seen:
+                break
+            parent = news_db.get_variant(parent_id)
+            if parent is None:
+                break
+            seen.add(parent_id)
+            root_variant_id = parent_id
+            cursor = parent
         return {
+            "variant_id": variant_id,
             "text": v.get("text") or "",
             "author_id": v.get("author_id") or "",
             "mutation_depth": int(v.get("mutation_depth") or 0),
             "symbols": card.symbols or [],
-            "truth_payload_json": truth_payload_json,
             "kind": card.kind,
+            "source_id": card_id,
+            "parent_variant_id": v.get("parent_variant_id"),
+            "root_variant_id": root_variant_id,
+            "published_at": v.get("published_at") or v.get("created_at") or "",
+            "visible_claim": claim_row.get("claim") if claim_row else None,
+            "claim_text": claim_row.get("claim_text") if claim_row else "",
         }
 
     def grant_ownership(

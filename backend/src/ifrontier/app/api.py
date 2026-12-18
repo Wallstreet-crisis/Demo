@@ -38,6 +38,7 @@ from ifrontier.services.contracts import ContractService
 from ifrontier.services.contract_agent import ContractAgent
 from ifrontier.services.chat import ChatService
 from ifrontier.services.news import NewsService
+from ifrontier.services.news_mutation import NewsMutationError, emit_variant_authorized, mutate_variant_charged
 from ifrontier.services.news_tick import NewsTickEngine
 from ifrontier.domain.news.prototypes import StoreTriggerMode, prototype_registry
 from ifrontier.services.game_time import economic_now, load_game_time_config_from_env
@@ -3592,6 +3593,7 @@ class NewsEmitVariantRequest(BaseModel):
     parent_variant_id: str | None = None
     influence_cost: float = 0.0
     risk_roll: Dict[str, Any] | None = None
+    visible_claim: Dict[str, Any] | None = None
     correlation_id: UUID | None = None
     request_id: str | None = None
 
@@ -3600,6 +3602,11 @@ class NewsEmitVariantResponse(BaseModel):
     variant_id: str
     event_id: UUID
     correlation_id: UUID | None
+    billed: bool | None = None
+    cost_cash: float | None = None
+    depth: int | None = None
+    edit_units: int | None = None
+    is_rewritten: bool | None = None
 
 
 @router.post("/news/variants/emit")
@@ -3621,27 +3628,38 @@ async def news_emit_variant(req: NewsEmitVariantRequest, request: Request = None
             return replayed
         try:
             with transaction():
-                variant_id, event_json = _get_room_news_service().emit_variant(
+                # Parent-linked emit is a rewrite: it must go through the same
+                # billed/permissioned mutation service (no free rewrite bypass).
+                outcome = emit_variant_authorized(
+                    _get_room_news_service(),
                     card_id=req.card_id,
                     author_id=req.author_id,
                     text=req.text,
                     parent_variant_id=req.parent_variant_id,
-                    influence_cost=req.influence_cost,
+                    visible_claim=req.visible_claim,
                     risk_roll=req.risk_roll,
                     correlation_id=req.correlation_id,
                 )
+                event_json = outcome.pop("event_json")
                 response = NewsEmitVariantResponse(
-                    variant_id=variant_id,
+                    variant_id=outcome["variant_id"],
                     event_id=event_json.event_id,
                     correlation_id=event_json.correlation_id,
+                    billed=bool(outcome.get("billed")),
+                    cost_cash=float(outcome.get("cost_cash") or 0.0),
+                    depth=int(outcome.get("depth") or 0),
+                    edit_units=int(outcome.get("edit_units") or 0),
+                    is_rewritten=bool(outcome.get("depth")),
                 )
                 guard.finalize(response)
         except idem.IdempotencyError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except NewsMutationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_EMITTED)], event_json.model_dump())
+        await hub.broadcast_many(["events", str(event_json.event_type)], event_json.model_dump())
         return response
     finally:
         guard.close()
@@ -3654,6 +3672,7 @@ class NewsMutateVariantRequest(BaseModel):
     influence_cost: float = 0.0
     spend_cash: float | None = None
     risk_roll: Dict[str, Any] | None = None
+    visible_claim: Dict[str, Any] | None = None
     correlation_id: UUID | None = None
     request_id: str | None = None
 
@@ -3662,18 +3681,16 @@ class NewsMutateVariantResponse(BaseModel):
     new_variant_id: str
     event_id: UUID
     correlation_id: UUID | None
+    edit_units: int | None = None
+    cost_cash: float | None = None
+    depth: int | None = None
+    is_rewritten: bool | None = None
+    visible_claim: Optional[Dict[str, Any]] = None
 
 
 @router.post("/news/variants/mutate")
 async def news_mutate_variant(req: NewsMutateVariantRequest, request: Request = None) -> NewsMutateVariantResponse:
     endpoint = "POST /news/variants/mutate"
-    cash_cost = 0.0
-    if req.spend_cash is not None and req.spend_cash > 0:
-        cash_cost = float(req.spend_cash)
-    else:
-        unit_cash = float(os.getenv("IF_NEWS_MUTATE_CASH_PER_CHAR") or "0.0")
-        cash_cost = float(len(req.new_text or "")) * float(unit_cash)
-
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.editor_id, payload=payload)
     if replayed is not None:
@@ -3690,29 +3707,38 @@ async def news_mutate_variant(req: NewsMutateVariantRequest, request: Request = 
             return replayed
         try:
             with transaction():
-                # 扣费与改写/事件同一事务：失败或重试都不会只扣钱不改写。
-                if cash_cost > 0:
-                    spend_cash(account_id=req.editor_id, amount=float(cash_cost), event_id=str(uuid4()))
-                new_variant_id, event_json = _get_room_news_service().mutate_variant(
+                # Server-side visible-diff pricing + cumulative billing + parent
+                # read permission + atomic charge/version/progress.  `spend_cash`
+                # is only a maximum acceptable budget, never the charged amount.
+                outcome = mutate_variant_charged(
+                    _get_room_news_service(),
                     parent_variant_id=req.parent_variant_id,
                     editor_id=req.editor_id,
                     new_text=req.new_text,
-                    influence_cost=float(req.influence_cost),
+                    max_spend_cash=req.spend_cash,
+                    visible_claim=req.visible_claim,
                     risk_roll=req.risk_roll,
                     correlation_id=req.correlation_id,
                 )
                 response = NewsMutateVariantResponse(
-                    new_variant_id=new_variant_id,
-                    event_id=event_json.event_id,
-                    correlation_id=event_json.correlation_id,
+                    new_variant_id=outcome.new_variant_id,
+                    event_id=outcome.event_id,
+                    correlation_id=outcome.correlation_id,
+                    edit_units=outcome.edit_units,
+                    cost_cash=outcome.cost_cash,
+                    depth=outcome.depth,
+                    is_rewritten=True,
+                    visible_claim=outcome.visible_claim,
                 )
                 guard.finalize(response)
         except idem.IdempotencyError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except NewsMutationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_MUTATED)], event_json.model_dump())
+        await hub.broadcast_many(["events", str(EventType.NEWS_VARIANT_MUTATED)], outcome.event_json.model_dump())
         return response
     finally:
         guard.close()

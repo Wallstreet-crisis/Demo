@@ -25,7 +25,15 @@ from ifrontier.services.market_session import MarketPhase, get_market_session
 from ifrontier.infra.sqlite.market import get_price_series
 from ifrontier.services.news import NewsService
 from ifrontier.services.matching import submit_limit_order, submit_market_order
-from ifrontier.services.news_intelligence import NewsIntelligenceEngine
+from ifrontier.services.news_intelligence import (
+    NewsIntelligenceEngine,
+    ReaderView,
+    build_reader_view,
+)
+
+
+_DEFAULT_SYMBOLS = ["BLUEGOLD", "MARS_GEN", "CIVILBANK", "NEURALINK"]
+_ROBOT_VISIBLE_KIND_FIELDS = ("kind",)
 
 
 @dataclass(frozen=True)
@@ -44,10 +52,7 @@ class CommonBotCohortConfig:
 @dataclass(frozen=True)
 class _PendingMarketOpenReaction:
     correlation_id: UUID
-    variant_id: str
-    news_text: str
-    symbols: List[str]
-    truth_payload: Dict[str, Any]
+    reader: ReaderView
 
 
 class CommonBotEmergencyRunner:
@@ -96,25 +101,17 @@ class CommonBotEmergencyRunner:
         if not variant_id:
             return []
 
-        ctx_news = self._load_variant_context(variant_id)
-        variant_text = str(ctx_news.get("text") or "")
-        symbols = ctx_news.get("symbols") or []
-        truth_payload = ctx_news.get("truth_payload") or {}
-        author_id = str(ctx_news.get("author_id") or "system")
-        mutation_depth = int(ctx_news.get("mutation_depth") or 0)
+        reader = self._reader_view(variant_id)
+        variant_text = reader.robot_news_text()
+        symbols = list(reader.symbols)
+        author_id = reader.author_id
+        mutation_depth = reader.mutation_depth
+        # Robots only receive the visible card kind; hidden truth payloads,
+        # world facts and writer risk parameters never enter this chain.
+        robot_truth_payload = {"kind": reader.kind}
 
-        if not symbols:
-            # v0.1: 对于 WORLD_EVENT 等可能影响全局的新闻，如果没定义符号，则赋予默认关键证券
-            symbols = ["BLUEGOLD", "MARS_GEN", "CIVILBANK", "NEURALINK"]
-            _log.debug("News %s has no symbols, using defaults: %s", variant_id, symbols)
-
-        signal = self._intel.build_signal(
-            variant_id=variant_id,
-            news_text=variant_text,
-            symbols=symbols,
-            truth_payload=truth_payload,
-            author_id=author_id,
-            mutation_depth=mutation_depth,
+        signal = self._intel.build_reader_signal(
+            reader,
             force=force or channel == "GLOBAL_MANDATORY",
         )
         self._intel.ingest(signal)
@@ -164,7 +161,7 @@ class CommonBotEmergencyRunner:
                     news_text=variant_text,
                     news_window=ctx.recent_news_items, # 传入新闻序列
                     use_llm=cohort.use_llm,
-                    truth_payload=truth_payload,
+                    truth_payload=robot_truth_payload,
                     is_insider=cohort.is_insider,
                     author_id=author_id,
                     mutation_depth=mutation_depth,
@@ -187,10 +184,7 @@ class CommonBotEmergencyRunner:
                     # 休市期间仅产生可观测的决策事件，且记录“开市补决策”状态。
                     self._pending_market_open = _PendingMarketOpenReaction(
                         correlation_id=corr,
-                        variant_id=variant_id,
-                        news_text=variant_text,
-                        symbols=list(symbols),
-                        truth_payload=truth_payload,
+                        reader=reader,
                     )
                     continue
 
@@ -220,21 +214,14 @@ class CommonBotEmergencyRunner:
         # 清除 pending，避免反复触发
         self._pending_market_open = None
 
-        ctx_news = self._load_variant_context(pending.variant_id)
-        variant_text = str(ctx_news.get("text") or pending.news_text)
-        symbols = list(ctx_news.get("symbols") or pending.symbols)
-        author_id = str(ctx_news.get("author_id") or "system")
-        mutation_depth = int(ctx_news.get("mutation_depth") or 0)
+        reader = pending.reader
+        variant_text = reader.robot_news_text()
+        symbols = list(reader.symbols)
+        author_id = reader.author_id
+        mutation_depth = reader.mutation_depth
+        robot_truth_payload = {"kind": reader.kind}
 
-        signal = self._intel.build_signal(
-            variant_id=pending.variant_id,
-            news_text=variant_text,
-            symbols=symbols,
-            truth_payload=pending.truth_payload,
-            author_id=author_id,
-            mutation_depth=mutation_depth,
-            force=True,
-        )
+        signal = self._intel.build_reader_signal(reader, force=True)
         self._intel.ingest(signal)
 
         emitted: List[EventEnvelopeJson] = []
@@ -252,8 +239,8 @@ class CommonBotEmergencyRunner:
 
             ctx = self._build_shared_context(
                 cohort=cohort,
-                variant_id=pending.variant_id,
-                news_text=pending.news_text,
+                variant_id=reader.variant_id,
+                news_text=variant_text,
                 symbols=symbols,
                 recent_news_items=recent_news_items
             )
@@ -272,10 +259,10 @@ class CommonBotEmergencyRunner:
                     price_series=ctx.trends.symbol_price_series.get(symbol, []),
                     bot_id=cohort.bot_id,
                     correlation_id=pending.correlation_id,
-                    news_text=pending.news_text,
+                    news_text=variant_text,
                     news_window=ctx.recent_news_items,
                     use_llm=cohort.use_llm,
-                    truth_payload=pending.truth_payload,
+                    truth_payload=robot_truth_payload,
                     is_insider=cohort.is_insider,
                     author_id=author_id,
                     mutation_depth=mutation_depth,
@@ -357,6 +344,19 @@ class CommonBotEmergencyRunner:
         rec = self._news.get_variant_context(variant_id=variant_id)
         return rec or {}
 
+    def _reader_view(self, variant_id: str) -> ReaderView:
+        """Build the reader-visible view (never hidden truth) for a version."""
+        ctx = self._load_variant_context(variant_id)
+        view = build_reader_view(variant_id=variant_id, ctx=ctx)
+        if not view.symbols:
+            # v0.1: cards without explicit symbols still reach the default
+            # watchlist; symbols are visible card metadata, not hidden truth.
+            source = dict(ctx or {})
+            source["symbols"] = list(_DEFAULT_SYMBOLS)
+            view = build_reader_view(variant_id=variant_id, ctx=source)
+            _log.debug("News %s has no symbols, using defaults: %s", variant_id, list(_DEFAULT_SYMBOLS))
+        return view
+
     async def react_to_delivery(
         self,
         *,
@@ -374,25 +374,14 @@ class CommonBotEmergencyRunner:
 
         _log.debug("react_to_delivery: Bot %s reacting to news %s", to_player_id, variant_id)
         
-        ctx_news = self._load_variant_context(variant_id)
-        variant_text = str(ctx_news.get("text") or "")
-        symbols = ctx_news.get("symbols") or []
-        truth_payload = ctx_news.get("truth_payload") or {}
-        author_id = str(ctx_news.get("author_id") or "system")
-        mutation_depth = int(ctx_news.get("mutation_depth") or 0)
+        reader = self._reader_view(variant_id)
+        variant_text = reader.robot_news_text()
+        symbols = list(reader.symbols)
+        author_id = reader.author_id
+        mutation_depth = reader.mutation_depth
+        robot_truth_payload = {"kind": reader.kind}
 
-        if not symbols:
-            symbols = ["BLUEGOLD", "MARS_GEN", "CIVILBANK", "NEURALINK"]
-
-        signal = self._intel.build_signal(
-            variant_id=variant_id,
-            news_text=variant_text,
-            symbols=symbols,
-            truth_payload=truth_payload,
-            author_id=author_id,
-            mutation_depth=mutation_depth,
-            force=False,
-        )
+        signal = self._intel.build_reader_signal(reader, force=False)
         self._intel.ingest(signal)
 
         corr = delivery_event.correlation_id or uuid4()
@@ -438,7 +427,7 @@ class CommonBotEmergencyRunner:
                 news_text=variant_text,
                 news_window=ctx.recent_news_items,
                 use_llm=target_cohort.use_llm,
-                truth_payload=truth_payload,
+                truth_payload=robot_truth_payload,
                 is_insider=target_cohort.is_insider,
                 author_id=author_id,
                 mutation_depth=mutation_depth,
