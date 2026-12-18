@@ -35,6 +35,7 @@ from ifrontier.infra.sqlite import news_market as market_db
 from ifrontier.infra.sqlite.db import get_connection, is_transaction_active, transaction
 from ifrontier.infra.sqlite.ledger import spend_cash
 from ifrontier.services import rights as rights_service
+from ifrontier.services import world_intervention
 from ifrontier.services.news import NewsService
 from ifrontier.services.news_market import (
     INTERVENTION_CREDENTIAL_KIND,
@@ -895,9 +896,23 @@ class NewsInventoryService:
         action: Optional[str] = None,
         request_key: Optional[str] = None,
         world_hook: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        allow_simulated: bool = False,
         now: datetime | str | None = None,
     ) -> Dict[str, Any]:
+        """Consume one single-use world-intervention credential.
+
+        The formal path (the default) executes the server-authored
+        ``world_action`` configured on the holding's offer inside the same
+        transaction as the credential consumption.  An unconfigured/unknown
+        action fails explicitly with ``WORLD_ACTION_*``; it never falls back to
+        a fake ``EXECUTED`` / ``simulated`` receipt.  ``allow_simulated=True``
+        is an explicit non-formal escape hatch for offline callers only (the
+        HTTP route never sets it).
+        """
         self.ensure_schema()
+        # Additive world tables are only created outside a caller transaction;
+        # inside one, a missing table surfaces as an explicit 503 + rollback.
+        world_intervention.prepare_schema()
         player = norm_actor(actor)
         now_value = now_dt(now)
         now_iso = iso_utc(now_value)
@@ -927,6 +942,29 @@ class NewsInventoryService:
                     f"this holding can only perform {declared_kind}",
                     status_code=400,
                 )
+
+            # Trusted configuration always comes from the persisted offer
+            # content authored in the room scenario/template/offer.  It is
+            # resolved before the credential is consumed so an unconfigured or
+            # invalid action can never spend the right.
+            offer = market_db.get_offer(str(row.get("offer_id") or ""))
+            config_error: Optional[world_intervention.WorldActionError] = None
+            world_action: Optional[Dict[str, Any]] = None
+            if offer is None:
+                config_error = world_intervention.WorldActionError(
+                    "WORLD_ACTION_OFFER_NOT_FOUND",
+                    "the authoring offer is no longer available",
+                    status_code=409,
+                )
+            else:
+                try:
+                    world_action = world_intervention.resolve_world_action(
+                        offer, declared_kind=declared_kind
+                    )
+                except world_intervention.WorldActionError as exc:
+                    config_error = exc
+            if config_error is not None and not allow_simulated:
+                raise config_error
 
             try:
                 credential = rights_service.get_credential(str(credential_id), viewer_id=player, at=now_value)
@@ -958,21 +996,50 @@ class NewsInventoryService:
                 "intervention_kind": declared_kind,
                 "action": declared_kind,
                 "actor_id": player,
+                "credential_id": credential_id,
                 "occurred_at": now_iso,
             }
-            if hook is not None:
+            if world_action is None:
+                # Only reachable when allow_simulated=True was explicitly set
+                # by a non-formal caller; clearly labelled, writes no world
+                # state and is never reached through the HTTP route.
+                world_effect = world_intervention.simulated_effect(
+                    action_kind=declared_kind,
+                    market_instance_id=str(row["instance_id"]),
+                    offer_id=row.get("offer_id"),
+                    recorded_at=now_iso,
+                )
+            elif hook is not None:
                 world_effect = hook(dict(effect_input))
                 if not isinstance(world_effect, Mapping):
                     raise MarketError("WORLD_HOOK_INVALID", "world hook must return a mapping", status_code=500)
                 world_effect = dict(world_effect)
+                if not allow_simulated and world_intervention.effect_is_simulated(world_effect):
+                    raise MarketError(
+                        "WORLD_ACTION_NOT_EXECUTED",
+                        "world hook returned a simulated or failed effect on the formal path",
+                        status_code=409,
+                    )
             else:
-                world_effect = {
-                    "action": declared_kind,
-                    "status": "EXECUTED",
-                    "simulated": True,
-                    "effect_ref": f"world:{declared_kind}:{row['instance_id']}",
-                    "recorded_at": now_iso,
-                }
+                world_effect = world_intervention.execute_world_action(
+                    effect_input,
+                    news_service=self._news,
+                    event_store=self._event_store,
+                    now=now_value,
+                )
+                if not isinstance(world_effect, Mapping):
+                    raise MarketError(
+                        "WORLD_HOOK_INVALID",
+                        "world action executor must return a mapping",
+                        status_code=500,
+                    )
+                world_effect = dict(world_effect)
+                if not allow_simulated and world_intervention.effect_is_simulated(world_effect):
+                    raise MarketError(
+                        "WORLD_ACTION_NOT_EXECUTED",
+                        "world action executor returned a simulated or failed effect on the formal path",
+                        status_code=409,
+                    )
 
             receipt_id = f"rcpt:{uuid4()}"
             updated = market_db.update_instance(

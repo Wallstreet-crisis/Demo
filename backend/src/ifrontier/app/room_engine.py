@@ -34,9 +34,14 @@ class RoomEngine:
         # 房间级服务实例
         self.news_service: Optional[Any] = None
         self.news_tick_engine: Optional[Any] = None
+        self.event_store: Optional[Any] = None
         self.commonbot_emergency_runner: Optional[Any] = None
         self.chat_service: Optional[Any] = None
         self.contract_service: Optional[Any] = None
+        # Real world-action hook for single-use intervention credentials.  It
+        # executes the trusted `world_action` authored on the consumed holding's
+        # offer inside the same transaction as the credential consumption.
+        self.world_intervention_hook: Optional[Any] = None
         # Room-scoped information-economy services.  The attestation service
         # is shared by the production scheduler (single tick owner) and the
         # application query/command layer so they see the same persisted
@@ -62,12 +67,32 @@ class RoomEngine:
             return await hub.get_channel_size(channel, room_id=room_id_captured)
         return _size
 
+    def _make_world_intervention_hook(self):
+        """Build the real world-action hook used by the formal consume path.
+
+        The hook executes the trusted ``world_action`` authored on the consumed
+        holding's offer inside the caller's atomic credential transaction.
+        """
+        from ifrontier.services.world_intervention import build_world_hook
+
+        return build_world_hook(
+            news_service=self.news_service, event_store=self.event_store
+        )
+
     def initialize_db(self):
         """Initialize the schema and seed data for this room."""
         token = room_id_var.set(self.room_id)
         try:
             # 1. Initialize schema
             init_schema()
+
+            # 1a. Ensure the additive world-fact / plot-instance tables exist
+            # before any write transaction (idempotent; also covers rooms whose
+            # schema predates the explicit init_schema migration) so consuming
+            # an intervention credential never does DDL inside its transaction.
+            from ifrontier.services.world_intervention import prepare_schema as _prepare_world_action_schema
+
+            _prepare_world_action_schema()
 
             # 1b. Explicitly initialize the default certification agencies
             # (issuer + independent reviewer) at this room's economic instant.
@@ -234,6 +259,10 @@ class RoomEngine:
         self.commonbot_emergency_runner = room_commonbot_emergency_runner
         self.attestation_service = room_attestation_service
         self.news_evidence_service = room_news_evidence_service
+        self.event_store = room_event_store
+        # The formal consume path calls this hook inside the atomic credential
+        # consumption boundary; it realises the offer's trusted world_action.
+        self.world_intervention_hook = self._make_world_intervention_hook()
 
         ai_mode = bool(game_settings.get("ai_simulation_mode", False))
         news_interval = int(game_settings.get("small_news_interval_seconds", 60))
@@ -348,6 +377,7 @@ class RoomEngine:
         self.victory_scheduler = None
         self.attestation_service = None
         self.news_evidence_service = None
+        self.world_intervention_hook = None
         self._schedulers_started = False
             
         # 释放 SQLite 数据库连接，允许被外部（如 shutil.rmtree）删除

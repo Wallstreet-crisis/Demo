@@ -3,7 +3,9 @@
 The tests exercise the real room stack (isolated SQLite room, ledger, event
 store, rights registry, ownership and HTTP auth) and cover:
 
-* hoarding two independent world-war cards and consuming each credential once;
+* hoarding two independent world-war cards and consuming each credential once,
+  with each consumption executing its trusted world action (real world fact +
+  plot instance + publication, not a fake simulated receipt);
 * MANUAL holdings: no text/credential before activation, transfer before
   activation, activation delivers the deferred credential to the new holder;
 * resale: atomic cash swap (conserved), ownership + credential move, original
@@ -36,6 +38,25 @@ WAR_RIGHTS = {
     "intervention_kind": "WORLD_WAR_LAUNCH",
 }
 
+#: Server-authored trusted action carried by every world-war offer.  It is
+#: stored in the offer's content (never supplied by a player request) and
+#: auto-numbers occurrences so two independent holdings can each start a war.
+WORLD_ACTION = {
+    "version": 1,
+    "kind": "WORLD_WAR_LAUNCH",
+    "template_key": "world-war",
+    "participants": ["polity:north", "polity:south"],
+    "fact_prefix": "world:war",
+    "subject": "world:war",
+    "scope": ["world:war", "company:AAA"],
+    "publication": {
+        "summary": "World war launch.",
+        "kind": "WORLD_EVENT",
+        "symbols": ["AAA"],
+        "tags": ["world_war"],
+    },
+}
+
 
 def _count(sql: str, params: tuple = ()) -> int:
     row = db.get_connection().execute(sql, params).fetchone()
@@ -52,6 +73,7 @@ def _war_offer(env: MarketEnv, *, price: float = 3000.0, text: str = "world war 
         tags=["war"],
         rights=dict(WAR_RIGHTS if rights is None else rights),
         stock_total=1,
+        world_action=dict(WORLD_ACTION),
     )
 
 
@@ -222,6 +244,7 @@ def test_manual_world_card_does_not_deliver_intervention_right_before_activation
         description="manual war card",
         tags=["war"],
         rights=dict(WAR_RIGHTS),
+        world_action=dict(WORLD_ACTION),
     )
     bought = _buy(env, offer, key=f"mwar-buy-{uuid4()}")
     inst = bought["instance_id"]
@@ -291,6 +314,7 @@ def test_transfer_before_manual_activation_moves_pending_right_to_new_owner(mark
         text_template="transferable manual war card",
         description="transferable manual war card",
         rights=dict(WAR_RIGHTS),
+        world_action=dict(WORLD_ACTION),
     )
     bought = _buy(env, offer, key=f"mtr-buy-{uuid4()}")
     inst = bought["instance_id"]
@@ -879,46 +903,112 @@ def test_verify_and_disclose_rights_are_separate_and_receipts_are_private_to_par
 # ---------------------------------------------------------------------------
 
 
-def test_consume_invokes_world_hook_without_mutating_news_and_keeps_instances_separate(market_env: MarketEnv) -> None:
+def test_configured_consume_writes_real_world_history_without_rewriting_news(
+    market_env: MarketEnv,
+) -> None:
+    """The formal consume path executes the trusted offer world_action.
+
+    The purchased card's own text/version is never rewritten; instead real
+    world facts, a plot instance and the configured publication are written.
+    Two independent holdings produce distinct occurrences (#1/#2, aftermath).
+    """
     env = market_env
     first_offer = _war_offer(env, price=1200.0, text="hook war card one")
     second_offer = _war_offer(env, price=1300.0, text="hook war card two")
     first = _buy(env, first_offer, key=f"hook1-{uuid4()}")
     second = _buy(env, second_offer, key=f"hook2-{uuid4()}")
-    seen: list[dict] = []
+    variants_of_first = _count(
+        "SELECT COUNT(*) FROM news WHERE card_id = ? AND variant_id IS NOT NULL",
+        (first["card_id"],),
+    )
+    variants_of_second = _count(
+        "SELECT COUNT(*) FROM news WHERE card_id = ? AND variant_id IS NOT NULL",
+        (second["card_id"],),
+    )
 
-    def _hook(payload: dict) -> dict:
-        seen.append(dict(payload))
-        return {
-            "action": payload["action"],
-            "status": "EXECUTED",
-            "world_event_id": f"world:launch:{len(seen)}",
-            "instance_id": payload["instance_id"],
-        }
-
-    inventory = env.inventory_service(world_hook=_hook)
-    news_before = _count("SELECT COUNT(*) FROM news")
-    variants_before = _count("SELECT COUNT(*) FROM news WHERE variant_id IS NOT NULL")
+    inventory = env.inventory_service()
     result = inventory.consume_intervention(env.actors["alice"], first["instance_id"])
-    assert result["world_effect"]["world_event_id"] == "world:launch:1"
-    assert result["world_effect"]["instance_id"] == first["instance_id"]
-    assert seen and seen[0]["action"] == "WORLD_WAR_LAUNCH"
-    assert seen[0]["card_id"] == first["card_id"]
-    assert seen[0]["instance_id"] == first["instance_id"]
-    # The hook records a world action, not a news rewrite/tamper.
-    assert _count("SELECT COUNT(*) FROM news") == news_before
-    assert _count("SELECT COUNT(*) FROM news WHERE variant_id IS NOT NULL") == variants_before
+    effect = result["world_effect"]
+    assert effect["status"] == "EXECUTED"
+    assert effect["simulated"] is False
+    assert effect["executed"] is True
+    assert effect["action"] == "WORLD_WAR_LAUNCH"
+    assert effect["effect_ref"] == f"world:WORLD_WAR_LAUNCH:{first['instance_id']}"
+    assert effect["occurred_fact_key"] == "world:war:1:began"
+    assert effect["plot_instance_id"] == "world-war#1"
+    assert effect["aftermath_of"] is None
+    assert effect["publication"]["card_id"]
     assert _credential_row(first["credential_id"])["status"] == "USED"
     assert _credential_row(second["credential_id"])["status"] == "ACTIVE"
 
-    # The second instance invokes the hook independently and is not swallowed.
+    # Real world history was written; the purchased news cards were not tampered
+    # with (no extra version of the bought card) and the second card is untouched.
+    assert _count(
+        "SELECT COUNT(*) FROM world_fact_records WHERE fact_key = 'world:war:1:began' AND status = 'OCCURRED'"
+    ) == 1
+    assert _count(
+        "SELECT COUNT(*) FROM world_plot_instances WHERE instance_id = 'world-war#1'"
+    ) == 1
+    assert _count(
+        "SELECT COUNT(*) FROM world_fact_publications WHERE fact_key = 'world:war:1:began'"
+    ) == 1
+    assert _count(
+        "SELECT COUNT(*) FROM news WHERE card_id = ? AND variant_id IS NOT NULL",
+        (first["card_id"],),
+    ) == variants_of_first == 1
+    assert _count(
+        "SELECT COUNT(*) FROM news WHERE card_id = ? AND variant_id IS NOT NULL",
+        (second["card_id"],),
+    ) == variants_of_second == 1
+
+    # The second holding executes its own occurrence and observes the first.
     second_result = inventory.consume_intervention(env.actors["alice"], second["instance_id"])
-    assert second_result["world_effect"]["world_event_id"] == "world:launch:2"
-    assert second_result["world_effect"]["instance_id"] == second["instance_id"]
-    assert len(seen) == 2
-    assert {s["instance_id"] for s in seen} == {first["instance_id"], second["instance_id"]}
-    # A direct service retry of the consumed instance is refused, no third hook.
+    second_effect = second_result["world_effect"]
+    assert second_effect["status"] == "EXECUTED"
+    assert second_effect["simulated"] is False
+    assert second_effect["occurred_fact_key"] == "world:war:2:began"
+    assert second_effect["plot_instance_id"] == "world-war#2"
+    assert second_effect["aftermath_of"] == "world-war#1"
+    assert second_effect["effect_ref"].endswith(second["instance_id"])
+    assert _credential_row(second["credential_id"])["status"] == "USED"
+    assert _count("SELECT COUNT(*) FROM world_fact_records WHERE status = 'OCCURRED'") == 2
+    assert _count("SELECT COUNT(*) FROM world_plot_instances") == 2
+
+    # A direct service retry of the consumed instance is refused; no new effect.
     with pytest.raises(Exception) as excinfo:
         inventory.consume_intervention(env.actors["alice"], first["instance_id"])
     assert "INTERVENTION_ALREADY_CONSUMED" in str(excinfo.value)
-    assert len(seen) == 2
+    assert _count("SELECT COUNT(*) FROM world_fact_records WHERE status = 'OCCURRED'") == 2
+    assert _count("SELECT COUNT(*) FROM world_plot_instances") == 2
+
+
+def test_unconfigured_holding_fails_explicitly_without_fake_executed_receipt(
+    market_env: MarketEnv,
+) -> None:
+    """An intervention right without authored trusted config is not simulated."""
+    env = market_env
+    offer = env.create_offer(
+        kind="WORLD_EVENT",
+        price_cash=1900.0,
+        delivery_mode="IMMEDIATE",
+        text_template="unconfigured world war card",
+        description="unconfigured world war card",
+        tags=["war"],
+        rights=dict(WAR_RIGHTS),
+    )
+    bought = _buy(env, offer, key=f"unconf-buy-{uuid4()}")
+    resp = env.post(
+        f"/news/inventory/{bought['instance_id']}/consume",
+        actor="alice",
+        key=f"unconf-consume-{uuid4()}",
+        body={},
+    )
+    assert resp.status_code == 409, resp.text
+    assert "WORLD_ACTION_NOT_CONFIGURED" in resp.json()["detail"]
+    assert "simulated" not in resp.json()
+    assert _credential_row(bought["credential_id"])["status"] == "ACTIVE"
+    assert _count("SELECT COUNT(*) FROM world_fact_records") == 0
+    assert _count("SELECT COUNT(*) FROM world_plot_instances") == 0
+    assert _count("SELECT COUNT(*) FROM world_fact_publications") == 0
+    assert _count("SELECT COUNT(*) FROM news_inventory_events WHERE event_type = 'CONSUMED'") == 0
+    assert _count("SELECT COUNT(*) FROM news_market_receipts WHERE receipt_type = 'CONSUME'") == 0

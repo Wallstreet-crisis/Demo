@@ -83,6 +83,69 @@ _CONTENT_OVERRIDE_FIELDS = frozenset(
         "intervention_kind",
         "source",
         "vault",
+        # Trusted world-action configuration may only be authored in the
+        # server-owned offer content; a purchase request can never set it.
+        "world_action",
+        "fact_key",
+        "occurred_fact_key",
+        "aftermath_fact_key",
+        "fact_prefix",
+        "fact_kind",
+        "template_key",
+        "participants",
+        "subject",
+        "scope",
+        "attributes",
+        "aftermath_of",
+        "card_id",
+        "candidate_id",
+        "premises",
+        "publication",
+        "instance_id",
+        "world_effect",
+        "simulated",
+        "executed",
+        "effect_ref",
+        "occurred_at",
+        "world_event_id",
+    }
+)
+
+#: Fields a consume request may never supply: the player only names the
+#: already-declared intervention kind via ``action``.  Fact keys, plot cards,
+#: participants and any trusted configuration are server-authored offer data.
+_WORLD_ACTION_OVERRIDE_FIELDS = frozenset(
+    {
+        "world_action",
+        "fact_key",
+        "occurred_fact_key",
+        "aftermath_fact_key",
+        "fact_prefix",
+        "fact_kind",
+        "template_key",
+        "participants",
+        "subject",
+        "scope",
+        "attributes",
+        "aftermath_of",
+        "card_id",
+        "candidate_id",
+        "premises",
+        "publication",
+        "instance_id",
+        "offer_id",
+        "variant_id",
+        "credential_id",
+        "intervention_kind",
+        "world_effect",
+        "simulated",
+        "executed",
+        "effect_ref",
+        "occurred_at",
+        "executed_at",
+        "recorded_at",
+        "world_event_id",
+        "target_instance_id",
     }
 )
 
@@ -173,6 +236,22 @@ def _services() -> tuple[NewsMarketService, NewsInventoryService]:
 
 def _ensure_schema() -> None:
     market_db.ensure_news_market_schema()
+
+
+def _ensure_world_action_schema() -> None:
+    """Prepare the additive world facts/plot tables before a consume write.
+
+    This runs before ``run_write`` opens its transaction.  If the tables are
+    still missing (e.g. an unmigrated room), the executor raises an explicit
+    ``WORLD_ACTION_SCHEMA_NOT_READY`` (503) and the transaction rolls back
+    instead of attempting DDL inside the write boundary.
+    """
+    try:
+        from ifrontier.services import world_intervention
+
+        world_intervention.prepare_schema()
+    except Exception:  # pragma: no cover - surfaced explicitly by consume
+        _log.warning("world-action schema preparation failed", exc_info=True)
 
 
 def _http_error(exc: MarketError) -> HTTPException:
@@ -495,9 +574,10 @@ async def inventory_destroy(
 async def inventory_consume(
     instance_id: str, request: Request, raw: Dict[str, Any] = Depends(raw_json_body)
 ) -> Any:
-    actor = prepare_write(request, raw)
+    actor = prepare_write(request, raw, extra_forbidden=_WORLD_ACTION_OVERRIDE_FIELDS)
     req = parse_model(InventoryConsumeRequest, raw)
     _ensure_schema()
+    _ensure_world_action_schema()
 
     def _run(now: Any, key: str) -> Dict[str, Any]:
         _market, inventory = _services()
