@@ -74,12 +74,15 @@ def card(
     failure_outcome: Optional[Dict[str, Any]] = None,
     publisher_id: str = "system",
     truth_payload: Optional[Dict[str, Any]] = None,
+    world_v1: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     success_criteria: Dict[str, Any] = {}
     if guidance is not None:
         success_criteria["system_guidance"] = guidance
     if delivery_plan is not None:
         success_criteria["delivery_plan"] = delivery_plan
+    if world_v1 is not None:
+        success_criteria["world_v1"] = world_v1
     return {
         "local_id": local_id,
         "kind": kind,
