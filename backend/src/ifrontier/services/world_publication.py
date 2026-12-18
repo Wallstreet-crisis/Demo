@@ -24,6 +24,7 @@ from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.services.news import NewsService
 from ifrontier.services.world_facts import (
+    AUDIENCE_INTERNAL,
     PUBLICATION_RELATIONS,
     RELATION_CONTRADICTS,
     RELATION_CORRECTS,
@@ -660,3 +661,179 @@ def publish_fact(
         events=tuple(new_events),
         error=reaction_error,
     )
+
+
+# --- Read-side separation: occurrence vs approved report vs actual broadcast ---
+
+_ANNOUNCED_RELATIONS = frozenset(
+    {RELATION_REPORTS, RELATION_CORRECTS, RELATION_RETRACTS}
+)
+
+
+def _broadcast_rows(conn: Any, *, variant_id: str | None = None, card_id: str | None = None):
+    marks = ",".join("?" for _ in _BROADCAST_EVENT_TYPES)
+    try:
+        rows = conn.execute(
+            f"SELECT occurred_at, payload_json FROM events WHERE event_type IN ({marks}) "
+            "ORDER BY rowid ASC",
+            _BROADCAST_EVENT_TYPES,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    result = []
+    for row in rows:
+        payload = _event_payload(row["payload_json"])
+        if variant_id is not None and str(payload.get("variant_id") or "") != str(variant_id):
+            continue
+        if card_id is not None and str(payload.get("card_id") or "") != str(card_id):
+            continue
+        try:
+            dt = _require_aware(row["occurred_at"], name="occurred_at")
+        except WorldFactValidationError:
+            dt = None
+        if dt is not None:
+            result.append((dt, payload))
+    return result
+
+
+def report_publication_state(
+    fact_key: str,
+    *,
+    relation: str | None = None,
+    as_of: datetime | str | None = None,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Read-only separation of "it happened", "a report was published" and
+    "that exact report version actually aired".
+
+    ``fact_state`` comes from the authoritative world-fact versions
+    (``OCCURRED`` / ``UNDISCLOSED`` / ``PUBLISHED`` / ``RETRACTED``).  Each
+    publication row names one exact news version; ``broadcasted`` is True only
+    when a ``news.broadcasted`` event names *that* variant id at or before the
+    cutoff.  Broadcasts of other variants of the same card (a reverse copy, a
+    correction, a failure alternative) are reported separately under
+    ``other_variant_broadcasts`` and never count as announcing this report.
+    """
+    key = _normalize_fact_key(fact_key)
+    when = None
+    if as_of is not None:
+        when = _require_aware(as_of, name="as_of")
+    elif now is not None:
+        when = _require_aware(now, name="now")
+    rel_filter = str(relation).strip().upper() if relation is not None else None
+    if rel_filter is not None and rel_filter not in PUBLICATION_RELATIONS:
+        raise WorldFactValidationError(
+            "relation must be REPORTS, CORRECTS, RETRACTS or CONTRADICTS"
+        )
+    state = "ABSENT"
+    internal: dict[str, Any] | None = None
+    try:
+        from ifrontier.services.world_facts_views import _internal_view, get_fact_state
+
+        state = get_fact_state(key, as_of=when, audience=AUDIENCE_INTERNAL)
+        internal = _internal_view(key, as_of=when)
+    except Exception:
+        state = "ABSENT"
+        internal = None
+    try:
+        publications = wf_db.list_fact_publications(key)
+    except Exception:
+        publications = []
+    conn = get_connection()
+    items: list[dict[str, Any]] = []
+    pending_items: list[dict[str, Any]] = []
+    for publication in publications:
+        rel = str(publication["relation"])
+        if rel_filter is not None and rel != rel_filter:
+            continue
+        disclosed_dt = _parse_stored(publication["disclosed_at"])
+        visible = disclosed_dt is not None and (when is None or disclosed_dt <= when)
+        variant_id = str(publication["news_variant_id"] or "")
+        card_id = str(publication["news_card_id"] or "")
+        exact = [
+            dt
+            for dt, _payload in _broadcast_rows(conn, variant_id=variant_id)
+            if when is None or dt <= when
+        ] if variant_id else []
+        others: list[dict[str, Any]] = []
+        seen_others: set[str] = set()
+        for dt, payload in _broadcast_rows(conn, card_id=card_id):
+            other_variant = str(payload.get("variant_id") or "")
+            if not other_variant or other_variant == variant_id:
+                continue
+            if when is not None and dt > when:
+                continue
+            if other_variant in seen_others:
+                continue
+            seen_others.add(other_variant)
+            others.append(
+                {"variant_id": other_variant, "broadcast_at": _iso(dt)}
+            )
+        broadcast_at = _iso(min(exact)) if exact else None
+        item = {
+                "publication_id": publication["publication_id"],
+                "public_fact_id": publication["public_fact_id"],
+                "relation": rel,
+                "fact_version": int(publication["fact_version"]),
+                "fact_record_id": publication["fact_record_id"],
+                "disclosed_at": publication["disclosed_at"],
+                "recorded_at": publication["recorded_at"],
+                "approved_by": publication["approved_by"],
+                "card_id": card_id or None,
+                "variant_id": variant_id or None,
+                "summary": publication["summary"],
+                "visible_at_cutoff": visible,
+                "broadcasted": broadcast_at is not None,
+                "broadcast_at": broadcast_at,
+                "broadcast_count": len(exact),
+                "other_variant_broadcasts": others,
+                "status": "ANNOUNCED" if broadcast_at is not None else "PUBLISHED_NOT_BROADCAST",
+            }
+        if visible:
+            items.append(item)
+        else:
+            pending_items.append(
+                {
+                    **item,
+                    "status": "NOT_YET_PUBLIC",
+                    "broadcasted": False,
+                    "broadcast_at": None,
+                    "broadcast_count": 0,
+                    "other_variant_broadcasts": [],
+                }
+            )
+    announced = [
+        item["publication_id"]
+        for item in items
+        if item["broadcasted"] and item["relation"] in _ANNOUNCED_RELATIONS
+    ]
+    return {
+        "fact_key": key,
+        "as_of": _iso(when) if when is not None else None,
+        "fact_state": state,
+        "fact_happened": state in {"UNDISCLOSED", "PUBLISHED"},
+        "fact_retracted": state == "RETRACTED",
+        "occurred_at": (internal or {}).get("occurred_at"),
+        "current_version": (internal or {}).get("version"),
+        "publications": items,
+        "not_yet_public": pending_items,
+        "announced_publication_ids": announced,
+        "announced": bool(announced),
+    }
+
+
+def publication_report_broadcasted(
+    fact_key: str,
+    *,
+    relation: str | None = None,
+    as_of: datetime | str | None = None,
+    now: datetime | str | None = None,
+) -> bool:
+    """True only when an approved report for this fact actually aired.
+
+    The authoritative occurrence state, the existence of a publication row and
+    an unrelated broadcast of another card version are each insufficient; this
+    requires a broadcast event for the exact published variant.
+    """
+    state = report_publication_state(fact_key, relation=relation, as_of=as_of, now=now)
+    return bool(state["announced"])

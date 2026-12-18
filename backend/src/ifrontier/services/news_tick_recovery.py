@@ -372,6 +372,132 @@ def append_chain_notified(
 # --- Scenario decision completion / recovery ---------------------------------
 
 
+def _delivery_plan_controls(card_id: str, role: str) -> bool:
+    """Whether the unified delivery boundary owns this card's public step."""
+    try:
+        from ifrontier.services import news_delivery
+
+        return news_delivery.legacy_delivery_suppressed(str(card_id), role)
+    except Exception:
+        return False
+
+
+async def prepare_delivery_plans() -> None:
+    """Register authored ``success_criteria.delivery_plan`` before the tick."""
+    try:
+        from ifrontier.services import news_delivery
+
+        await asyncio.to_thread(news_delivery.ensure_embedded_plans)
+    except Exception:
+        _log.exception("Embedded delivery plan registration failed")
+
+
+async def try_exclusive_group_block(
+    *, card_id: str, now: datetime, event_store: Any
+) -> str:
+    """Handle a pending exclusive-group sibling: ``not_blocked|blocked|claimed_elsewhere``."""
+    try:
+        from ifrontier.services import world_plot_instances as plot_instances
+
+        blocker = await asyncio.to_thread(
+            plot_instances.exclusive_group_blocker, str(card_id)
+        )
+    except Exception:
+        return "not_blocked"
+    if blocker is None:
+        return "not_blocked"
+    claimed = await asyncio.to_thread(news_db.claim_scenario_card, str(card_id))
+    if not claimed:
+        return "claimed_elsewhere"
+    await asyncio.to_thread(
+        plot_instances.cancel_for_exclusive_group,
+        card_id=str(card_id),
+        winner=blocker,
+        now=now,
+        event_store=event_store,
+    )
+    return "blocked"
+
+
+async def broadcast_scenario_success(
+    *,
+    news: Any,
+    runner: Any,
+    now_kwargs: NowKwargs,
+    card: Any,
+    variant_id: str,
+    now: datetime,
+) -> List[Dict[str, Any]]:
+    """Legacy success broadcast, skipped when a delivery plan owns this card."""
+    events: List[Dict[str, Any]] = []
+    if _delivery_plan_controls(str(card.card_id), "success"):
+        return events
+    if card.kind not in SCENARIO_BROADCAST_KINDS or not hasattr(news, "broadcast_variant"):
+        return events
+    _broadcasted, broadcast_ev = await asyncio.to_thread(
+        news.broadcast_variant,
+        variant_id=variant_id,
+        channel="GLOBAL_MANDATORY",
+        visibility_level="NORMAL",
+        actor_id="system",
+        **now_kwargs(news.broadcast_variant, now),
+    )
+    if broadcast_ev:
+        events.append(broadcast_ev.model_dump(mode="json"))
+        if runner is not None:
+            for emergency_event in runner.maybe_react(
+                broadcast_event=broadcast_ev, force=True
+            ):
+                events.append(emergency_event.model_dump(mode="json"))
+    return events
+
+
+async def advance_delivery_boundary(
+    *, news: Any, event_store: Any, runner: Any, now: datetime
+) -> Dict[str, Any]:
+    """Run the unified delivery plans after scenario cards (worker thread)."""
+    from ifrontier.services import news_delivery
+
+    def _reactor(**kwargs: Any) -> Any:
+        if "broadcast_event" in kwargs:
+            return runner.maybe_react(broadcast_event=kwargs["broadcast_event"], force=True)
+        return asyncio.run(
+            runner.react_to_delivery(delivery_event=kwargs["delivery_event"])
+        )
+
+    def _advance() -> Dict[str, Any]:
+        return news_delivery.advance_deliveries(
+            now=now,
+            event_store=event_store,
+            news_service=news,
+            reactor=_reactor if runner is not None else None,
+        )
+
+    try:
+        return await asyncio.to_thread(_advance)
+    except Exception:
+        _log.exception("News delivery advancement step failed")
+        return {
+            "now": now.isoformat(),
+            "plans": [],
+            "delivered": [],
+            "suppressed": [],
+            "unfilled": [],
+            "aborted": [],
+            "events": [],
+        }
+
+
+async def advance_engine_deliveries(engine: Any, *, now: datetime) -> Dict[str, Any]:
+    """Engine-bound adapter keeping the tick body compact."""
+    return await advance_delivery_boundary(
+        news=engine._news,
+        event_store=engine._event_store,
+        runner=engine._commonbot_emergency_runner,
+        now=now,
+    )
+
+
 async def emit_scenario_failure(
     *,
     news: Any,
@@ -398,7 +524,11 @@ async def emit_scenario_failure(
             **now_kwargs(news.emit_variant, now),
         )
         events.append(var_ev.model_dump(mode="json"))
-        if card.kind in SCENARIO_BROADCAST_KINDS and hasattr(news, "broadcast_variant"):
+        if (
+            card.kind in SCENARIO_BROADCAST_KINDS
+            and hasattr(news, "broadcast_variant")
+            and not _delivery_plan_controls(str(card.card_id), "failure")
+        ):
             _, report = await asyncio.to_thread(
                 news.broadcast_variant,
                 variant_id=variant_id,
@@ -451,7 +581,12 @@ async def finish_scenario_publication(
     if not variant_id:
         _log.warning("Cannot recover scenario card %s: no version found", card.card_id)
         return events
-    if card.kind not in SCENARIO_BROADCAST_KINDS or not hasattr(news, "broadcast_variant"):
+    role = "failure" if is_alternative else "success"
+    if (
+        card.kind not in SCENARIO_BROADCAST_KINDS
+        or not hasattr(news, "broadcast_variant")
+        or _delivery_plan_controls(str(card.card_id), role)
+    ):
         return events
     broadcast_row = await asyncio.to_thread(_find_broadcast_event_row, variant_id)
     broadcast_event: Optional[EventEnvelopeJson] = None

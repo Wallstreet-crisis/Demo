@@ -3,16 +3,56 @@ from __future__ import annotations
 import json
 import math
 import random
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.services.game_time import economic_now
 
 # 兼容历史事件流中两种广播事件枚举写法。
 BROADCAST_EVENT_TYPES = ("news.broadcasted", "EventType.NEWS_BROADCASTED")
 DELIVERED_EVENT_TYPES = ("news.delivered", "EventType.NEWS_DELIVERED")
+
+#: Recovery marker written by ``news_tick_recovery.append_scenario_settled``.
+#: Its payload names the exact version a scenario decision produced.
+SCENARIO_SETTLED_EVENT = "news.scenario.settled"
+
+#: Reason recorded when a routine operating/earnings report targets an issuer
+#: that has already exited (see ``exited_issuer_operating_report``).
+EXITED_ISSUER_FAILURE_REASON = "ISSUER_EXITED"
+
+#: Explicit author opt-outs for the exited-issuer guard.  Old news, follow-up
+#: accountability, liquidation updates and substitute reports are legitimate
+#: after an exit; ordinary operating announcements are not.
+EXITED_REPORT_EXEMPT_SEMANTICS = frozenset(
+    {
+        "retrospective",
+        "accountability",
+        "liquidation",
+        "old_news",
+        "recap",
+        "obituary",
+        "substitute",
+        "succession",
+    }
+)
+EXITED_REPORT_EXEMPT_TAGS = frozenset(
+    {
+        "retrospective",
+        "accountability",
+        "liquidation",
+        "old_news",
+        "recap",
+        "obituary",
+        "substitute",
+        "succession",
+        "operating_report_exempt",
+    }
+)
+_COMPANY_PREMISE_TYPES = frozenset({"company_state", "company_not_exited"})
 
 
 class ScenarioConditionError(ValueError):
@@ -91,44 +131,210 @@ def _event_payload(raw: Any) -> Dict[str, Any]:
         return {}
 
 
+def _variant_rows(card_id: str) -> List[Dict[str, Any]]:
+    try:
+        rows = get_connection().execute(
+            "SELECT variant_id, text, author_id, parent_variant_id, mutation_depth, "
+            "published_at, rowid AS variant_rowid FROM news "
+            "WHERE card_id = ? AND variant_id IS NOT NULL ORDER BY rowid ASC",
+            (str(card_id),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def _settled_payload(card_id: str, outcome: str) -> Dict[str, Any] | None:
+    try:
+        rows = get_connection().execute(
+            "SELECT payload_json FROM events WHERE event_type = ? "
+            "AND json_extract(payload_json, '$.card_id') = ? ORDER BY rowid DESC LIMIT 20",
+            (SCENARIO_SETTLED_EVENT, str(card_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    wanted = str(outcome or "").upper()
+    for row in rows:
+        payload = _event_payload(row["payload_json"])
+        if str(payload.get("outcome") or "").upper() == wanted:
+            return payload
+    return None
+
+
+def _settled_variant_id(card_id: str, outcome: str) -> str | None:
+    payload = _settled_payload(card_id, outcome)
+    if payload is None:
+        return None
+    variant_id = payload.get("variant_id")
+    if isinstance(variant_id, str) and variant_id.strip():
+        return variant_id.strip()
+    return None
+
+
+def scenario_success_variant_id(card_id: str) -> str | None:
+    """Exact version a scenario card produced when it succeeded.
+
+    The authoritative source is the ``news.scenario.settled`` marker written by
+    the tick/recovery path.  Legacy fixtures without that marker fall back to
+    the card's own first direct version (no parent, depth 0, publisher/system
+    author, not the failure alternative).  A mutated/reverse version or the
+    failure alternative is never returned.
+    """
+    settled = _settled_variant_id(str(card_id), "SUCCESS")
+    if settled:
+        return settled
+    card = None
+    try:
+        card = news_db.get_main_card(str(card_id))
+    except sqlite3.OperationalError:
+        card = None
+    rows = _variant_rows(card_id)
+    if not rows:
+        return None
+    failure_text = _failure_text(card) if card is not None else None
+    publisher = (getattr(card, "publisher_id", None) or "system") if card is not None else "system"
+    for row in rows:
+        text = str(row.get("text") or "")
+        if failure_text is not None and text == failure_text:
+            continue
+        if row.get("parent_variant_id") is not None:
+            continue
+        if int(row.get("mutation_depth") or 0) != 0:
+            continue
+        author = str(row.get("author_id") or "")
+        if author and author not in {str(publisher), "system"}:
+            continue
+        return str(row["variant_id"])
+    return None
+
+
+def scenario_failure_variant_id(card_id: str) -> str | None:
+    """Exact alternative-report version produced when a scenario card failed."""
+    settled = _settled_variant_id(str(card_id), "FAILURE")
+    if settled:
+        return settled
+    card = None
+    try:
+        card = news_db.get_main_card(str(card_id))
+    except sqlite3.OperationalError:
+        card = None
+    failure_text = _failure_text(card) if card is not None else None
+    if failure_text is None:
+        return None
+    for row in _variant_rows(card_id):
+        if str(row.get("text") or "") == failure_text:
+            return str(row["variant_id"])
+    return None
+
+
+def _iter_broadcast_events():
+    marks = ",".join("?" for _ in BROADCAST_EVENT_TYPES)
+    try:
+        rows = get_connection().execute(
+            f"SELECT occurred_at, payload_json FROM events "
+            f"WHERE event_type IN ({marks}) ORDER BY rowid ASC",
+            BROADCAST_EVENT_TYPES,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    events = []
+    for row in rows:
+        payload = _event_payload(row["payload_json"])
+        dt = _parse_time(row["occurred_at"]) or _parse_time(payload.get("broadcasted_at"))
+        if dt is not None:
+            events.append((dt, payload))
+    return events
+
+
+def success_variant_broadcast_at(
+    card_id: str, *, now: datetime | None = None
+) -> Optional[datetime]:
+    """Earliest broadcast time of the card's own success version (or None).
+
+    A broadcast of a derived/reverse version, the failure alternative or an
+    unpublished original never counts.  Legacy data with no version rows at all
+    (direct broadcast fixtures) still matches by card id.
+    """
+    now_dt = _normalize_now(now)
+    success_variant = scenario_success_variant_id(card_id)
+    if success_variant:
+        for dt, payload in _iter_broadcast_events():
+            if str(payload.get("variant_id") or "") == success_variant and dt <= now_dt:
+                return dt
+        return None
+    rows = _variant_rows(card_id)
+    if rows:
+        return None
+    for dt, payload in _iter_broadcast_events():
+        if str(payload.get("card_id") or "") == str(card_id) and dt <= now_dt:
+            return dt
+    return None
+
+
 def get_parent_activity_start(
     parent_card_id: str, *, now: datetime | None = None
 ) -> Optional[datetime]:
-    """父版本最早一次真实投递或广播时间（只看 now 及以前）。
+    """父版本成功版本最早一次真实投递或广播时间（只看 now 及以前）。
 
     事件流的 occurred_at 由经济时钟写入，是窗口的真实业务时间；旧数据或
-    直接写投递表的记录才回退到 news_deliveries.delivered_at。
+    直接写投递表的记录才回退到 news_deliveries.delivered_at。  只统计父卡
+    自己的成功版本；反向改稿/失败替代稿的投递不开启成功窗口。旧数据无任何
+    版本行时保留按卡号匹配的兼容语义。
     """
     now_dt = _normalize_now(now)
     try:
-        variants = _parent_variants(parent_card_id)
+        success_variant = scenario_success_variant_id(parent_card_id)
+        rows = _variant_rows(parent_card_id)
+        legacy_card_wide = success_variant is None and not rows
+        target_variants = (
+            {success_variant}
+            if success_variant
+            else (set(_parent_variants(parent_card_id)) if legacy_card_wide else set())
+        )
         conn = get_connection()
         delivery_starts: List[datetime] = []
         event_starts: List[datetime] = []
-        if variants:
-            marks = ",".join("?" for _ in variants)
-            rows = conn.execute(
+        if success_variant:
+            delivery_rows = conn.execute(
+                "SELECT delivered_at FROM news_deliveries WHERE variant_id = ?",
+                (success_variant,),
+            ).fetchall()
+        elif legacy_card_wide and target_variants:
+            marks = ",".join("?" for _ in target_variants)
+            delivery_rows = conn.execute(
                 f"SELECT delivered_at FROM news_deliveries "
                 f"WHERE card_id = ? OR variant_id IN ({marks})",
-                (str(parent_card_id), *variants),
+                (str(parent_card_id), *sorted(target_variants)),
             ).fetchall()
-            for row in rows:
-                dt = _parse_time(row["delivered_at"])
-                if dt is not None and dt <= now_dt:
-                    delivery_starts.append(dt)
+        elif legacy_card_wide:
+            delivery_rows = conn.execute(
+                "SELECT delivered_at FROM news_deliveries WHERE card_id = ?",
+                (str(parent_card_id),),
+            ).fetchall()
+        else:
+            delivery_rows = []
+        for row in delivery_rows:
+            dt = _parse_time(row["delivered_at"])
+            if dt is not None and dt <= now_dt:
+                delivery_starts.append(dt)
 
         event_types = (*BROADCAST_EVENT_TYPES, *DELIVERED_EVENT_TYPES)
         marks = ",".join("?" for _ in event_types)
-        rows = conn.execute(
+        event_rows = conn.execute(
             f"SELECT occurred_at, payload_json FROM events WHERE event_type IN ({marks})",
             event_types,
         ).fetchall()
-        variant_set = set(variants)
-        for row in rows:
+        for row in event_rows:
             payload = _event_payload(row["payload_json"])
             variant_id = str(payload.get("variant_id") or "")
-            card_id = str(payload.get("card_id") or "")
-            if card_id != str(parent_card_id) and variant_id not in variant_set:
+            payload_card = str(payload.get("card_id") or "")
+            if success_variant:
+                if variant_id != success_variant:
+                    continue
+            elif legacy_card_wide:
+                if payload_card != str(parent_card_id) and variant_id not in target_variants:
+                    continue
+            else:
                 continue
             dt = _parse_time(row["occurred_at"])
             if dt is None:
@@ -142,7 +348,16 @@ def get_parent_activity_start(
 
 
 def card_was_broadcast(card_id: str, *, now: datetime | None = None) -> bool:
-    """在模拟 now 之前，该卡片是否已有广播事件（兼容两种枚举）。"""
+    """Legacy whole-card broadcast predicate (兼容语义，不用于公告/事实判断).
+
+    Returns True when *any* version of the card (or a broadcast event naming the
+    card without a known version row) was broadcast at or before ``now``.  This
+    intentionally keeps the old "整卡或任一变体" meaning for old templates.
+    Use :func:`card_was_successfully_broadcast` or
+    :func:`success_variant_broadcast_at` when the question is whether the card's
+    own success version / an official report actually aired: a reverse copy or
+    a failure alternative must not count there.
+    """
     now_dt = _normalize_now(now)
     variants = _parent_variants(card_id)
     conn = get_connection()
@@ -193,10 +408,21 @@ def _card_success_state(card_id: str) -> bool:
 def card_was_successfully_broadcast(
     card_id: str, *, now: datetime | None = None
 ) -> bool:
-    """True only when the card itself succeeded and its success variant was broadcast."""
+    """True only when the card succeeded and its *own success version* was broadcast.
+
+    Compatibility rules (design review 20 §3):
+
+    * FAILURE / SUPPRESSED cards never qualify, even though the failure
+      alternative is broadcast under the same card id;
+    * a broadcast of a mutated/reverse version or of the failure alternative
+      does not qualify when the success version was never broadcast;
+    * a success version delivered privately (not broadcast) does not qualify;
+    * legacy data with no version rows at all still matches a direct broadcast
+      event naming the card id.
+    """
     if not _card_success_state(card_id):
         return False
-    return card_was_broadcast(card_id, now=now)
+    return success_variant_broadcast_at(card_id, now=now) is not None
 
 
 def get_parent_success_state(parent_card_id: str) -> str:
@@ -213,7 +439,20 @@ def get_parent_success_state(parent_card_id: str) -> str:
         return "failed"
     if state.get("is_suppressed"):
         return "failed"
-    return "success" if news_db.has_variant(parent_card_id) else "pending"
+    # A reverse/mutated copy or a failure alternative is not a success version.
+    # The settled marker or the card's own direct success version is.
+    if scenario_success_variant_id(parent_card_id):
+        return "success"
+    card = None
+    try:
+        card = news_db.get_main_card(str(parent_card_id))
+    except sqlite3.OperationalError:
+        card = None
+    is_scenario = card is not None and bool(card.scheduled_at or card.scenario_id)
+    if not is_scenario and news_db.has_variant(parent_card_id):
+        # Legacy non-scenario parent: any emitted version still means emitted.
+        return "success"
+    return "pending"
 
 
 def _window_seconds(world: Dict[str, Any]) -> Optional[float]:
@@ -416,6 +655,104 @@ def _world_fact_condition_matches(state: str, statuses: List[str]) -> bool:
     return "OCCURRED" in statuses and state in {"UNDISCLOSED", "PUBLISHED"}
 
 
+def _report_semantics(card: Any) -> str:
+    criteria = getattr(card, "success_criteria", None)
+    if not isinstance(criteria, dict) or criteria.get("__invalid__"):
+        return ""
+    value = criteria.get("report_semantics")
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _explicit_company_handling(card: Any, world: Optional[Dict[str, Any]]) -> bool:
+    """Whether the author already decided how this card reacts to company state."""
+    if world is not None and "company_state" in world:
+        return True
+    try:
+        from ifrontier.infra.sqlite import world_facts as wf_db
+
+        candidate = wf_db.get_plot_candidate_by_card(str(getattr(card, "card_id", "")))
+    except Exception:
+        candidate = None
+    if candidate is None:
+        return False
+    for premise in wf_db.parse_json_list(candidate.get("premises_json")):
+        if isinstance(premise, dict) and str(premise.get("type") or "") in _COMPANY_PREMISE_TYPES:
+            return True
+    return False
+
+
+def exited_issuer_operating_report(card: Any) -> List[str]:
+    """Target symbols an exited-issuer operating guard would block for ``card``.
+
+    Returns the exited target symbols when the card is an ordinary operating or
+    earnings report that would otherwise publish new current-affairs news about
+    an issuer that already reached the terminal ``EXITED`` state.  The guard is
+    deliberately narrow:
+
+    * cards with an explicit ``world_v1.company_state`` condition, a plot
+      candidate carrying a company premise, or an exempt author tag /
+      ``report_semantics`` are left to their author (old news, accountability,
+      liquidation and substitute reports keep working);
+    * macro cards that also target a non-exited company are not treated as
+      issuer reports;
+    * an explicit ``report_semantics == "operating"`` (or the
+      ``operating_report`` tag) is always guarded for an exited target.
+
+    A blocked card fails through the existing failure machinery, so an authored
+    ``failure_outcome.text`` becomes the history-compatible alternative report
+    and a card without one is silently suppressed with reason ``ISSUER_EXITED``.
+    """
+    symbols = [
+        str(symbol).strip().upper()
+        for symbol in (getattr(card, "symbols", None) or [])
+        if isinstance(symbol, str) and symbol.strip()
+    ]
+    if not symbols:
+        return []
+    try:
+        from ifrontier.infra.sqlite.companies import current_company
+    except Exception:
+        return []
+    states: Dict[str, str] = {}
+    for symbol in dict.fromkeys(symbols):
+        try:
+            company = current_company(symbol)
+        except sqlite3.OperationalError:
+            # Old/uninitialized room without company history: do not invent an
+            # exit (the guard is a safety net, not a reason to fail old cards).
+            return []
+        if company is not None:
+            states[symbol] = str(company["state"])
+    exited = [symbol for symbol, state in states.items() if state == "EXITED"]
+    if not exited:
+        return []
+    try:
+        world = parse_world_v1(getattr(card, "success_criteria", None))
+    except ScenarioConditionError:
+        return []
+    if _explicit_company_handling(card, world):
+        return []
+    tags = {
+        str(tag).strip().lower()
+        for tag in (getattr(card, "tags", None) or [])
+        if isinstance(tag, str)
+    }
+    semantics = _report_semantics(card)
+    if semantics == "operating" or "operating_report" in tags:
+        return exited
+    if semantics in EXITED_REPORT_EXEMPT_SEMANTICS or (tags & EXITED_REPORT_EXEMPT_TAGS):
+        return []
+    kind = str(getattr(card, "kind", "") or "").upper()
+    if kind == "EARNINGS":
+        return exited
+    if kind == "DISCLOSURE":
+        # Formal company disclosures project the actual state (including exit).
+        return []
+    if len(exited) == len(states):
+        return exited
+    return []
+
+
 def evaluate_due_card(
     card: Any, *, now: datetime | None = None, rng: Any = random
 ) -> ScenarioDecision:
@@ -433,6 +770,22 @@ def evaluate_due_card(
     except Exception:
         return ScenarioDecision(
             "failure", reason="CONDITION_ERROR", failure_text=_failure_text(card)
+        )
+
+    # Exited-issuer adaptation: a routine operating/earnings node must not start
+    # new current-affairs coverage after the issuer reached terminal EXITED.
+    # Explicit author conditions / exemptions above keep old news, follow-up
+    # accountability, liquidation and substitute reports possible.
+    try:
+        if exited_issuer_operating_report(card):
+            return ScenarioDecision(
+                "failure",
+                reason=EXITED_ISSUER_FAILURE_REASON,
+                failure_text=_failure_text(card),
+            )
+    except Exception:
+        return ScenarioDecision(
+            "failure", reason="ISSUER_GUARD_ERROR", failure_text=_failure_text(card)
         )
 
     raw_prob = getattr(card, "activation_prob", 1.0)

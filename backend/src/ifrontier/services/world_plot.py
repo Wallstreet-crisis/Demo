@@ -23,9 +23,11 @@ from uuid import UUID, uuid5
 from ifrontier.infra.sqlite import companies
 from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite import world_facts as wf_db
+from ifrontier.infra.sqlite import world_plot_instances as inst_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.services.news import NewsService
+from ifrontier.services import scenario_rules
 from ifrontier.services.news_tick_recovery import (
     append_scenario_settled,
     scenario_settled_event_id,
@@ -90,6 +92,23 @@ DECISION_DEFERRED = "DEFERRED"
 #: Deterministic marker event for a candidate's progress/terminal outcome.
 PLOT_OUTCOME_EVENT = "world.plot.outcome"
 
+#: Reason appended when a candidate loses to a sibling in its exclusive group.
+EXCLUSIVE_GROUP_SELECTED = "EXCLUSIVE_GROUP_SELECTED"
+
+#: Candidate outcome -> instance status mirror (best-effort progress metadata).
+_INSTANCE_STATUS_FOR_OUTCOME = {
+    "READY": "ACTIVE",
+    "SUCCESS": "OCCURRED",
+    "FAILURE": "FAILED",
+    "CANCELLED": "CANCELLED",
+    "SUBSTITUTED": "SUBSTITUTED",
+}
+
+
+def _ensure_all_schema() -> None:
+    _ensure_schema()
+    inst_db.ensure_schema()
+
 
 def _plot_event_id(candidate_id: str, outcome: str, discriminator: str = "") -> UUID:
     return uuid5(
@@ -139,7 +158,55 @@ def _normalize_premises(premises: object) -> list[dict[str, Any]]:
     return result
 
 
+def _instance_view(instance_id: str | None) -> dict[str, Any] | None:
+    if not instance_id:
+        return None
+    try:
+        instance = inst_db.get_instance(str(instance_id))
+    except Exception:
+        instance = None
+    if instance is None:
+        return None
+    aftermath = None
+    previous_id = instance.get("aftermath_of")
+    if previous_id:
+        previous = inst_db.get_instance(str(previous_id))
+        if previous is not None:
+            fact_state = "ABSENT"
+            if previous.get("occurred_fact_key"):
+                fact_state = get_fact_state(
+                    str(previous["occurred_fact_key"]), audience=AUDIENCE_INTERNAL
+                )
+            aftermath = {
+                "instance_id": previous["instance_id"],
+                "occurred_fact_key": previous.get("occurred_fact_key"),
+                "aftermath_fact_key": previous.get("aftermath_fact_key"),
+                "status": previous.get("status"),
+                "occurred_fact_state": fact_state,
+            }
+    return {
+        "instance_id": instance["instance_id"],
+        "template_key": instance["template_key"],
+        "sequence": instance["sequence"],
+        "participants": list(instance.get("participants") or []),
+        "aftermath_of": instance.get("aftermath_of"),
+        "occurred_fact_key": instance.get("occurred_fact_key"),
+        "aftermath_fact_key": instance.get("aftermath_fact_key"),
+        "status": instance.get("status"),
+        "aftermath": aftermath,
+    }
+
+
 def _candidate_to_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+    cid = str(row["candidate_id"])
+    try:
+        group = inst_db.get_group(cid)
+    except Exception:
+        group = None
+    try:
+        instance = inst_db.get_instance_by_candidate(cid)
+    except Exception:
+        instance = None
     return {
         "candidate_id": row["candidate_id"],
         "card_id": row["card_id"],
@@ -154,6 +221,10 @@ def _candidate_to_dict(row: Mapping[str, Any]) -> dict[str, Any]:
         "last_evaluated_at": row["last_evaluated_at"],
         "recorded_at": row["recorded_at"],
         "updated_at": row["updated_at"],
+        "exclusive_group": group,
+        "instance": _instance_view(
+            str(instance["instance_id"]) if instance is not None else None
+        ),
     }
 
 
@@ -166,6 +237,8 @@ def register_candidate(
     defer_seconds: int | None = None,
     substitute_fact_key: str | None = None,
     deadline_at: datetime | str | None = None,
+    exclusive_group: str | None = None,
+    instance: Mapping[str, Any] | None = None,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Register an authored scenario card as a replayable plot candidate.
@@ -217,13 +290,46 @@ def register_candidate(
         if candidate_id is not None
         else f"plot:{card_key}"
     )
+    group_key: str | None = None
+    if exclusive_group is not None:
+        group_key = _normalize_label(exclusive_group, name="exclusive_group")
+        if len(group_key) > 200:
+            raise WorldFactValidationError("exclusive_group is too long")
+    try:
+        instance_spec = inst_db.normalize_instance_spec(instance)
+    except inst_db.WorldPlotInstanceError as exc:
+        raise WorldFactValidationError(str(exc)) from exc
 
-    _ensure_schema()
+    _ensure_all_schema()
     with _atomic() as conn:
         _lock_candidate_write(conn, cid)
         existing = wf_db.get_plot_candidate(cid)
         by_card = wf_db.get_plot_candidate_by_card(card_key)
         if existing is not None:
+            existing_group = inst_db.get_group(cid)
+            existing_instance = inst_db.get_instance_by_candidate(cid)
+            existing_spec = None
+            if existing_instance is not None:
+                existing_spec = {
+                    "template_key": existing_instance["template_key"],
+                    "instance_id": existing_instance["instance_id"],
+                    "participants": list(existing_instance["participants"]),
+                    "aftermath_of": existing_instance["aftermath_of"],
+                    "occurred_fact_key": existing_instance["occurred_fact_key"],
+                    "aftermath_fact_key": existing_instance["aftermath_fact_key"],
+                    "attributes": dict(existing_instance["attributes"]),
+                }
+            instance_same = True
+            if instance_spec is not None and existing_spec is not None:
+                requested = dict(instance_spec)
+                wanted_id = requested.pop("instance_id")
+                have = dict(existing_spec)
+                have_id = have.pop("instance_id")
+                instance_same = (
+                    requested == have and (wanted_id is None or wanted_id == have_id)
+                )
+            elif instance_spec is not None or existing_spec is not None:
+                instance_same = False
             same = (
                 existing["card_id"] == card_key
                 and existing["premises_json"] == premises_json
@@ -231,6 +337,8 @@ def register_candidate(
                 and existing["defer_seconds"] == deferred_seconds
                 and existing["substitute_fact_key"] == sub_key
                 and existing["deadline_at"] == deadline_iso
+                and existing_group == group_key
+                and instance_same
             )
             if same:
                 return _candidate_to_dict(existing)
@@ -253,6 +361,23 @@ def register_candidate(
             reasons_json="[]",
             recorded_at=recorded_iso,
         )
+        if group_key is not None:
+            try:
+                inst_db.insert_group(
+                    candidate_id=cid, group_key=group_key, created_at=recorded_iso
+                )
+            except inst_db.WorldPlotInstanceError as exc:
+                raise WorldFactConflictError(str(exc)) from exc
+        if instance_spec is not None:
+            try:
+                inst_db.allocate_instance(
+                    spec=instance_spec,
+                    card_id=card_key,
+                    candidate_id=cid,
+                    now_iso=recorded_iso,
+                )
+            except inst_db.WorldPlotInstanceError as exc:
+                raise WorldFactConflictError(str(exc)) from exc
         row = wf_db.get_plot_candidate(cid)
         if row is None:
             raise WorldFactError("failed to persist plot candidate")
@@ -379,7 +504,6 @@ def _card_state(card_id: str) -> tuple[str, Any]:
     state = news_db.get_scenario_state(card_id) or {}
     outcome = str(state.get("scenario_outcome") or "").upper()
     suppressed = bool(state.get("is_suppressed"))
-    has_variant = news_db.has_variant(card_id)
     if suppressed and outcome != "FAILURE":
         return "SUPPRESSED", card
     if outcome == "SUCCESS":
@@ -388,8 +512,14 @@ def _card_state(card_id: str) -> tuple[str, Any]:
         return "FAILURE", card
     if outcome == "SUPPRESSED":
         return "SUPPRESSED", card
-    if has_variant:
+    # Only the card's own scenario version (settled marker or its first direct
+    # success/failure version) means a decision was produced but not yet
+    # recorded.  A reverse/mutated copy is not a settled scenario decision.
+    if scenario_rules.scenario_success_variant_id(card_id) or scenario_rules.scenario_failure_variant_id(card_id):
         # A version exists without a recorded outcome; recovery will settle it.
+        return "VERSION_ONLY", card
+    if news_db.has_variant(card_id) and not (card.scheduled_at or card.scenario_id):
+        # Legacy non-scenario card whose version was emitted directly.
         return "VERSION_ONLY", card
     return "PENDING", card
 
@@ -410,6 +540,8 @@ def _evaluate_candidate_row(
         "defer_seconds": candidate["defer_seconds"],
         "defer_count": candidate["defer_count"],
         "card_scheduled_at": getattr(card, "scheduled_at", None),
+        "exclusive_group": candidate.get("exclusive_group"),
+        "instance": candidate.get("instance"),
         "premises": [],
         "reasons": [],
     }
@@ -439,6 +571,11 @@ def _evaluate_candidate_row(
         return base
     if state == "SUPPRESSED":
         stored = str(candidate["outcome"])
+        suppress_reasons = list(candidate["reasons"])
+        if not suppress_reasons:
+            reason_text = getattr(card, "suppression_reason", None)
+            if isinstance(reason_text, str) and reason_text.strip():
+                suppress_reasons = [reason_text.strip()]
         if stored == "SUBSTITUTED":
             decision, outcome = DECISION_SUBSTITUTED, "SUBSTITUTED"
             last_event = _last_plot_event(str(candidate["candidate_id"]), "SUBSTITUTED")
@@ -452,7 +589,7 @@ def _evaluate_candidate_row(
             {
                 "decision": decision,
                 "outcome": outcome,
-                "reasons": candidate["reasons"],
+                "reasons": suppress_reasons,
                 "deadline_at": _iso(_premise_deadline(candidate, card))
                 if _premise_deadline(candidate, card)
                 else None,
@@ -512,6 +649,12 @@ def _plot_event_payload(
         "defer_count": candidate["defer_count"],
         "substitute_fact_key": candidate["substitute_fact_key"],
         "substitute_record_id": substitute_record_id,
+        "exclusive_group": candidate.get("exclusive_group"),
+        "instance_id": (
+            (candidate.get("instance") or {}).get("instance_id")
+            if isinstance(candidate.get("instance"), Mapping)
+            else None
+        ),
         "evaluated_at": _iso(now),
     }
 
@@ -535,6 +678,8 @@ def _sync_plot_outcome(
     write lock make repeated ticks/restarts converge without duplicate events.
     """
     cid = str(candidate["candidate_id"])
+    instance = candidate.get("instance")
+    instance_id = instance.get("instance_id") if isinstance(instance, Mapping) else None
     reasons = list(decision.get("reasons") or [])
     for item in extra_reasons:
         if item not in reasons:
@@ -584,6 +729,12 @@ def _sync_plot_outcome(
             )
             new_event = envelope.model_dump(mode="json")
             changed = True
+        if instance_id:
+            inst_db.update_instance_status_by_candidate(
+                cid,
+                _INSTANCE_STATUS_FOR_OUTCOME.get(outcome, "PLANNED"),
+                updated_at=_iso(now),
+            )
     return new_event, changed
 
 
@@ -599,6 +750,8 @@ def _cancel_candidate_card(
 ) -> dict[str, Any] | None:
     """Suppress a pending scenario card and record a terminal plot outcome."""
     card_key = str(candidate["card_id"])
+    instance = candidate.get("instance")
+    instance_id = instance.get("instance_id") if isinstance(instance, Mapping) else None
     reasons = list(decision.get("reasons") or [])
     if reason_code not in reasons:
         reasons.append(reason_code)
@@ -650,6 +803,12 @@ def _cancel_candidate_card(
                 payload=event_payload,
             )
             new_event = envelope.model_dump(mode="json")
+        if instance_id:
+            inst_db.update_instance_status_by_candidate(
+                str(candidate["candidate_id"]),
+                _INSTANCE_STATUS_FOR_OUTCOME.get(outcome, "CANCELLED"),
+                updated_at=_iso(now),
+            )
     return new_event
 
 
@@ -672,12 +831,36 @@ def advance_plot(
     now_dt = _resolve_now(now)
     if event_store is None:
         event_store = SqliteEventStore()
-    _ensure_schema()
+    _ensure_all_schema()
+    # Authored cards may carry ``success_criteria.plot_candidate``; register
+    # them lazily so the Studio/template path reaches the same decision engine
+    # as host-registered candidates.  Existing registrations are left untouched.
+    try:
+        from ifrontier.services import world_plot_instances
+
+        world_plot_instances.register_embedded_candidates()
+    except Exception:
+        pass
     wanted = set(str(c) for c in candidate_ids) if candidate_ids is not None else None
     events: list[dict[str, Any]] = []
     evaluated: list[dict[str, Any]] = []
     cancelled: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
+
+    # A succeeded exclusive-group member wins the group: pending siblings are
+    # cancelled with a recorded reason even before their scheduled time.  A
+    # failed/suppressed sibling never triggers this pre-pass.
+    if wanted is None:
+        try:
+            from ifrontier.services import world_plot_instances
+
+            events.extend(
+                world_plot_instances.cancel_exclusive_group_losers(
+                    event_store=event_store, now=now_dt
+                )
+            )
+        except Exception:
+            pass
 
     for row in wf_db.list_plot_candidate_rows():
         candidate = _candidate_to_dict(row)

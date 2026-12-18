@@ -862,6 +862,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "advance_plot": ("world_plot", "advance_plot"),
     "evaluate_candidates": ("world_plot", "evaluate_candidates"),
     "register_candidate": ("world_plot", "register_candidate"),
+    "register_embedded_candidates": ("world_plot_instances", "register_embedded_candidates"),
+    "exclusive_group_blocker": ("world_plot_instances", "exclusive_group_blocker"),
+    "cancel_for_exclusive_group": ("world_plot_instances", "cancel_for_exclusive_group"),
+    "EXCLUSIVE_GROUP_SELECTED": ("world_plot", "EXCLUSIVE_GROUP_SELECTED"),
+    "list_plot_instances": (
+        "ifrontier.infra.sqlite.world_plot_instances",
+        "list_instances",
+    ),
+    "get_plot_instance": ("ifrontier.infra.sqlite.world_plot_instances", "get_instance"),
+    "report_publication_state": ("world_publication", "report_publication_state"),
+    "publication_report_broadcasted": (
+        "world_publication",
+        "publication_report_broadcasted",
+    ),
     "PLOT_OUTCOME_EVENT": ("world_plot", "PLOT_OUTCOME_EVENT"),
     "MODE_CANCEL": ("world_plot", "MODE_CANCEL"),
     "MODE_DEFER": ("world_plot", "MODE_DEFER"),
@@ -891,7 +905,10 @@ def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = importlib.import_module(f"ifrontier.services.{target[0]}")
+    module_name = target[0]
+    if not module_name.startswith("ifrontier."):
+        module_name = f"ifrontier.services.{module_name}"
+    module = importlib.import_module(module_name)
     value = getattr(module, target[1])
     globals()[name] = value
     return value

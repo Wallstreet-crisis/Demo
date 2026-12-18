@@ -33,16 +33,20 @@ from ifrontier.services.news_tick_recovery import (
     CHAIN_NOTIFIED_EVENT,
     SCENARIO_SETTLED_EVENT,
     _find_omen_round_card,
+    advance_engine_deliveries,
     append_chain_notified,
     append_scenario_settled,
+    broadcast_scenario_success,
     chain_broadcast_correlation_id,
     chain_finalized_event_id,
     chain_notified_event_id,
     emit_scenario_failure,
     finalize_chain_round,
+    prepare_delivery_plans,
     recover_chains,
     recover_scenario_cards,
     scenario_settled_event_id,
+    try_exclusive_group_block,
 )
 
 
@@ -317,6 +321,9 @@ class NewsTickEngine:
                 now=now,
             )
             spawn_events.extend(chain_recovery_events)
+            # 0.9) 统一情报投递层：幂等执行私投/推广/广播；本 tick 新版本可立即进入首步。
+            delivery_result = await advance_engine_deliveries(self, now=now)
+            spawn_events.extend(delivery_result.get("events") or [])
 
             return {
                 "now": now.isoformat(), 
@@ -329,6 +336,7 @@ class NewsTickEngine:
                 "world_plot": {
                     k: v for k, v in world_plot.items() if k != "events"
                 },
+                "deliveries": {k: v for k, v in delivery_result.items() if k != "events"},
             }
 
     async def _advance_world_plot(self, *, now: datetime) -> Dict[str, Any]:
@@ -643,6 +651,9 @@ class NewsTickEngine:
         prev_cursor: tuple[str, str] | None = None
         cursor: tuple[str, str] | None = None
 
+        # Register authored delivery plans before cards so plans own their broadcast.
+        await prepare_delivery_plans()
+
         async def _fetch_pending(after: tuple[str, str] | None) -> List[Any]:
             after_s = after[0] if after else None
             after_c = after[1] if after else None
@@ -717,6 +728,15 @@ class NewsTickEngine:
                 if now < sched_at:
                     continue
 
+                # Exclusive outcome group: once a sibling succeeded, suppress
+                # this pending branch with a recorded reason (same tick or later).
+                block_state = await try_exclusive_group_block(
+                    card_id=card.card_id, now=now, event_store=self._event_store
+                )
+                if block_state != "not_blocked":
+                    acted += block_state == "blocked"
+                    continue
+
                 prereq = await asyncio.to_thread(rules.evaluate_prerequisites, card, now=now)
                 if prereq.action == "wait":
                     continue
@@ -782,24 +802,11 @@ class NewsTickEngine:
                 await asyncio.to_thread(news_db.mark_scenario_outcome, card.card_id, "SUCCESS")
                 events.append(var_ev.model_dump(mode="json"))
 
-                if card.kind in {"MAJOR_EVENT", "WORLD_EVENT", "EARNINGS"}:
-                    if hasattr(self._news, "broadcast_variant"):
-                        _broadcasted, broadcast_ev = await asyncio.to_thread(
-                            self._news.broadcast_variant,
-                            variant_id=variant_id,
-                            channel="GLOBAL_MANDATORY",
-                            visibility_level="NORMAL",
-                            actor_id="system",
-                            **self._news_now_kwargs(self._news.broadcast_variant, now),
-                        )
-                        if broadcast_ev:
-                            events.append(broadcast_ev.model_dump(mode="json"))
-                            emergency_events = self._commonbot_emergency_runner.maybe_react(
-                                broadcast_event=broadcast_ev,
-                                force=True,
-                            )
-                            for eev in emergency_events:
-                                events.append(eev.model_dump(mode="json"))
+                events.extend(await broadcast_scenario_success(
+                    news=self._news, runner=self._commonbot_emergency_runner,
+                    now_kwargs=self._news_now_kwargs, card=card,
+                    variant_id=variant_id, now=now,
+                ))
                 await asyncio.to_thread(
                     append_scenario_settled,
                     self._event_store,

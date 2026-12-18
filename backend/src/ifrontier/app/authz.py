@@ -32,7 +32,14 @@ from ifrontier.services.auth import (
 
 router = APIRouter()
 
-ADMIN_PREFIXES = ("/debug", "/studio", "/global/studio", "/hosting/debug", "/admin")
+ADMIN_PREFIXES = (
+    "/debug",
+    "/studio",
+    "/global/studio",
+    "/world-studio",
+    "/hosting/debug",
+    "/admin",
+)
 PUBLIC_EXEMPT_PREFIXES = (
     "/auth/",
     "/health",
@@ -58,6 +65,7 @@ SENSITIVE_PREFIXES = (
     # handlers additionally derive the acting player from the token itself
     # (and never from a body/query identity).
     "/information",
+    "/world/",
 )
 ACTOR_FIELD_KEYS = frozenset(
     {
