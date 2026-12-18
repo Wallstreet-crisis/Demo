@@ -1254,6 +1254,13 @@ class ContractService:
             attestation_refs = None
             if attestation_spec.has_attestation:
                 from ifrontier.services import attestation_contract_refs as attestation_refs
+            # One fresh per-execution failure/claims snapshot shared by every
+            # rule/ref in this run_rules call (never cached across ticks).
+            dependency_snapshot = (
+                attestation_refs.new_dependency_snapshot()
+                if attestation_refs is not None
+                else None
+            )
 
             rules_raw = terms.get("rules")
             if rules_raw is None:
@@ -1286,7 +1293,9 @@ class ContractService:
             # binding inside ``evaluate_ref``.
             cycle_deferred = bool(
                 attestation_refs is not None
-                and attestation_refs.attestation_cycle_deferred()
+                and attestation_refs.attestation_cycle_deferred(
+                    snapshot=dependency_snapshot
+                )
             )
             # Empty tuple when the contract has no attestation surface: legacy
             # contracts never import the module and their exceptions are not
@@ -1354,7 +1363,11 @@ class ContractService:
                 # Fresh per-condition read context (budget is per condition).
                 # None for legacy contracts so their evaluation path is unchanged.
                 attestation_ctx = (
-                    attestation_spec.new_context(contract_id=contract_id, as_of=now)
+                    attestation_spec.new_context(
+                        contract_id=contract_id,
+                        as_of=now,
+                        dependency_snapshot=dependency_snapshot,
+                    )
                     if attestation_spec.has_attestation
                     else None
                 )

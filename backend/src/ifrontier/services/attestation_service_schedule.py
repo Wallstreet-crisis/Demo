@@ -4,15 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any, Mapping
-from uuid import uuid4
 
-from ifrontier.core.logger import get_logger
 from ifrontier.services.attestation_registry import (
     _CHALLENGE_LIVE_STATES,
     _atomic_write,
     _iso,
     _load_case,
-    _load_challenge,
     _load_service,
     _now,
     _parse_dt,
@@ -20,33 +17,13 @@ from ifrontier.services.attestation_registry import (
 from ifrontier.infra.sqlite import attestations as store
 from ifrontier.services import attestation_adapters as adapters
 from ifrontier.services import attestation_registry as reg
-
-_log = get_logger(__name__)
-
-# Synthetic failure rows live in ``attestation_decisions`` under a reserved
-# ``failure:`` key prefix.  They never collide with adapter decisions
-# (``report:``/``exception:``/``review:``) and are only read by the
-# dependency check / scheduler audit; ``list_adapter_calls`` and credit views
-# never enumerate decisions.  A FAILED/PENDING row means "this cycle's
-# result is unknown; retry"; RESOLVED rows are kept only as audit history.
-_FAILURE_KEY_PREFIX = "failure:"
-_CYCLE_FAILURE_KEY = "failure:cycle"
-_ACTIVE_FAILURE_STATUSES = ("FAILED", "PENDING")
-_RESOLVED_FAILURE_STATUS = "RESOLVED"
-_FAILURE_MAX_ERROR_CHARS = 200
+from ifrontier.services.attestation_service_failures import (
+    _CYCLE_FAILURE_KEY,
+    _FailureMarkerMixin,
+)
 
 
-def _failure_error_summary(error: object) -> str:
-    """Public-safe error class/summary (never adapter input or material text)."""
-
-    text = str(error or "").strip()
-    if not text:
-        return ""
-    head = text.split(":", 1)[0].strip()
-    return head[:_FAILURE_MAX_ERROR_CHARS]
-
-
-class _SchedulingMixin:
+class _SchedulingMixin(_FailureMarkerMixin):
     """Idempotent tick and mode-specific report/exception/no-objection scheduling."""
 
     def tick(self, *, now: object | None = None) -> dict[str, Any]:
@@ -102,6 +79,11 @@ class _SchedulingMixin:
                 where=f"status NOT IN ({terminal_literals})",
                 order_by="created_at ASC, rowid ASC",
             )
+            # One indexed prefetch of synthetic failure markers for the whole
+            # tick: a clean room yields no rows and per-case marker bookkeeping
+            # is skipped (zero extra SQL per idle case); failure paths reuse
+            # this snapshot and re-read it fresh on the next tick.
+            active_synthetic_failures = self._load_active_synthetic_failures()
             # Service rows are immutable during a tick (status changes happen in
             # the registry entry points, never in the scheduler), so one lookup
             # per service per tick is enough; the cache is local to this call.
@@ -134,6 +116,7 @@ class _SchedulingMixin:
                     error_start=error_start,
                     pending_start=pending_start,
                     case_failed=case_failed,
+                    active_failures=active_synthetic_failures,
                 )
             report["adapter_calls"] = self.adapter_call_count() - start_calls
         except BaseException as exc:
@@ -141,244 +124,12 @@ class _SchedulingMixin:
             raise
         # The tick loop completed (even if individual cases reported local
         # errors/pending adapter retries, which have their own markers): the
-        # whole-cycle crash state is over.  Clear it only after the full pass.
-        self._best_effort_clear_cycle_failure(now_iso=now_iso)
+        # whole-cycle crash state is over.  Only touch the marker when the
+        # tick-start prefetch actually saw an active cycle failure, so a clean
+        # idle tick issues zero cleanup SQL.
+        if _CYCLE_FAILURE_KEY in active_synthetic_failures:
+            self._best_effort_clear_cycle_failure(now_iso=now_iso)
         return report
-
-    # -- persistent failure markers (reuse attestation_decisions) ----------
-
-    def record_cycle_failure(self, error: object, *, now_iso: str | None = None) -> None:
-        """Best-effort persistent marker for a whole-tick failure.
-
-        Called by the contract scheduler when its ``tick`` call raised, so a
-        manual ``run_rules`` shortly after sees the same degraded state and
-        defers attestation-dependent rules instead of paying on stale state.
-        Never raises: the caller's original exception/report is authoritative.
-        """
-
-        try:
-            stamp = str(now_iso) if now_iso is not None else _iso(_now())
-            self._upsert_synthetic_failure(
-                decision_key=_CYCLE_FAILURE_KEY,
-                case_id="*",
-                decision_type="CYCLE",
-                error=str(error or "attestation tick failed")[:_FAILURE_MAX_ERROR_CHARS],
-                now_iso=stamp,
-                stage="cycle",
-            )
-        except Exception as exc:  # noqa: BLE001 - marker is best effort
-            _log.warning("could not record attestation cycle failure: %s", exc)
-
-    def _best_effort_record_cycle_failure(self, exc: BaseException, *, now_iso: str | None) -> None:
-        self.record_cycle_failure(
-            f"{type(exc).__name__}: {exc}"[:_FAILURE_MAX_ERROR_CHARS], now_iso=now_iso
-        )
-
-    def _best_effort_clear_cycle_failure(self, *, now_iso: str | None) -> None:
-        try:
-            stamp = str(now_iso) if now_iso is not None else _iso(_now())
-            self._resolve_synthetic_failure(_CYCLE_FAILURE_KEY, stamp)
-        except Exception as exc:  # noqa: BLE001 - marker cleanup is best effort
-            _log.warning("could not clear attestation cycle failure: %s", exc)
-
-    def _upsert_synthetic_failure(
-        self,
-        *,
-        decision_key: str,
-        case_id: str,
-        decision_type: str,
-        error: str,
-        now_iso: str,
-        period_index: int | None = None,
-        challenge_id: str | None = None,
-        stage: str | None = None,
-    ) -> None:
-        """Idempotently write one FAILED marker row in its own transaction."""
-
-        key = str(decision_key)
-        if not key.startswith(_FAILURE_KEY_PREFIX):
-            raise ValueError("synthetic failure keys must start with 'failure:'")
-        with _atomic_write():
-            existing = store.get_row(store.TABLE_DECISIONS, "decision_key", key)
-            if existing is None:
-                store.insert_row(
-                    store.TABLE_DECISIONS,
-                    {
-                        "decision_id": str(uuid4()),
-                        "decision_key": key,
-                        "case_id": str(case_id),
-                        "period_index": period_index,
-                        "decision_type": str(decision_type or "TICK").upper(),
-                        "status": "FAILED",
-                        "adapter_id": "system:tick",
-                        "input_digest": "",
-                        "input_json": {
-                            "failure": {
-                                "stage": str(stage or ""),
-                                "challenge_id": str(challenge_id) if challenge_id else None,
-                            }
-                        },
-                        "result_json": None,
-                        "error": str(error or "")[:_FAILURE_MAX_ERROR_CHARS],
-                        "attempts": 1,
-                        "material_round": 0,
-                        "created_at": now_iso,
-                        "updated_at": now_iso,
-                        "committed_claim_id": None,
-                    },
-                )
-            else:
-                store.update_row(
-                    store.TABLE_DECISIONS,
-                    "decision_key",
-                    key,
-                    {
-                        "status": "FAILED",
-                        "error": str(error or "")[:_FAILURE_MAX_ERROR_CHARS],
-                        "attempts": int(existing.get("attempts") or 0) + 1,
-                        "updated_at": now_iso,
-                    },
-                )
-
-    def _resolve_synthetic_failure(self, decision_key: str, now_iso: str) -> None:
-        """Mark one synthetic FAILED marker RESOLVED (idempotent)."""
-
-        key = str(decision_key)
-        if not key.startswith(_FAILURE_KEY_PREFIX):
-            return
-        with _atomic_write():
-            row = store.get_row(store.TABLE_DECISIONS, "decision_key", key)
-            if row is not None and str(row.get("status")) in _ACTIVE_FAILURE_STATUSES:
-                store.update_row(
-                    store.TABLE_DECISIONS,
-                    "decision_key",
-                    key,
-                    {"status": _RESOLVED_FAILURE_STATUS, "updated_at": now_iso},
-                )
-
-    def _run_failure_marker_prefix(self, case_id: str, kind: str) -> str:
-        return f"{_FAILURE_KEY_PREFIX}{case_id}:{kind}"
-
-    def _active_synthetic_challenge_failures(self, case_id: str) -> list[dict[str, Any]]:
-        prefix = self._run_failure_marker_prefix(case_id, "challenge:")
-        rows = store.list_rows(
-            store.TABLE_DECISIONS,
-            where="case_id = ? AND status IN ('FAILED', 'PENDING')",
-            params=(str(case_id),),
-            order_by="updated_at ASC, rowid ASC",
-        )
-        return [row for row in rows if str(row.get("decision_key") or "").startswith(prefix)]
-
-    def _persist_case_failures(
-        self,
-        *,
-        case: Mapping[str, Any],
-        report: dict[str, Any],
-        now_iso: str,
-        error_start: int,
-        pending_start: int,
-        case_failed: bool,
-    ) -> None:
-        """Persist this case's local failures and clear resolved markers."""
-
-        try:
-            case_id = str(case["case_id"])
-            has_case_error = bool(case_failed)
-            for entry in report["errors"][error_start:]:
-                if str(entry.get("case_id") or "") != case_id:
-                    continue
-                stage = str(entry.get("stage") or "case")
-                challenge_id = entry.get("challenge_id")
-                if challenge_id and stage in {"review", "finalize"}:
-                    key = f"{_FAILURE_KEY_PREFIX}{case_id}:challenge:{challenge_id}:{stage}"
-                    self._upsert_synthetic_failure(
-                        decision_key=key,
-                        case_id=case_id,
-                        decision_type="TICK",
-                        error=str(entry.get("error") or ""),
-                        now_iso=now_iso,
-                        challenge_id=str(challenge_id),
-                        stage=stage,
-                    )
-                else:
-                    has_case_error = True
-                    key = f"{_FAILURE_KEY_PREFIX}{case_id}:tick"
-                    self._upsert_synthetic_failure(
-                        decision_key=key,
-                        case_id=case_id,
-                        decision_type="TICK",
-                        error=str(entry.get("error") or ""),
-                        now_iso=now_iso,
-                        stage=stage,
-                    )
-            # Adapter failures are already persisted by ``_decide``; only if a
-            # report entry somehow has no decision row do we add a marker so a
-            # pending failure can never be invisible to contract resolution.
-            for entry in report["pending_failures"][pending_start:]:
-                if str(entry.get("case_id") or "") != case_id:
-                    continue
-                dkey = str(entry.get("decision_key") or "")
-                if not dkey:
-                    continue
-                existing = store.get_row(store.TABLE_DECISIONS, "decision_key", dkey)
-                if existing is None:
-                    self._upsert_synthetic_failure(
-                        decision_key=dkey if dkey.startswith(_FAILURE_KEY_PREFIX) else f"{_FAILURE_KEY_PREFIX}{case_id}:{dkey}",
-                        case_id=case_id,
-                        decision_type=str(entry.get("stage") or "REPORT").upper(),
-                        error=str(entry.get("error") or ""),
-                        now_iso=now_iso,
-                        period_index=entry.get("period_index"),
-                        challenge_id=entry.get("challenge_id"),
-                        stage=str(entry.get("stage") or ""),
-                    )
-            if not has_case_error:
-                self._resolve_synthetic_failure(f"{_FAILURE_KEY_PREFIX}{case_id}:tick", now_iso)
-            # Challenge-scoped markers clear only when the corresponding
-            # operation is no longer pending (review done / finalize settled).
-            for row in self._active_synthetic_challenge_failures(case_id):
-                key = str(row.get("decision_key") or "")
-                tail = key[len(f"{_FAILURE_KEY_PREFIX}{case_id}:challenge:") :]
-                challenge_id, _, stage = tail.rpartition(":")
-                if not challenge_id or not stage:
-                    continue
-                challenge = _load_challenge(challenge_id)
-                if challenge is None:
-                    self._resolve_synthetic_failure(key, now_iso)
-                    continue
-                status = str(challenge.get("status") or "")
-                detail = challenge.get("ruling_detail") or {}
-                if stage == "review":
-                    if status not in _CHALLENGE_LIVE_STATES:
-                        self._resolve_synthetic_failure(key, now_iso)
-                elif stage == "finalize":
-                    if bool(challenge.get("final")) or bool(detail.get("finance_settled")):
-                        self._resolve_synthetic_failure(key, now_iso)
-        except Exception as exc:  # noqa: BLE001 - marker bookkeeping is best effort
-            _log.warning("could not persist attestation case failure markers: %s", exc)
-
-    @staticmethod
-    def _append_pending_failure(
-        report: dict[str, Any],
-        *,
-        case_id: str,
-        stage: str,
-        decision_key: str,
-        error: object,
-        period_index: int | None = None,
-        challenge_id: str | None = None,
-    ) -> None:
-        report.setdefault("pending_failures", []).append(
-            {
-                "case_id": str(case_id),
-                "stage": str(stage),
-                "period_index": period_index,
-                "challenge_id": challenge_id,
-                "decision_key": str(decision_key or ""),
-                "error": _failure_error_summary(error),
-                "retryable": True,
-            }
-        )
 
     def _tick_case(
         self,

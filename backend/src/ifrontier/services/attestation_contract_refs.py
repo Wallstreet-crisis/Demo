@@ -161,6 +161,7 @@ __all__ = [
     "AttestationEvaluationContext",
     "attestation_status_for_result",
     "attestation_cycle_deferred",
+    "new_dependency_snapshot",
     "evaluate_ref",
 ]
 
@@ -230,12 +231,20 @@ class AttestationDependencyPending(RuntimeError):
         return {"ref": self.ref, "reason": self.failure_kind}
 
 
-def attestation_cycle_deferred() -> bool:
+def attestation_cycle_deferred(*, snapshot: Any = None) -> bool:
     """Whether a whole-tick/cycle failure marker is active (read-only)."""
 
     from ifrontier.services import attestation_reference as reference
 
-    return reference.attestation_cycle_failed()
+    return reference.attestation_cycle_failed(snapshot=snapshot)
+
+
+def new_dependency_snapshot() -> Any:
+    """Fresh per-execution failure/claims snapshot for a ``run_rules`` call."""
+
+    from ifrontier.services import attestation_reference as reference
+
+    return reference.new_dependency_snapshot()
 
 
 # ---------------------------------------------------------------------------
@@ -526,12 +535,14 @@ class ContractAttestationSpec:
         contract_id: Optional[str] = None,
         as_of: Any = None,
         max_refs: int = MAX_ATTESTATION_REFS_PER_CONDITION,
+        dependency_snapshot: Any = None,
     ) -> "AttestationEvaluationContext":
         return AttestationEvaluationContext(
             contract_id=str(contract_id or self.contract_id or ""),
             as_of=as_of,
             bindings=self.bindings,
             max_refs=max_refs,
+            dependency_snapshot=dependency_snapshot,
         )
 
 
@@ -628,7 +639,15 @@ class AttestationEvaluationContext:
     with respect to the database.
     """
 
-    __slots__ = ("contract_id", "as_of", "bindings", "max_refs", "used", "_cache")
+    __slots__ = (
+        "contract_id",
+        "as_of",
+        "bindings",
+        "max_refs",
+        "used",
+        "_cache",
+        "dependency_snapshot",
+    )
 
     def __init__(
         self,
@@ -637,6 +656,7 @@ class AttestationEvaluationContext:
         as_of: Any,
         bindings: Mapping[str, Mapping[str, Any]],
         max_refs: int = MAX_ATTESTATION_REFS_PER_CONDITION,
+        dependency_snapshot: Any = None,
     ) -> None:
         self.contract_id = str(contract_id or "")
         self.as_of = as_of
@@ -646,6 +666,9 @@ class AttestationEvaluationContext:
         self.max_refs = int(max_refs)
         self.used = 0
         self._cache: Dict[str, str] = {}
+        # Optional per-``run_rules`` failure/claims cache (never shared across
+        # ticks); None keeps a fresh read for direct evaluate_ref callers.
+        self.dependency_snapshot = dependency_snapshot
 
 
 def attestation_status_for_result(result: Mapping[str, Any]) -> str:
@@ -714,6 +737,7 @@ def evaluate_ref(ref: str, context: AttestationEvaluationContext) -> str:
         binding,
         as_of=context.as_of,
         contract_id=context.contract_id,
+        snapshot=getattr(context, "dependency_snapshot", None),
     )
     if dependency.get("deferred"):
         raise AttestationDependencyPending(
