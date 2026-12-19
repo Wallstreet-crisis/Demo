@@ -1,0 +1,77 @@
+{
+  "generated_at": "2026-12-19T09:35:06Z",
+  "scale": {
+    "seeded_unread_receipts": 20000,
+    "db_size_before_bytes": 1474560,
+    "db_size_after_bytes": 20688896
+  },
+  "candidate_query": {
+    "n": 25,
+    "p50_ms": 48.87,
+    "p95_ms": 51.065,
+    "max_ms": 53.629,
+    "mean_ms": 48.46,
+    "rows_returned": 200,
+    "limit": 200,
+    "query_plan": [
+      "SEARCH r USING INDEX idx_news_receipt_user_unread_order (user_id=? AND first_read_at=?)",
+      "SEARCH d USING INDEX sqlite_autoindex_news_deliveries_1 (delivery_id=?)",
+      "SEARCH n USING INDEX idx_news_variant_id (variant_id=?)"
+    ],
+    "tracemalloc_current_bytes": 385631,
+    "tracemalloc_peak_bytes": 725539
+  },
+  "group_selection": {
+    "n": 25,
+    "p50_ms": 2.476,
+    "p95_ms": 3.213,
+    "max_ms": 3.621,
+    "mean_ms": 2.537,
+    "groups": 200
+  },
+  "receipt_lookup": {
+    "n": 100,
+    "p50_ms": 0.252,
+    "p95_ms": 0.342,
+    "max_ms": 1.2,
+    "mean_ms": 0.275
+  },
+  "reader_context": {
+    "ms": 807.423,
+    "tokens_used": 41,
+    "token_budget": 400,
+    "materials": 0,
+    "profile": [
+      "         238053 function calls (237707 primitive calls) in 0.801 seconds",
+      "",
+      "   Ordered by: cumulative time",
+      "   List reduced from 293 to 14 due to restriction <14>",
+      "",
+      "   ncalls  tottime  percall  cumtime  percall filename:lineno(function)",
+      "        1    0.000    0.000    0.802    0.802 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\news_reader_context.py:244(build_reader_context)",
+      "        1    0.040    0.040    0.793    0.793 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\observer_history.py:114(build_change_groups)",
+      "      257    0.438    0.002    0.438    0.002 {method 'execute' of 'sqlite3.Connection' objects}",
+      "      123    0.002    0.000    0.401    0.003 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\infra\\sqlite\\news_history.py:57(_rows)",
+      "        1    0.000    0.000    0.383    0.383 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\infra\\sqlite\\news_history.py:409(observer_card_known_variants)",
+      "      120    0.003    0.000    0.244    0.002 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\observer_history.py:36(_sample_group_materials)",
+      "      120    0.004    0.000    0.208    0.002 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\observer_personal.py:84(_direction_for)",
+      "      120    0.006    0.000    0.149    0.001 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\news_intelligence.py:443(build_reader_signal)",
+      "      120    0.002    0.000    0.138    0.001 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\news_intelligence.py:218(_reader_direction_map)",
+      "      120    0.014    0.000    0.136    0.001 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\news_intelligence.py:168(visible_text_polarity)",
+      "    14880    0.014    0.000    0.115    0.000 {built-in method builtins.any}",
+      "    12840    0.034    0.000    0.114    0.000 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\news_intelligence.py:138(_term_positions)",
+      "    28560    0.053    0.000    0.100    0.000 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\observer_history.py:399(<genexpr>)",
+      "      120    0.000    0.000    0.049    0.000 E:\\GitClone\\Demo\\backend\\src\\ifrontier\\services\\observer_personal.py:77(_claim_row)",
+      "",
+      ""
+    ]
+  },
+  "tick_dispatch_200_tasks": {
+    "n": 8,
+    "p50_ms": 2698.922,
+    "p95_ms": 4189.297,
+    "max_ms": 4189.297,
+    "mean_ms": 2944.584
+  },
+  "note": "Bulk fixture rows are for query-cost measurement only; tick uses 200 due NEWS_ATTENTION_CYCLE tasks targeting non-cohort accounts; not a business-path benchmark."
+}

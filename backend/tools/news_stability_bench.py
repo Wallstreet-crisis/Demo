@@ -12,7 +12,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import cProfile
+import io
 import json
+import pstats
 import statistics
 import sys
 import tempfile
@@ -118,6 +121,7 @@ def main() -> int:
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     parser.add_argument("--rows", type=int, default=N)
     parser.add_argument("--label", default="")
+    parser.add_argument("--profile-reader", action="store_true")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -197,7 +201,17 @@ def main() -> int:
 
             # 4) Reader context (bounded)
             started = time.perf_counter()
-            ctx = news_reader_context.build_reader_context(BOT, now=t(0))
+            profile_text: List[str] = []
+            if args.profile_reader:
+                profiler = cProfile.Profile()
+                profiler.enable()
+                ctx = news_reader_context.build_reader_context(BOT, now=t(0))
+                profiler.disable()
+                stream = io.StringIO()
+                pstats.Stats(profiler, stream=stream).sort_stats("cumulative").print_stats(14)
+                profile_text = stream.getvalue().splitlines()[:30]
+            else:
+                ctx = news_reader_context.build_reader_context(BOT, now=t(0))
             reader_ms = round((time.perf_counter() - started) * 1000, 3)
 
             # 5) Tick dispatch with 200 due non-cohort attention tasks
@@ -235,6 +249,7 @@ def main() -> int:
                     "tokens_used": ctx["tokens_used"],
                     "token_budget": ctx["token_budget"],
                     "materials": len(ctx.get("materials") or []),
+                    "profile": profile_text,
                 },
                 "tick_dispatch_200_tasks": tick_stats,
                 "note": (
