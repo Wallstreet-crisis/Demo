@@ -1,7 +1,8 @@
-﻿scenario,channel,broadcast_delivered,deliveries_to_bots,effective_receipts,read_bots,judged_bots,traces,bot_orders,bot_fills,first_read_latency_s,first_judged_latency_s,attacker_cash_delta,defender_cash_delta,suppression_reserved_cents,suppression_spent_cents,suppression_refunded_cents,suppression_blocked,promotion_id,suppression_id
-free_public-1,free_public,0,0,0,0,0,0,0,0,,,0.0,0.0,0,0,0,0,,
-stranger_private-1,stranger_private,,6,6,6,6,6,5,3,10.0,34.0,0.0,0.0,0,0,0,0,,
-contact_private-1,contact_private,,6,6,0,6,6,3,2,,34.0,0.0,0.0,0,0,0,0,,
-paid_promotion-1,paid_promotion,,6,6,0,6,6,4,3,,12.0,-30.0,0.0,0,0,0,0,nep_ef74561436854855968f987d18f68e15,
-paid_plus_suppression-1,paid_plus_suppression,,0,0,0,0,0,0,0,,,-7.5,-65.0,6500,3000,0,6,nep_25661d29f201450c955030f7ed271697,nes_80e5212e8b1041b897cc5f73dc231ddf
-counter_evidence-1,counter_evidence,,12,12,0,12,6,0,0,,12.0,-60.0,0.0,0,0,0,0,,
+﻿scenario,channel,broadcast_delivered,deliveries_to_bots,effective_receipts,read_bots,judged_bots,traces,bot_orders,bot_fills,first_read_latency_s,first_judged_latency_s,attacker_cash_delta,defender_cash_delta,suppression_reserved_cents,suppression_spent_cents,suppression_refunded_cents,suppression_blocked,promotion_id,suppression_id,suppression_budget_cash
+free_public-1,free_public,0,0,0,0,0,0,0,0,,,0.0,0.0,0,0,0,0,,,
+stranger_private-1,stranger_private,,6,6,6,6,6,4,3,10.0,34.0,0.0,0.0,0,0,0,0,,,
+contact_private-1,contact_private,,6,6,0,6,6,4,2,,34.0,0.0,0.0,0,0,0,0,,,
+paid_promotion-1,paid_promotion,,6,6,0,6,6,4,3,,12.0,-30.0,0.0,0,0,0,0,nep_09d604b095a04aaba64472817439fda6,,
+paid_plus_suppression-10,paid_plus_suppression,,4,4,0,4,4,3,0,,12.0,-22.5,-10.0,1000,1000,0,2,nep_b38c252edd6f407c8f6b5e755c9d1da5,nes_bf2269da46504f7786b4eb574e90be0c,10.0
+paid_plus_suppression-65,paid_plus_suppression,,0,0,0,0,0,0,0,,,-7.5,-65.0,6500,3000,0,6,nep_65a74e8af03f4b26b33d3e064b46fbba,nes_37ea40e0b0f049089a0cf3e0c3b0789c,65.0
+counter_evidence-1,counter_evidence,,12,12,0,12,6,0,0,,12.0,-60.0,0.0,0,0,0,0,,,

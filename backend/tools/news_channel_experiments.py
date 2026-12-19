@@ -247,6 +247,7 @@ def _scenario(
     tag: str,
     channel: str,
     actors: Dict[str, float],
+    suppression_budget: float = 65.0,
 ) -> Dict[str, Any]:
     room = env.create_room(tag=f"exp-{tag}", presence=False)
     env.setup_players(room, actors)
@@ -290,10 +291,11 @@ def _scenario(
     elif channel in {"paid_promotion", "paid_plus_suppression"}:
         if channel == "paid_plus_suppression":
             # Defender first reads the material (legitimate read right for a
-            # SOURCE-scope suppression), then reserves budget 65.
+            # SOURCE-scope suppression), then reserves the configured budget.
             h.deliver(first, defender, at=t(0), from_actor=attacker, reason="PRIVATE_SHARE")
-            sup = _suppress(h, defender, card, 65.0, f"{tag}-suppress")
+            sup = _suppress(h, defender, card, float(suppression_budget), f"{tag}-suppress")
             extra["suppression_id"] = sup.get("suppression_id")
+            extra["suppression_budget_cash"] = float(suppression_budget)
         promotion = _promote(h, attacker, first, BOTS, f"{tag}-promo")
         extra["promotion_id"] = promotion.get("promotion_id")
         _advance(h, (6, 18, 40, 70))
@@ -386,9 +388,18 @@ def main() -> int:
         ):
             if only and channel not in only:
                 continue
-            row = _scenario(env, tag=f"{channel}-1", channel=channel, actors=actors)
-            channel_rows.append(row)
-            print(json.dumps(row, ensure_ascii=False), flush=True)
+            budgets = (10.0, 65.0) if channel == "paid_plus_suppression" else (None,)
+            for budget in budgets:
+                suffix = f"-{int(budget)}" if budget is not None else "-1"
+                row = _scenario(
+                    env,
+                    tag=f"{channel}{suffix}",
+                    channel=channel,
+                    actors=actors,
+                    suppression_budget=float(budget) if budget is not None else 65.0,
+                )
+                channel_rows.append(row)
+                print(json.dumps(row, ensure_ascii=False), flush=True)
     finally:
         try:
             env.teardown()

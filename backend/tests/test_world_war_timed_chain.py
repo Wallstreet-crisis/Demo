@@ -141,3 +141,78 @@ def test_timed_world_war_fact_to_bot_orders(tmp_path, monkeypatch):
         assert again.status_code == 409
     finally:
         env.teardown()
+
+
+def test_timed_fake_war_news_old_war_rerun_and_voided_card_create_no_new_facts(tmp_path, monkeypatch):
+    """M5 residuals: a fake WORLD_EVENT headline and re-pushing old war news
+    must not create world facts; a destroyed authorization cannot be consumed."""
+    env = TimedRoomEnv(tmp_path, monkeypatch)
+    try:
+        assert_timing_mode("timed")
+        setup = _setup_formal_room(env)
+        room = setup["room"]
+        h = NewsTimeHarness(env, room)
+        h.set_clock(EPOCH)
+
+        # 1) Fake war headline (ordinary news content, no world action/consume).
+        _fc, fake_variant = h.create_material(
+            actor="alice",
+            at=EPOCH,
+            symbol="NEURALINK",
+            kind="WORLD_EVENT",
+            text="突发：世界大战爆发，NEURALINK 供应链中断，市场进入紧急状态。",
+            direction="DOWN",
+        )
+        h.http_broadcast(fake_variant, actor="user:alice")
+        for at in (0, 10):
+            h.set_clock(EPOCH + timedelta(seconds=at))
+            h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records") == 0
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_plot_instances") == 0
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_plot_candidates WHERE outcome='READY'") == 0
+
+        # 2) A real authorization consumed at t=10 creates exactly one fact.
+        bought = _get_catalog_and_buy(env, room)
+        alpha = bought["world-war authorization alpha"]
+        delta = bought["world-war authorization delta"]
+        h.set_clock(EPOCH + timedelta(seconds=10))
+        effect = _consume(env, room, alpha["instance_id"], key=f"timed-fake-war1-{uuid4().hex[:8]}").json()["world_effect"]
+        assert effect["occurred_fact_key"] == "world:war:1:began"
+        for at in (60, 90):
+            h.set_clock(EPOCH + timedelta(seconds=at))
+            h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE status='OCCURRED'") == 1
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_plot_instances") == 1
+        assert _count(room, "SELECT COUNT(*) AS n FROM events WHERE event_type='world.action.executed'") == 1
+        # 3) Re-broadcast the old war-like headline later: history must not gain
+        # a second fact/instance/action, even though the old material may be
+        # delivered/read again.
+        h.set_clock(EPOCH + timedelta(seconds=100))
+        h.http_broadcast(fake_variant, actor="user:alice")
+        for at in (100, 130, 200):
+            h.set_clock(EPOCH + timedelta(seconds=at))
+            h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE status='OCCURRED'") == 1
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_plot_instances") == 1
+        assert _count(room, "SELECT COUNT(*) AS n FROM events WHERE event_type='world.action.executed'") == 1
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM world_fact_records WHERE fact_key='world:war:1:began'",
+        ) == 1
+
+        # 4) Destroyed authorization is void: consume must fail and add nothing.
+        destroyed = env.request(
+            "POST",
+            f"/news/inventory/{delta['instance_id']}/destroy",
+            room=room,
+            actor="user:alice",
+            expect=200,
+            json={"reason": "timed void", "request_key": f"timed-void-{uuid4().hex[:8]}"},
+        ).json()
+        assert destroyed["status"] == "DESTROYED"
+        denied = _consume(env, room, delta["instance_id"], key=f"timed-void-consume-{uuid4().hex[:8]}", expect=409)
+        assert denied.status_code == 409
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE status='OCCURRED'") == 1
+        assert _count(room, "SELECT COUNT(*) AS n FROM events WHERE event_type='world.action.executed'") == 1
+    finally:
+        env.teardown()

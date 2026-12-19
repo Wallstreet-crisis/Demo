@@ -84,6 +84,7 @@ INDEXES: tuple[str, ...] = (
     "idx_news_receipt_source_group",
     "idx_news_receipt_first_time",
     "idx_news_receipt_user_read",
+    "idx_news_receipt_user_unread_order",
 )
 
 _TABLE_STATEMENTS: tuple[str, ...] = (
@@ -221,6 +222,12 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "ON news_receipt_ledger(first_delivered_at)",
     "CREATE INDEX IF NOT EXISTS idx_news_receipt_user_read "
     "ON news_receipt_ledger(user_id, first_read_at)",
+    # Design 28 / M6: the bounded reading-cycle query filters by unread and
+    # orders by (first_delivered_at, variant_id).  Covering the order columns in
+    # the index removes the TEMP B-TREE sort and lets SQLite stop after LIMIT
+    # rows even with 10k unread receipts for one account.
+    "CREATE INDEX IF NOT EXISTS idx_news_receipt_user_unread_order "
+    "ON news_receipt_ledger(user_id, first_read_at, first_delivered_at, variant_id)",
 )
 
 _RECEIPT_ATTENTION_COLUMNS: tuple[tuple[str, str], ...] = (

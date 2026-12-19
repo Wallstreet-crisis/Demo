@@ -58,7 +58,9 @@
 | 多进程 SQLite/kill -9/半提交 | 未实测；仅暂停/重启/幂等 | 隔离进程强杀后重启，检查重复订单/重复收费/覆盖 |
 | 旧 operator/模块级全局多房状态 | timed 已测隔离；legacy 未全清 | 两房并发走 legacy `/news/propagate`/broadcast，核对 runner/任务/收件归属 |
 | 联盟/阶级完整实跑 | 预算公式行 + 单样本；未穷举 50k/200k/1M × 5 档 × 13 人 | 用实验脚本扩展到多身份/多轮；核对 65 预算只拦 13 条（16.7%）是否仍成立 |
-| 世界战未逐条 timed 映射 | 旧 formal legacy 覆盖较多；本轮 timed 核心链 | 将“提前卖未成交/误反应/假新闻/失效引导不复活/旧闻再推”逐条迁入 timed 测试 |
+| 世界战未逐条 timed 映射 | 本轮 timed 已覆盖核心链 + 假战争新闻/旧闻再推不新事实/销毁凭证 409；提前卖未成交/误反应/失效引导不复活/延迟到达/后续条件仍主要靠旧 formal | 继续把剩余分支逐条迁入 timed |
+| Hosted Agent prompt 无 token/字符预算 | 实测 10 公开+10 私人+5 新闻（600 字）≈26,606 字符/6,677 tokens；无未收到内容泄露；`user_hosting_agent.py` 是用户 WIP，未改 | 见 14；评估在 prompt 前加预算/正文截断；不要在未确认时覆盖 WIP |
+| 10k 收件规模性能 | 候选查询加索引后 p50 49.6ms（原 123.4ms），无 TEMP B-TREE；reader context 402ms；tick 40 个到期任务 p50 2.6s；DB 10k 行约 10.98MB；见 08 §2.1/`experiments/stability_bench.json` | 复核 `EXPLAIN QUERY PLAN` 与 `test_news_scale_round26.py`；继续压 100k/长时间/多进程 |
 | `news_time_scenario_support` 2800 行拆分 | 未做 | 按模型/驱动/报告拆模块，保留入口兼容 |
 | `commonbot_materials` 1234 行、`commonbot_emergency` 1205 行 | 略超 1200 行建议线（本轮新增策略/标记） | 评估把 `attention_style` 选择/判断标记抽到小模块；不新增第二套引擎 |
 | 长期运行 p50/p95/max、内存、DB 体积 | 未测；仅稳定性测试 | 独立压测工具跑小时级/万级历史，输出曲线 |
