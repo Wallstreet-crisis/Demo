@@ -8,6 +8,14 @@
 - 01 渠道矩阵；02 私人分享与接收权限；03 注意力/阅读周期；04 冲突行为；05 查验延迟与四条时间线；06 渠道/预算/冲突实验；07 timed 世界大战；08 长期运行；09 恢复/多房；10 权限/证据；11 全量与指纹；12 隐私/证据边界；13 Codex 复核指南。
 - 14 Hosted Agent 公开/私人上下文成本审计（只读；实测 ~6.7k tokens/prompt，无未收到内容泄露；WIP 未改）。
 - 实验原始数据：`experiments/results.json`、`channel_matrix.csv`、`budget_defense_matrix.csv`；重跑脚本 `backend/tools/news_channel_experiments.py`。
+- 规模/上下文审计：`experiments/stability_bench.json`/`.md`（脚本 `backend/tools/news_stability_bench.py`）、`14-Agent上下文成本审计.md`。
+
+## Round 2 追加
+
+- `test_news_agent_context_cost.py`：Hosted Agent prompt 10 公开+10 私人+5 新闻（600 字）≈26,606 字符/6,677 tokens；无未收到内容泄露；`user_hosting_agent.py` WIP 未改。
+- `test_news_scale_round26.py` + 10k 基准：新增未读排序索引，候选查询 p50 123.4→49.6ms，无 TEMP B-TREE；tick 积压/reader context/DB 体积见 08 §2.1。
+- 压制预算 10 实跑：挡 2 放 4（攻击者成本 22.5、防守方消耗 10）；预算 65 挡 6；见 06。
+- timed 世界战补假新闻/旧闻再推/销毁凭证 409：`test_world_war_timed_chain.py` 2 项。
 
 ## 代码提交
 
@@ -28,7 +36,7 @@
 6. 预算公式：固定 65 在 13 人联盟 78 条下只拦 13 条（16.7%）；1%/5% 预算可全拦；不是“联盟总能压过防守方”。
 7. 未完成/残余见 08/13：长期压测、kill -9、多进程、旧 support 拆分、默认 cohort 策略分配、部分世界战分支 timed 映射。
 8. 独立审计代理本轮 QUOTA 不可用；Lead 对抗性审计 3 passed（免费公开重复 key 0 收件/周期/订单、10 来源共享 1 周期最多读 3 组、私人转发不被压制而付费被拦仍付 25% 费）；外部独立审计仍需按 13 执行。
-9. **最终全量（`8d98fa1`）1303 passed / 1 skipped / 3 xfailed / 0 failed，1647.11s**；与基线 1274/6 failed 相比，6 个 thirteen-lies 迁移转绿 + 新增 23 项测试，无失败/跳过/xfail 掩盖。真实库指纹未变；未 push。
+9. **round 2 最终全量（`9a817f8`）1306 passed / 1 skipped / 3 xfailed / 0 failed，1653.58s（27:33）**；首轮 1303 + agent 上下文/3k 规模/世界战分支 3 项；与基线 1274/6 failed 相比合计 +32 passed，无失败/跳过/xfail 掩盖。真实库指纹未变；未 push。
 
 ## 红线
 
