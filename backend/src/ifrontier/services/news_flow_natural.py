@@ -21,6 +21,10 @@ from ifrontier.infra.sqlite import news_flow as flow_db
 from ifrontier.infra.sqlite.db import get_connection, room_id_var, transaction
 from ifrontier.services import news_time
 from ifrontier.services.news_access import is_trusted_system_actor
+from ifrontier.services.news_channel_policy import (
+    classify_delivery,
+    natural_seed_allowed,
+)
 from ifrontier.services.news_evidence_primitives import identity_variants, normalize_identity
 
 from ifrontier.services.news_flow_queue import _enqueue_forward_task, reconcile_pending
@@ -400,9 +404,19 @@ def _process_delivery_row(
     opportunity = None
     opportunity_created = False
     is_first = str(ledger.get("first_delivery_id") or "") == delivery_id
-    if variant is not None and is_first:
-        first = _first_delivery_row_for(user, variant_id) or dict(delivery_row)
-        opportunity, opportunity_created = _ensure_natural_opportunity(variant, first, now=now)
+    decision = classify_delivery(
+        delivery_reason=delivery_row.get("delivery_reason"),
+        from_actor=delivery_row.get("from_actor_id"),
+        to_player=user,
+        variant_id=variant_id,
+    )
+    if variant is not None and natural_seed_allowed(decision):
+        # Eligible exposure (paid/subscribed/natural/system/business) may open
+        # a natural opportunity even when an earlier unread stranger receipt
+        # existed; the effective exposure row is this delivery.
+        opportunity, opportunity_created = _ensure_natural_opportunity(
+            variant, dict(delivery_row), now=now
+        )
     elif variant is not None:
         # Duplicate arrival: no new opportunity; keep the ledger link/status in sync.
         existing = flow_db.get_opportunity_for(user, variant_id)
@@ -425,6 +439,68 @@ def _process_delivery_row(
         "opportunity_created": opportunity_created,
         "source": source,
     }
+
+
+def ensure_natural_after_read(
+    user_id: str, variant_ids: Iterable[str], *, now: Any = None
+) -> Dict[str, Any]:
+    """Open a natural opportunity after a stranger private submission is read.
+
+    Design 28: an unsolicited private delivery is not a natural seed by itself;
+    once the recipient actually reads it in a bounded cycle, the read exposure
+    may seed natural propagation (still bound to the source root's 180s window
+    and all existing privacy/depth/edge rules).  Idempotent; bounded by input.
+    """
+    now_dt = _now(now)
+    user = normalize_identity(user_id)
+    created: List[str] = []
+    skipped: List[str] = []
+    if not user:
+        return {"created": [], "skipped": []}
+    flow_db.ensure_schema()
+    for raw_variant in list(variant_ids or [])[:20]:
+        variant_id = str(raw_variant or "")
+        if not variant_id:
+            continue
+        variant = news_db.get_variant(variant_id)
+        ledger = flow_db.get_receipt(user, variant_id)
+        if variant is None or ledger is None:
+            skipped.append(variant_id)
+            continue
+        if flow_db.get_opportunity_for(user, variant_id) is not None:
+            skipped.append(variant_id)
+            continue
+        if not str(ledger.get("first_read_at") or ""):
+            skipped.append(variant_id)
+            continue
+        first_delivery_id = str(ledger.get("first_delivery_id") or "")
+        row = _delivery_row(first_delivery_id) if first_delivery_id else None
+        if row is None:
+            row = {
+                "delivery_id": first_delivery_id,
+                "variant_id": variant_id,
+                "to_player_id": user,
+                "from_actor_id": ledger.get("first_from_actor") or "",
+                "delivery_reason": "MANUAL_FORWARD",
+                "delivered_at": _iso(now_dt),
+            }
+        else:
+            row = dict(row)
+            row["delivered_at"] = _iso(now_dt)
+        try:
+            opportunity, was_created = _ensure_natural_opportunity(
+                variant, row, now=now_dt
+            )
+            if was_created:
+                created.append(variant_id)
+            else:
+                skipped.append(variant_id)
+        except Exception:  # noqa: BLE001 - read must not fail because of seed hook
+            _LOG.exception(
+                "news_flow_natural: natural seed after read failed for %s", variant_id
+            )
+            skipped.append(variant_id)
+    return {"created": created, "skipped": skipped}
 
 
 def _schema_ready_readonly() -> bool:
@@ -585,4 +661,5 @@ __all__ = [
     "on_delivery_recorded",
     "on_broadcast_recorded",
     "on_tick",
+    "ensure_natural_after_read",
 ]

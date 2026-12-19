@@ -451,8 +451,16 @@ def _deliver_edge(edge: Mapping[str, Any], *, now: datetime) -> Dict[str, Any]:
     # reaction scheduler (market-bots owns delay/dedupe).  Duplicate mentions of
     # the same version do not re-trigger bot reactions.
     reaction_scheduled = False
-    if delivery_event is not None and bool(receipt_result.get("is_first")):
-        reaction_scheduled = schedule_reaction_for_delivery(delivery_event, now=now, is_first_receipt=True)
+    if delivery_event is not None:
+        # Policy decides: active/paid/subscribed/system/natural exposures get a
+        # judgment task; a stranger's private submission becomes a bounded
+        # reading-cycle candidate instead (design 28 / M1).  A later paid
+        # exposure of the same version is evaluated even when not first receipt.
+        reaction_scheduled = schedule_reaction_for_delivery(
+            delivery_event,
+            now=now,
+            is_first_receipt=bool(receipt_result.get("is_first")),
+        )
     return {
         "status": "DONE",
         "events": events,

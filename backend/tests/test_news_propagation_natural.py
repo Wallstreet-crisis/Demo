@@ -11,6 +11,8 @@ from news_propagation_support import (  # noqa: F401 - fixture re-exported for p
     news_propagation,
     propagation_env,
 )
+from ifrontier.infra.sqlite import news_flow as flow_db
+from ifrontier.services import news_flow_natural
 
 
 def _pin_natural(
@@ -37,6 +39,13 @@ def _pin_natural(
 
 def _at(env: PropagationEnv, seconds: float) -> str:
     return env.t(seconds).isoformat()
+
+
+def _read_and_seed(env: PropagationEnv, user: str, variant: str, at: float) -> None:
+    """Design 28: a stranger private delivery only becomes a natural seed after
+    the recipient's bounded reading cycle actually reads it."""
+    flow_db.mark_read(user, variant, _at(env, at))
+    news_flow_natural.ensure_natural_after_read(user, [variant], now=env.t(at))
 
 
 def test_natural_two_hop_relay_uses_real_receipts_and_stops(propagation_env: PropagationEnv, monkeypatch):
@@ -377,6 +386,11 @@ def test_natural_window_bound_to_root_never_extends(propagation_env: Propagation
     assert late_edge["delivered_at"] == _at(env, 180)
     assert late_edge["status"] == "DELIVERED"
     assert len(env.deliveries(variant_id=root, to_player_id="bot:c")) == 1
+    # Design 28: a stranger manual submission no longer seeds natural propagation
+    # on receipt alone; only after the recipient actually reads it (simulated
+    # here at the completed read time) may a (now-expired) opportunity exist.
+    assert env.opportunities(variant_id=root, to_user="bot:c") == []
+    _read_and_seed(env, "bot:c", root, 182)
     opp_c = env.opportunities(variant_id=root, to_user="bot:c")[0]
     assert opp_c["status"] == "EXPIRED"
     assert opp_c["reason"] == "OUTSIDE_NATURAL_WINDOW"
@@ -384,7 +398,7 @@ def test_natural_window_bound_to_root_never_extends(propagation_env: Propagation
     # Only the manual edge to bot:c was added; no 2nd natural hop and no pending work.
     nat_edges = env.edges(variant_id=root, channel="NATURAL")
     assert len(nat_edges) == 1 and nat_edges[0]["to_user"] == "bot:b"
-    assert env.tasks(status="PENDING") == []
+    assert [t for t in env.tasks(status="PENDING") if t["kind"] != "NEWS_ATTENTION_CYCLE"] == []
 
 
 def test_natural_depth_limit_stops_relay(propagation_env: PropagationEnv, monkeypatch):
@@ -438,7 +452,11 @@ def test_private_material_does_not_auto_spread_but_manual_keeps_private(propagat
     assert manual_edge["status"] == "DELIVERED" and manual_edge["visibility_level"] == "PRIVATE"
     manual_delivery = env.deliveries(variant_id=root, to_player_id="bot:c")[0]
     assert manual_delivery["visibility_level"] == "PRIVATE" and manual_delivery["delivery_reason"] == "MANUAL_FORWARD"
-    # The new recipient's first receipt is still restricted: no natural follow-up.
+    # The new recipient's first receipt is a stranger private submission and
+    # does not seed natural propagation by itself; after the recipient reads it,
+    # the material restriction still blocks natural follow-up.
+    assert env.opportunities(variant_id=root, to_user="bot:c") == []
+    _read_and_seed(env, "bot:c", root, 39)
     opp_c = env.opportunities(variant_id=root, to_user="bot:c")[0]
     assert opp_c["status"] == "SKIPPED" and opp_c["reason"].startswith("RESTRICTED_MATERIAL")
     assert len(env.edges(variant_id=root, channel="NATURAL")) == 0
@@ -511,6 +529,8 @@ def test_protected_market_original_does_not_auto_spread_and_holding_unchanged(pr
     env.run_until(39)
     manual_delivery = env.deliveries(variant_id=root, to_player_id="bot:c")[0]
     assert manual_delivery["visibility_level"] == "PRIVATE"
+    assert env.opportunities(variant_id=root, to_user="bot:c") == []
+    _read_and_seed(env, "bot:c", root, 39)
     opp_c = env.opportunities(variant_id=root, to_user="bot:c")[0]
     assert opp_c["status"] == "SKIPPED" and "PROTECTED_MARKET_ORIGINAL" in opp_c["reason"]
     holdings_after = env.query("SELECT * FROM news_inventory_instances WHERE variant_id = ?", (root,))

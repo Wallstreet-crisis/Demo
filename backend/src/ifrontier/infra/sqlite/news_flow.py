@@ -83,6 +83,7 @@ INDEXES: tuple[str, ...] = (
     "idx_news_receipt_user_variant",
     "idx_news_receipt_source_group",
     "idx_news_receipt_first_time",
+    "idx_news_receipt_user_read",
 )
 
 _TABLE_STATEMENTS: tuple[str, ...] = (
@@ -162,6 +163,10 @@ _TABLE_STATEMENTS: tuple[str, ...] = (
         first_edge_id TEXT,
         natural_opportunity_id TEXT,
         natural_opportunity_status TEXT,
+        first_exposure_kind TEXT,
+        first_exposure_at TEXT,
+        first_read_at TEXT,
+        first_judged_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (user_id, variant_id)
@@ -214,6 +219,15 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "ON news_receipt_ledger(source_group, first_delivered_at)",
     "CREATE INDEX IF NOT EXISTS idx_news_receipt_first_time "
     "ON news_receipt_ledger(first_delivered_at)",
+    "CREATE INDEX IF NOT EXISTS idx_news_receipt_user_read "
+    "ON news_receipt_ledger(user_id, first_read_at)",
+)
+
+_RECEIPT_ATTENTION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("first_exposure_kind", "TEXT"),
+    ("first_exposure_at", "TEXT"),
+    ("first_read_at", "TEXT"),
+    ("first_judged_at", "TEXT"),
 )
 
 _READY = ReadyCache()
@@ -240,6 +254,8 @@ def init_news_flow_schema(conn: Optional[sqlite3.Connection] = None) -> None:
     """Create the additive tables/indexes atomically (room bootstrap/migration)."""
     conn = conn if conn is not None else get_connection()
     execute_ddl_atomic(conn, _TABLE_STATEMENTS)
+    _ensure_receipt_attention_columns(conn)
+    execute_ddl_atomic(conn, _INDEX_STATEMENTS)
     if not in_transaction(conn):
         _READY.add(conn)
 
@@ -265,11 +281,40 @@ def ensure_schema(conn: Optional[sqlite3.Connection] = None) -> None:
             )
         execute_ddl_atomic(conn, _TABLE_STATEMENTS)
     missing_tables, missing_indexes = missing_objects(conn, TABLES, INDEXES)
+    _ensure_receipt_attention_columns(conn)
     if missing_indexes:
         execute_ddl_atomic(conn, _INDEX_STATEMENTS)
         missing_tables, missing_indexes = missing_objects(conn, TABLES, INDEXES)
+    else:
+        # New index on the migrated receipt table (a room upgraded from the
+        # previous round may have all old indexes already).
+        execute_ddl_atomic(conn, _INDEX_STATEMENTS)
     if not missing_tables and not missing_indexes and not in_transaction(conn):
         _READY.add(conn)
+
+
+def _ensure_receipt_attention_columns(conn: sqlite3.Connection) -> None:
+    """Additive migration for reading/exposure/judgment markers on old rooms."""
+    try:
+        rows = conn.execute("PRAGMA table_info(news_receipt_ledger)").fetchall()
+    except sqlite3.OperationalError:
+        return
+    existing = {str(row[1]) for row in rows}
+    if not existing:
+        return
+    for column, type_def in _RECEIPT_ATTENTION_COLUMNS:
+        if column in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE news_receipt_ledger ADD COLUMN {column} {type_def}")
+        except sqlite3.OperationalError:
+            # A concurrent/read-only caller may race the migration; read paths
+            # tolerate a still-old table (optional columns read as None).
+            continue
+    try:
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -710,7 +755,10 @@ def upsert_receipt(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def update_receipt(user_id: str, variant_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
-    allowed = set(_RECEIPT_COLUMNS) - {"user_id", "variant_id", "created_at"}
+    allowed = (
+        set(_RECEIPT_COLUMNS)
+        | {column for column, _type in _RECEIPT_ATTENTION_COLUMNS}
+    ) - {"user_id", "variant_id", "created_at"}
     updates = {key: value for key, value in fields.items() if key in allowed}
     if not updates:
         return get_receipt(user_id, variant_id)
@@ -723,6 +771,79 @@ def update_receipt(user_id: str, variant_id: str, **fields: Any) -> Optional[Dic
             (*updates.values(), str(user_id), str(variant_id)),
         )
     return get_receipt(user_id, variant_id)
+
+
+_WEAK_EXPOSURE_KINDS = frozenset({"", "STRANGER_PRIVATE", "UNKNOWN"})
+
+
+def mark_exposure(
+    user_id: str,
+    variant_id: str,
+    *,
+    kind: str,
+    at: str,
+    overwrite_weak: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Record first/effective exposure kind on the existing receipt ledger row.
+
+    A weak receipt (stranger private submission/unknown) is upgraded when a
+    later paid/subscribed/natural/system exposure actually happens, so a paid
+    promotion is not swallowed by an earlier unread inbox row.
+    """
+    receipt = get_receipt(user_id, variant_id)
+    if receipt is None:
+        return None
+    current = str(receipt.get("first_exposure_kind") or "")
+    new_kind = str(kind or "").strip()
+    should_write = bool(new_kind) and (
+        not current
+        or (
+            overwrite_weak
+            and current in _WEAK_EXPOSURE_KINDS
+            and new_kind not in _WEAK_EXPOSURE_KINDS
+        )
+    )
+    if not should_write:
+        return receipt
+    return update_receipt(
+        user_id,
+        variant_id,
+        first_exposure_kind=new_kind,
+        first_exposure_at=str(at),
+    )
+
+
+def mark_read(user_id: str, variant_id: str, at: str) -> bool:
+    """Mark first read (attention cycle or direct judgment) once; idempotent."""
+    receipt = get_receipt(user_id, variant_id)
+    if receipt is None:
+        return False
+    if str(receipt.get("first_read_at") or ""):
+        return False
+    update_receipt(user_id, variant_id, first_read_at=str(at))
+    return True
+
+
+def mark_judged(user_id: str, variant_id: str, at: str) -> bool:
+    """Mark first judgment once; idempotent.  Paid repeats after this do not
+    schedule another urgent reaction for the same exact version."""
+    receipt = get_receipt(user_id, variant_id)
+    if receipt is None:
+        return False
+    if str(receipt.get("first_judged_at") or ""):
+        return False
+    update_receipt(user_id, variant_id, first_judged_at=str(at))
+    return True
+
+
+def is_judged(user_id: str, variant_id: str) -> bool:
+    receipt = get_receipt(user_id, variant_id)
+    return bool(receipt and str(receipt.get("first_judged_at") or ""))
+
+
+def is_read(user_id: str, variant_id: str) -> bool:
+    receipt = get_receipt(user_id, variant_id)
+    return bool(receipt and str(receipt.get("first_read_at") or ""))
 
 
 def list_receipts(

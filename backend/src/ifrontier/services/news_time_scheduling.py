@@ -622,6 +622,8 @@ def default_handlers(runner: Any) -> dict[str, Handler]:
         "ifrontier.services.news_suppression",
         "ifrontier.services.news_history",
         "ifrontier.services.news_lifecycle",
+        "ifrontier.services.news_attention",
+        "ifrontier.services.news_inspection",
     ):
         try:
             module = importlib.import_module(module_name)

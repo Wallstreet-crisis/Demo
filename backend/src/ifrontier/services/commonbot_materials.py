@@ -1145,6 +1145,21 @@ def process_scheduled_reaction(runner: Any, task: Any, now: Any = None) -> Dict[
             "attention": bool(payload.get("attention", True)),
         },
     )
+    # Design 28: separate first effective exposure / first read / first
+    # judgment.  Once a real judgment is recorded for this account+version
+    # group, later paid repeats of the same exact version must not re-trigger
+    # an urgent reaction.  Marking is best-effort and never changes the order
+    # or ledger result above.
+    try:
+        from ifrontier.infra.sqlite import news_flow as flow_db
+
+        judged_ids = set(covered_now or [])
+        if variant_id:
+            judged_ids.add(str(variant_id))
+        for judged_variant in judged_ids:
+            flow_db.mark_judged(account_id, str(judged_variant), now_dt.isoformat())
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail a completed trade
+        pass
     events: List[Dict[str, Any]] = []
     seen_event_ids: set[str] = set()
     for item in list(emitted or []) + list(outbox.get("fill_events") or []):

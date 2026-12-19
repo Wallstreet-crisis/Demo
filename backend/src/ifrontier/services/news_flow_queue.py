@@ -137,28 +137,103 @@ def _resolve_reaction_runner() -> Any:
 
 
 def schedule_reaction_for_delivery(
-    delivery_event: Any, *, now: Any = None, is_first_receipt: bool = True
+    delivery_event: Any,
+    *,
+    now: Any = None,
+    is_first_receipt: bool = True,
+    delivery_reason: Optional[str] = None,
 ) -> bool:
-    """Enqueue the existing timed bot reaction for a *first* effective receipt.
+    """Route one actual delivery through the unified receiver-attention policy.
 
-    Repeated mentions of the exact same version do not re-trigger reactions
-    (``is_first_receipt`` comes from the receipt ledger / earliest-delivery
-    comparison).  Uses time-core's canonical ``schedule_delivery_reaction`` so
-    market-bots owns the reaction timing/dedupe; no second reaction system.
+    Design 28: a stranger's private submission only enters the receiver's
+    bounded reading cycle; paid/subscribed/system/natural/business exposures
+    schedule the canonical delayed judgment (even if an earlier unread private
+    receipt exists).  A version that has already been judged is never
+    re-triggered by later paid repeats.  ``is_first_receipt`` is retained for
+    callers/compatibility but is no longer sufficient to decide attention.
     """
-    if delivery_event is None or not is_first_receipt:
+    if delivery_event is None:
         return False
     try:
         if hasattr(news_time, "is_timed_mode") and not news_time.is_timed_mode():
             return False
-        runner = _resolve_reaction_runner()
-        if runner is None:
+        payload = getattr(delivery_event, "payload", None)
+        if not isinstance(payload, Mapping):
+            payload = {}
+        to_player = normalize_identity(payload.get("to_player_id"))
+        variant_id = str(payload.get("variant_id") or "")
+        from_actor = normalize_identity(payload.get("from_actor_id"))
+        reason = str(
+            delivery_reason
+            or payload.get("delivery_reason")
+            or ""
+        )
+        if not to_player or not variant_id:
             return False
         now_dt = _now(now)
-        scheduled = news_time.schedule_delivery_reaction(
-            runner, delivery_event=delivery_event, now=now_dt
+        from ifrontier.services.news_channel_policy import classify_delivery
+
+        decision = classify_delivery(
+            delivery_reason=reason,
+            from_actor=from_actor,
+            to_player=to_player,
+            variant_id=variant_id,
         )
-        return scheduled is not None
+        existing_receipt = None
+        try:
+            existing_receipt = flow_db.get_receipt(to_player, variant_id)
+        except Exception:  # noqa: BLE001
+            existing_receipt = None
+        existing_exposure = str(
+            (existing_receipt or {}).get("first_exposure_kind") or ""
+        )
+        existing_was_active = bool(existing_exposure) and existing_exposure not in {
+            "STRANGER_PRIVATE",
+            "UNKNOWN",
+        }
+        # First/effective exposure is tracked independently from first receipt
+        # and first judgment.  Weak stranger/unknown exposure is upgraded by a
+        # later paid/subscribed/system/natural delivery.
+        try:
+            flow_db.mark_exposure(
+                to_player,
+                variant_id,
+                kind=decision.exposure_kind,
+                at=_iso(now_dt),
+            )
+        except Exception:  # noqa: BLE001
+            _LOG.debug("news_flow_queue: exposure marker update failed", exc_info=True)
+        # Already judged exact version: paid repeats still pay/deliver, but must
+        # not create another urgent judgment.
+        try:
+            if flow_db.is_judged(to_player, variant_id):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        if decision.auto_reaction:
+            runner = _resolve_reaction_runner()
+            if runner is None:
+                return False
+            scheduled = news_time.schedule_delivery_reaction(
+                runner, delivery_event=delivery_event, now=now_dt
+            )
+            return scheduled is not None
+        if decision.reading_candidate:
+            # A version already exposed through an active channel (paid,
+            # natural, subscribed, system, business) must not later be pulled
+            # into a stranger reading cycle just because a duplicate manual
+            # copy arrived; repeated mentions never buy a new attention draw.
+            if existing_was_active:
+                return False
+            try:
+                from ifrontier.services import news_attention
+
+                news_attention.note_candidate(
+                    to_player, now=now_dt, reason=decision.reason
+                )
+            except Exception:  # noqa: BLE001
+                _LOG.debug("news_flow_queue: attention candidate hook failed", exc_info=True)
+        return False
     except Exception:  # noqa: BLE001 - reaction scheduling is best-effort after delivery
         _LOG.exception("news_propagation: reaction scheduling failed after delivery")
         return False

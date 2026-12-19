@@ -475,12 +475,20 @@ def broadcast(
     variant_id: str,
     channel: str = "GLOBAL_MANDATORY",
     limit_users: int = 5000,
+    operator: bool = True,
 ) -> Dict[str, Any]:
+    # Design 26 fix / commit 3ad9da1: an ordinary player's POST /news/broadcast
+    # only writes a public listing (delivered=0, no inbox push/bot reaction).
+    # This scenario tests the forced-broadcast exit-liquidity path, so it uses
+    # a real operator credential (X-Admin-Token) while still acting as the
+    # authorized author/operator actor.  The public-listing/no-push semantics
+    # are covered by tests/test_news_public_listing.py.
     return post(
         env,
         room,
         actor,
         "/news/broadcast",
+        admin=operator,
         json={
             "variant_id": variant_id,
             "actor_id": actor,
@@ -1049,6 +1057,21 @@ def run_pump(
         broadcaster=engine._make_broadcaster(),
     )
     env.monkeypatch.setattr(api_module, "_commonbot_emergency_runner", fresh_runner)
+    # Commit 3ad9da1: operator/room broadcast reactions now resolve the room's
+    # own runner through ``_get_room_commonbot_emergency_runner()`` instead of
+    # the module-level global.  Point the room engine at the same fresh runner
+    # so the forced-broadcast exit-liquidity path still uses the production
+    # cohort runner (not RoomTestEnv's silenced default).
+    try:
+        engine.commonbot_emergency_runner = fresh_runner
+    except Exception:
+        pass
+    try:
+        news_engine = getattr(engine, "news_tick_engine", None)
+        if news_engine is not None:
+            news_engine._commonbot_emergency_runner = fresh_runner
+    except Exception:
+        pass
 
     result: Dict[str, Any] = {
         "arm": arm,

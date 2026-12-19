@@ -64,12 +64,11 @@ def _ensure_ready() -> None:
 def _schedule_delivery_reaction(event: Any, now_dt: datetime) -> None:
     """Schedule the timed bot-delivery reaction for a new paid delivery.
 
-    ``deliver_targeted_recipient`` already notifies viral-flow's delivery hooks
-    (natural-forward opportunities).  Bot reactions are queued here through
-    time-core's standard ``schedule_delivery_reaction`` so a paid delivery can
-    join the same timed decision/reaction path as any other delivery.  No
-    runner (service tests / headless) or non-timed mode is a no-op; reaction
-    tasks are durable and idempotent in ``news_time_tasks``.
+    Routed through the unified channel policy: paid exposure is active even if
+    an earlier unread private receipt exists, and an already judged exact
+    version is not re-triggered by a paid repeat.  No runner (service tests /
+    headless) or non-timed mode is a no-op; tasks remain durable/idempotent in
+    ``news_time_tasks``.
     """
     if event is None:
         return
@@ -80,28 +79,16 @@ def _schedule_delivery_reaction(event: Any, now_dt: datetime) -> None:
     timed = getattr(news_time_service, "is_timed_mode", None)
     if callable(timed) and not timed():
         return
-    runner = None
     try:
-        # Same lazy room-engine resolver as the M2/viral-flow hooks; tests may
-        # supply a runner through that module's single override seam.
-        from ifrontier.services import news_propagation
+        from ifrontier.services.news_flow_queue import schedule_reaction_for_delivery
 
-        resolver = getattr(news_propagation, "_resolve_reaction_runner", None)
-        if callable(resolver):
-            runner = resolver()
-    except Exception:
-        runner = None
-    if runner is None:
-        try:
-            from ifrontier.app.room_engine import room_manager
-
-            engine = room_manager.get_room_engine(room_id_var.get())
-            runner = getattr(engine, "commonbot_emergency_runner", None) if engine is not None else None
-        except Exception:
-            runner = None
-    if runner is None:
-        return
-    news_time_service.schedule_delivery_reaction(runner, delivery_event=event, now=now_dt)
+        schedule_reaction_for_delivery(
+            event,
+            now=now_dt,
+            delivery_reason="PAID_PROMOTION",
+        )
+    except Exception:  # noqa: BLE001 - settlement is already committed
+        pass
 
 
 def send_due_batches(now: Any = None, *, limit: Optional[int] = None) -> Dict[str, Any]:
