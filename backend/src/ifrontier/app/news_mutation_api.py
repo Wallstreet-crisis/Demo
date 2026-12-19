@@ -370,6 +370,15 @@ async def news_patch_commit(req: InspectionCommitRequest, request: Request = Non
     service = NewsMutationService(_get_news_service())
 
     def _run() -> Dict[str, Any]:
+        # The delayed, no-early-reveal contract is part of a real room's timed
+        # path.  Lightweight mutation-only test apps (no RoomEngine/room clock)
+        # keep the historical synchronous service contract so legacy billing
+        # suites remain meaningful; production rooms always have an engine.
+        from ifrontier.infra.sqlite.db import room_id_var
+        from ifrontier.app.room_engine import room_manager
+
+        room_id = str(room_id_var.get() or "")
+        defer = room_manager.get_room_engine(room_id) is not None
         outcome = service.commit_inspection(
             variant_id=req.variant_id,
             player_id=actor,
@@ -378,6 +387,7 @@ async def news_patch_commit(req: InspectionCommitRequest, request: Request = Non
             window_length=req.window_length,
             quote_id=req.quote_id,
             max_spend_cash=req.max_spend_cash,
+            defer=defer,
         )
         return outcome.public()
 
@@ -388,3 +398,65 @@ async def news_patch_commit(req: InspectionCommitRequest, request: Request = Non
         payload=payload,
         fn=_run,
     )
+
+
+@router.get("/news/patches/inspections/{inspection_id}")
+async def news_patch_inspection_result(
+    inspection_id: str,
+    request: Request = None,
+    player_id: Optional[str] = None,
+) -> Any:
+    """Idempotent result query for a delayed inspection.
+
+    Before the completion task runs, only a pending envelope (status/ready_at/
+    cost, no text/differences/digest) is returned with HTTP 202.  Once ready,
+    the same immutable result is returned without charging again.
+    """
+    from ifrontier.infra.sqlite import news_mutation as mut_db
+    from ifrontier.services.news_mutation_core import _player_key
+
+    actor = _resolve_actor(request, player_id)
+    row = mut_db.get_inspection_by_id(str(inspection_id))
+    if row is None or str(row.get("account_id") or "") != _player_key(actor):
+        raise HTTPException(status_code=404, detail="inspection not found")
+    status = str(row.get("status") or "READY").upper()
+    if status == "PENDING":
+        return JSONResponse(
+            status_code=202,
+            content={
+                "inspection_id": str(row.get("inspection_id") or ""),
+                "variant_id": str(row.get("variant_id") or ""),
+                "layer": int(row.get("layer") or 0),
+                "window": {
+                    "start": int(row.get("window_start") or 0),
+                    "length": int(row.get("window_length") or 0),
+                },
+                "status": "PENDING",
+                "ready_at": row.get("ready_at"),
+                "units_charged": int(row.get("units_charged") or 0),
+                "cost_cents": int(row.get("cost_cents") or 0),
+            },
+        )
+    if status == "FAILED":
+        raise HTTPException(status_code=409, detail="inspection unavailable")
+    result = row.get("result") if isinstance(row.get("result"), dict) else {}
+    payload = dict(result or {})
+    payload.update(
+        {
+            "inspection_id": str(row.get("inspection_id") or ""),
+            "variant_id": str(row.get("variant_id") or ""),
+            "layer": int(row.get("layer") or 0),
+            "window": payload.get("window")
+            or {
+                "start": int(row.get("window_start") or 0),
+                "length": int(row.get("window_length") or 0),
+            },
+            "status": "READY",
+            "ready_at": row.get("ready_at"),
+            "replayed": True,
+            "units_charged": int(row.get("units_charged") or 0),
+            "cost_cents": int(row.get("cost_cents") or 0),
+            "quote_id": row.get("quote_id"),
+        }
+    )
+    return payload

@@ -1,0 +1,143 @@
+"""Design 28 M5 probe: world-war chain through real room/time-core ticks.
+
+Uses the existing formal-room package/store helpers (real Studio template,
+real black-market purchase, real inventory consume, real world hook and
+production tick engine), but drives the room clock explicitly (timed mode,
+empty room) instead of waiting on wall-clock background timers.
+"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+
+from news_time_legacy import assert_timing_mode
+from news_time_support import NewsTimeHarness, TimedRoomEnv
+from test_world_war_formal_room_closure import (
+    _consume,
+    _count,
+    _get_catalog_and_buy,
+    _one,
+    _setup_formal_room,
+)
+from world_template_support import EPOCH
+
+from ifrontier.services import news_time
+
+
+def test_timed_world_war_fact_to_bot_orders(tmp_path, monkeypatch):
+    env = TimedRoomEnv(tmp_path, monkeypatch)
+    try:
+        # Importing the legacy formal-room helpers above calls
+        # ensure_default_legacy_timing() at module import; constructing the
+        # TimedRoomEnv re-pins the real timed mode for this isolated test.
+        assert_timing_mode("timed")
+        setup = _setup_formal_room(env)
+        room = setup["room"]
+        h = NewsTimeHarness(env, room)
+        h.set_clock(EPOCH + timedelta(seconds=50))
+        bought = _get_catalog_and_buy(env, room)
+        alpha = bought["world-war authorization alpha"]
+        beta = bought["world-war authorization beta"]
+        gamma = bought["world-war authorization gamma"]
+        delta = bought["world-war authorization delta"]
+
+        # Consume the first authorization at real clock t=50: fact, plot,
+        # publication and authored scenario card are committed; reactions and
+        # delivery plans are durable delayed tasks in timed mode.
+        consumed = _consume(env, room, alpha["instance_id"], key=f"timed-war1-{uuid4().hex[:8]}").json()
+        effect = consumed["world_effect"]
+        assert effect["status"] == "EXECUTED" and effect["simulated"] is False
+        assert effect["occurred_fact_key"] == "world:war:1:began"
+        assert effect["plot_instance_id"] == "world-war#1"
+        assert effect["publication"]["status"] == "PUBLISHED"
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM world_fact_records WHERE fact_key='world:war:1:began' AND status='OCCURRED'",
+        ) == 1
+        assert _one(room, "SELECT sequence FROM world_plot_instances WHERE instance_id='world-war#1'") == {"sequence": 1}
+        # A no-bot-reaction-yet guarantee: the direct report does not itself own
+        # the economic reaction (authored card + guidance do); nothing has
+        # traded before the card's due tick.
+        assert _count(room, "SELECT COUNT(*) AS n FROM orders WHERE account_id LIKE 'bot:%'") == 0
+
+        # Drive the real clock through war-card delivery (+60) and delayed
+        # bot/MM judgment (+90); time-core processes all due work.
+        for at in (60, 90):
+            h.set_clock(EPOCH + timedelta(seconds=at))
+            h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+
+        war1_variant = _one(
+            room,
+            "SELECT variant_id FROM news WHERE card_id = ? AND variant_id IS NOT NULL LIMIT 1",
+            (setup["war1_card_id"],),
+        )
+        assert war1_variant is not None
+        vid = war1_variant["variant_id"]
+        deliveries = _count(
+            room,
+            "SELECT COUNT(*) AS n FROM news_deliveries WHERE variant_id = ?",
+            (vid,),
+        )
+        assert deliveries >= 6, f"war card delivered to {deliveries} recipients"
+        traces = _count(
+            room,
+            "SELECT COUNT(*) AS n FROM market_reaction_traces WHERE variant_id = ? AND role='trader'",
+            (vid,),
+        )
+        assert traces >= 1, "delayed bot judgment ran on the authored war card"
+        orders = _count(room, "SELECT COUNT(*) AS n FROM orders WHERE account_id LIKE 'bot:%'")
+        assert orders >= 1, "bot judgment produced a real order (not a fake receipt)"
+        # War history exists and a second war is a distinct occurrence; a
+        # destroyed/voided authorization creates no fact.
+        destroyed = env.request(
+            "POST",
+            f"/news/inventory/{delta['instance_id']}/destroy",
+            room=room,
+            actor="user:alice",
+            expect=200,
+            json={"reason": "timed anti-war", "request_key": f"timed-destroy-{uuid4().hex[:8]}"},
+        ).json()
+        assert destroyed["status"] == "DESTROYED"
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE fact_key='world:war:1:began'") == 1
+        # Consuming the second purchased authorization at t=150 (after the
+        # first war's reactions, before the second card's deadline) creates an
+        # independent second occurrence (not blocked by a global lock).
+        h.set_clock(EPOCH + timedelta(seconds=150))
+        consumed2 = _consume(env, room, beta["instance_id"], key=f"timed-war2-{uuid4().hex[:8]}").json()
+        effect2 = consumed2["world_effect"]
+        assert effect2["occurred_fact_key"] != effect["occurred_fact_key"]
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM world_fact_records WHERE fact_key = ? AND status='OCCURRED'",
+            (effect2["occurred_fact_key"],),
+        ) == 1
+        for at in (160, 200, 210, 240, 270, 300):
+            h.set_clock(EPOCH + timedelta(seconds=at))
+            h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+        war2_variant = _one(
+            room,
+            "SELECT variant_id FROM news WHERE card_id = ? AND variant_id IS NOT NULL LIMIT 1",
+            (setup["war2_card_id"],),
+        )
+        assert war2_variant is not None
+        # Second war card also reaches the bot cohorts and produces delayed
+        # traces/orders through the same real path.
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM news_deliveries WHERE variant_id = ?",
+            (war2_variant["variant_id"],),
+        ) >= 6
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM market_reaction_traces WHERE variant_id = ? AND role='trader'",
+            (war2_variant["variant_id"],),
+        ) >= 1
+        # Consuming the same instance again is rejected idempotently (no second
+        # fact, no negative holdings, no duplicate order).
+        again = _consume(env, room, alpha["instance_id"], key=f"timed-war1-replay-{uuid4().hex[:8]}", expect=409)
+        assert again.status_code == 409
+    finally:
+        env.teardown()

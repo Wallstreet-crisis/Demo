@@ -133,6 +133,8 @@ _TABLES: Tuple[str, ...] = (
         quote_id TEXT,
         result_digest TEXT NOT NULL,
         result_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'READY',
+        ready_at TEXT,
         created_at TEXT NOT NULL
     )
     """,
@@ -158,6 +160,7 @@ def ensure_schema(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connecti
     with conn:
         for statement in _TABLES:
             conn.execute(statement)
+        _ensure_inspection_columns(conn)
     try:
         setattr(conn, _DDL_ATTR, True)
     except Exception:
@@ -165,6 +168,26 @@ def ensure_schema(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connecti
         # IF NOT EXISTS statements stay cheap and correct on every call.
         pass
     return conn
+
+
+def _ensure_inspection_columns(conn: sqlite3.Connection) -> None:
+    """Additive migration for delayed inspection state on old rooms."""
+    try:
+        columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(news_patch_inspections)").fetchall()}
+    except sqlite3.OperationalError:
+        return
+    if not columns:
+        return
+    if "status" not in columns:
+        try:
+            conn.execute("ALTER TABLE news_patch_inspections ADD COLUMN status TEXT NOT NULL DEFAULT 'READY'")
+        except sqlite3.OperationalError:
+            pass
+    if "ready_at" not in columns:
+        try:
+            conn.execute("ALTER TABLE news_patch_inspections ADD COLUMN ready_at TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def _fetchone(sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
@@ -445,6 +468,8 @@ def save_inspection(
     result_digest: str,
     result_json: str,
     created_at: str,
+    status: str = "READY",
+    ready_at: str | None = None,
 ) -> None:
     conn = ensure_schema()
     layer_value = _sqlite_int(layer, name="layer")
@@ -458,8 +483,8 @@ def save_inspection(
             INSERT OR REPLACE INTO news_patch_inspections (
                 inspection_id, account_id, source_id, variant_id, layer, window_start,
                 window_length, units_charged, cost_cents, quote_id, result_digest,
-                result_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                result_json, status, ready_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 inspection_id,
@@ -474,9 +499,51 @@ def save_inspection(
                 quote_id,
                 result_digest,
                 result_json,
+                str(status or "READY"),
+                ready_at,
                 created_at,
             ),
         )
+
+
+def mark_inspection_ready(
+    inspection_id: str,
+    *,
+    result_digest: str,
+    result_json: str,
+    ready_at: str,
+) -> None:
+    conn = ensure_schema()
+    with conn:
+        conn.execute(
+            "UPDATE news_patch_inspections SET result_digest = ?, result_json = ?, "
+            "status = 'READY', ready_at = ? WHERE inspection_id = ?",
+            (str(result_digest), str(result_json), str(ready_at), str(inspection_id)),
+        )
+
+
+def mark_inspection_failed(inspection_id: str, *, reason: str, at: str) -> None:
+    conn = ensure_schema()
+    payload = json.dumps({"failed": True, "reason": str(reason)[:200]}, ensure_ascii=False)
+    with conn:
+        conn.execute(
+            "UPDATE news_patch_inspections SET result_digest = '', result_json = ?, "
+            "status = 'FAILED', ready_at = ? WHERE inspection_id = ? AND status != 'READY'",
+            (payload, str(at), str(inspection_id)),
+        )
+
+
+def get_inspection_by_id(inspection_id: str) -> Optional[Dict[str, Any]]:
+    row = _fetchone(
+        "SELECT * FROM news_patch_inspections WHERE inspection_id = ? LIMIT 1",
+        (str(inspection_id),),
+    )
+    if row is not None:
+        try:
+            row["result"] = json.loads(row.get("result_json") or "{}")
+        except (TypeError, ValueError):
+            row["result"] = {}
+    return row
 
 
 def find_inspection(

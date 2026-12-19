@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
@@ -108,10 +108,14 @@ class _BilledInspectionOutcome(InspectionOutcome):
     """``InspectionOutcome`` plus readable-layer claim-change metadata."""
 
     claim_change: Dict[str, Any] = field(default_factory=dict)
+    status: str = "READY"
+    ready_at: Optional[str] = None
 
     def public(self) -> Dict[str, Any]:
         payload = super().public()
         payload["claim_change"] = self.claim_change
+        payload["status"] = self.status
+        payload["ready_at"] = self.ready_at
         return payload
 
 
@@ -831,10 +835,19 @@ class NewsMutationService(VersionViewsMixin):
         quote_id: Optional[str] = None,
         max_spend_cash: Any = None,
         now: datetime | str | None = None,
+        defer: Optional[bool] = None,
     ) -> InspectionOutcome:
         actor = _actor(player_id)
         now_dt = _now_dt(now)
         budget = _parse_budget(max_spend_cash)
+        if defer is None:
+            # Direct service callers keep the historical synchronous contract
+            # (legacy billing/inspection tests and scenario scripts).  The
+            # player-facing HTTP route opts into the design-28 delayed
+            # completion explicitly; production HTTP never reveals in-request.
+            defer = False
+        pending = False
+        pending_ready_at: Optional[str] = None
         with transaction():
             ctx = self._prepare_inspection(
                 actor=actor,
@@ -896,9 +909,80 @@ class NewsMutationService(VersionViewsMixin):
             inspection_id: Optional[str] = None
             replayed = False
             if existing is not None:
-                result = existing.get("result") if isinstance(existing.get("result"), dict) else {}
+                existing_status = str(existing.get("status") or "READY").upper()
+                if existing_status == "FAILED":
+                    raise NewsMutationError(
+                        "inspection unavailable", status_code=409, code="INSPECTION_FAILED"
+                    )
+                if existing_status == "PENDING":
+                    pending = True
+                    pending_ready_at = str(existing.get("ready_at") or "")
+                    result = {}
+                else:
+                    result = existing.get("result") if isinstance(existing.get("result"), dict) else {}
                 inspection_id = str(existing.get("inspection_id") or "")
                 replayed = True
+            elif defer and not free:
+                # M3: accept/charge now, compute the hidden layer only when the
+                # durable completion task runs 6-12s later.  Pending rows carry
+                # no result text/digest and grant no coverage/progress yet.
+                from ifrontier.services.news_inspection import (
+                    KIND_INSPECTION_COMPLETE,
+                    sample_inspection_delay,
+                )
+                from ifrontier.services import news_time as _news_time
+
+                inspection_id = str(uuid4())
+                delay = sample_inspection_delay(inspection_id)
+                ready_at = now_dt + timedelta(seconds=delay)
+                pending_ready_at = _iso(ready_at)
+                mut_db.save_inspection(
+                    inspection_id=inspection_id,
+                    account_id=player_key,
+                    source_id=source_id,
+                    variant_id=current_id,
+                    layer=layer_i,
+                    window_start=start,
+                    window_length=length,
+                    units_charged=units_to_charge,
+                    cost_cents=cost_cents,
+                    quote_id=str(quote_id) if quote_id else None,
+                    result_digest="",
+                    result_json="{}",
+                    created_at=_iso(now_dt),
+                    status="PENDING",
+                    ready_at=pending_ready_at,
+                )
+                _news_time.enqueue_task(
+                    kind=KIND_INSPECTION_COMPLETE,
+                    dedupe_key=f"inspection:{inspection_id}:complete",
+                    due_at=ready_at,
+                    payload={
+                        "inspection_id": inspection_id,
+                        "variant_id": current_id,
+                        "source_id": source_id,
+                        "player_id": player_key,
+                        "layer": layer_i,
+                        "window_start": start,
+                        "window_length": length,
+                        "accepted_at": _iso(now_dt),
+                        "delay_seconds": delay,
+                        "ready_at": pending_ready_at,
+                        "units_charged": units_to_charge,
+                        "units_after": units_after,
+                        "cost_cents": cost_cents,
+                        "new_intervals": [
+                            [int(a), int(b)] for a, b in self._covered_intervals(new_positions)
+                        ],
+                    },
+                    now=now_dt,
+                    variant_id=current_id,
+                    target_id=player_key,
+                    actor_id=player_key,
+                    correlation_id=inspection_id,
+                )
+                pending = True
+                result = {}
             else:
                 result = news_patch.inspect_layer(
                     chain_texts,
@@ -963,6 +1047,8 @@ class NewsMutationService(VersionViewsMixin):
             inspection_id=inspection_id,
             pricing=policy.public(),
             claim_change=claim_change,
+            status="PENDING" if pending else "READY",
+            ready_at=pending_ready_at,
         )
 
 
