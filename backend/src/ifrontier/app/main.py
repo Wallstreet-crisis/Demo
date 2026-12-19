@@ -18,6 +18,7 @@ from ifrontier.app.news_mutation_api import router as news_mutation_router
 from ifrontier.app.market_inventory_api import router as market_inventory_router
 from ifrontier.app.market_reaction_api import router as market_reaction_router
 from ifrontier.app.news_flow_api import router as news_flow_router
+from ifrontier.app.history_api import router as history_router
 from ifrontier.infra.sqlite.db import room_id_var
 from ifrontier.app.room_engine import room_manager
 from ifrontier.app.room_meta import room_exists
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
     app.include_router(market_inventory_router)
     app.include_router(market_reaction_router)
     app.include_router(news_flow_router)
+    app.include_router(history_router)
     app.add_middleware(AuthzMiddleware)
     return app
 

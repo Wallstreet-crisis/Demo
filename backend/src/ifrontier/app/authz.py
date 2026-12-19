@@ -72,6 +72,10 @@ SENSITIVE_PREFIXES = (
     # (and never from a body/query identity).
     "/information",
     "/world/",
+    # Round 25 observer history: every read is scoped to the authenticated
+    # actor derived from the token; never expose another observer's knowledge
+    # or the room's hidden truth.
+    "/history",
 )
 ACTOR_FIELD_KEYS = frozenset(
     {

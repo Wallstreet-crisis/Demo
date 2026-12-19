@@ -151,7 +151,8 @@ class NewsTimeHarness:
         return self.env.query(self.room, sql, params)
 
     def count(self, sql: str, params: Iterable[Any] = ()) -> int:
-        return self.env.count(self.room, sql, params)
+        rows = self.query(sql, params)
+        return int(next(iter(rows[0].values()))) if rows else 0
 
     def wait_until(
         self, predicate: Callable[[], Any], *, timeout: float = 20.0, description: str = "condition"
