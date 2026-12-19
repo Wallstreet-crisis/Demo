@@ -210,8 +210,11 @@ def _metrics(
     suppression = {}
     try:
         rows = h.query(
-            "SELECT reserved_cents, spent_cents, refunded_cents, unit_price_cents, status "
-            "FROM news_economy_suppressions ORDER BY rowid DESC LIMIT 1"
+            "SELECT COALESCE(SUM(reserved_cents),0) AS reserved_cents, "
+            "COALESCE(SUM(spent_cents),0) AS spent_cents, "
+            "COALESCE(SUM(refunded_cents),0) AS refunded_cents, "
+            "COALESCE(MIN(unit_price_cents),1) AS unit_price_cents "
+            "FROM news_economy_suppressions"
         )
         suppression = dict(rows[0]) if rows else {}
     except Exception:
@@ -312,6 +315,30 @@ def _scenario(
         _promote(h, attacker, first, BOTS, f"{tag}-promo-down")
         _promote(h, attacker, second, BOTS, f"{tag}-promo-up")
         _advance(h, (6, 18, 40, 70))
+    elif channel == "coalition_budget_65":
+        # 13 low-caste attackers (one source each) vs a 65 cash defense budget
+        # split as 5 per source (13 SOURCE suppressions); each attacker promotes
+        # its source to the 6 default bot cohorts = 78 targeted deliveries.
+        # Expected: 13 blocked (floor(5/5)=1 per source), 65 delivered.
+        defenders = 13
+        extra["attackers"] = defenders
+        extra["defense_budget_cash"] = 65.0
+        extra["per_source_budget_cash"] = 5.0
+        variants = [first]
+        for i in range(1, defenders):
+            extra_card, extra_variant = h.create_material(
+                actor="alice", at=t(0), symbol="BLUEGOLD", text=DOWN_TEXT + f" #{i}", direction="DOWN"
+            )
+            variants.append(extra_variant)
+        for idx, variant in enumerate(variants):
+            h.deliver(variant, defender, at=t(0), from_actor=attacker, reason="PRIVATE_SHARE")
+            source = h.query(
+                "SELECT card_id FROM news WHERE variant_id = ? LIMIT 1", (variant,)
+            )[0]["card_id"]
+            sup = _suppress(h, defender, source, 5.0, f"{tag}-sup-{idx}")
+            extra.setdefault("suppression_ids", []).append(sup.get("suppression_id"))
+            _promote(h, attacker, variant, BOTS, f"{tag}-promo-{idx}")
+        _advance(h, (6, 18, 40, 70))
     else:
         raise ValueError(f"unknown channel {channel}")
     row = {"scenario": tag, "channel": channel, **extra}
@@ -385,6 +412,7 @@ def main() -> int:
             "paid_promotion",
             "paid_plus_suppression",
             "counter_evidence",
+            "coalition_budget_65",
         ):
             if only and channel not in only:
                 continue
