@@ -14,6 +14,7 @@
   backend/tests/test_news_stability_round26.py `
   backend/tests/test_world_war_timed_chain.py `
   backend/tests/test_news_channel_convergence.py `
+  backend/tests/test_news_independent_audit_round26.py `
   backend/tests/test_thirteen_lies_full.py `
   backend/tests/test_thirteen_lies_min.py -q -p no:cacheprovider --tb=short
 
@@ -66,3 +67,7 @@
 - 新测试只放 `backend/tests/test_news_independent_audit*.py`；隔离房/只读优先；发现问题给 Lead/owner 最小复现、期望/实际、最近提交。
 - 不修改产品代码、不提交真实库/用户 WIP；不删除/放宽旧断言；迁移必须说明原因并保留安全断言。
 - 审计结论请追加到本文件 §3 或新 `验收记录/信息渠道与市场注意力/13-审计发现-*.md`。
+
+## 5. 本轮 Lead 对抗性审计（非独立）
+
+独立审计子代理本轮因 provider QUOTA 429 未能运行；Lead 补写 `backend/tests/test_news_independent_audit_round26.py`（3 passed / 14.00s）：免费公开重复 key 永不再产生收件/周期/订单；10 个不同陌生来源共享 1 个周期且每周期最多读 3 组；私人手动转发不受压制、同源付费推广被拦且攻击者仍付 25% 被拦费。该文件**不能替代**外部独立审计，请按 §3 继续审计。
