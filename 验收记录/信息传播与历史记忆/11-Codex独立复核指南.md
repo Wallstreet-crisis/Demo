@@ -2,7 +2,7 @@
 
 > 目的：让独立复核者在最短时间内核对“本轮确实交付、证据不是假绿、没有越过红线、残余如实记录”。  
 > 基线/分支：`feature/presence-pause`；设计 25/26 文档基线 `d01ab2c`；本轮提交：
-> `33eba49` M1 时间队列/延迟反应与反证、`ca6027a` M2-A 病毒传播与版本竞争、`dbba8af` M2-B 生命周期/观察者历史/AI 有界记忆、`4da1fd6` M3 现金推广/压制/托管；E 提交（审计、正式 A–F 实验、文档、最终测试、`claim_task` 并发修复、M3 cold-room bootstrap、`news_lifecycle_tasks`/reader context 拆分补齐）见 `git log -1` 与 09。
+> `33eba49` M1 时间队列/延迟反应与反证、`ca6027a` M2-A 病毒传播与版本竞争、`dbba8af` M2-B 生命周期/观察者历史/AI 有界记忆、`4da1fd6` M3 现金推广/压制/托管、`2964171` E（审计、正式 A–F 实验、文档、最终测试、`claim_task` 并发修复、M3 cold-room bootstrap、`news_lifecycle_tasks`/reader context 拆分补齐、`list_inbox` 同刻 tie-break）；最终全量 1275 passed/1 skipped/3 xfailed/1102.24s。
 
 ## 1. 先看什么（10 分钟）
 

@@ -1,7 +1,7 @@
 # 信息传播与历史记忆（设计 25/26 验收记录）
 
 > 状态：`[M1/M2-A/M2-B/M3 + E 已验收]`；分篇 00–11、`experiments/` 已落盘；最终全量 **1275 passed / 1 skipped / 3 xfailed / 1102.24s**（见 09 §1），E 提交见 `git log -1`。  
-> 基线：开工 HEAD `d01ab2c`（设计 25/26 文档）；本轮提交：`33eba49` M1、`ca6027a` M2-A、`dbba8af` M2-B、`4da1fd6` M3、E 提交（审计/实验/文档/最终测试/并发修复，见 `git log -1`）；分支 `feature/presence-pause`；本地提交，未 push。  
+> 基线：开工 HEAD `d01ab2c`（设计 25/26 文档）；本轮提交：`33eba49` M1、`ca6027a` M2-A、`dbba8af` M2-B、`4da1fd6` M3、`2964171` E（审计/正式 A–F 实验/文档/最终测试/并发与冷启动修复/`list_inbox` tie-break）；分支 `feature/presence-pause`；本地提交，未 push。  
 > 任务书：[设计/27-时间价值、病毒传播与历史记忆任务书.md](../../设计/27-时间价值、病毒传播与历史记忆任务书.md)。  
 > 设计依据：[设计/25-情报的病毒式传播与反应时间.md](../../设计/25-情报的病毒式传播与反应时间.md)、[设计/26-事件过期、长期影响与对局记忆.md](../../设计/26-事件过期、长期影响与对局记忆.md)。  
 > 用户 WIP（未提交、非本轮）：`app/api.py` AI 托管/引导/bootstrap hunk、`infra/llm/client.py`、`user_hosting_agent.py`、`设计/07`、`设计/18` 与若干未跟踪设计文档；真实默认库未触碰（指纹见 00/09）。
