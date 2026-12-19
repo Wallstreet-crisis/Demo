@@ -117,6 +117,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     parser.add_argument("--rows", type=int, default=N)
+    parser.add_argument("--label", default="")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -241,7 +242,8 @@ def main() -> int:
                     "NEWS_ATTENTION_CYCLE tasks targeting non-cohort accounts; not a business-path benchmark."
                 ),
             }
-        (out / "stability_bench.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        suffix = f"_{args.label}" if args.label else ""
+        (out / f"stability_bench{suffix}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         lines = [
             "# Stability / bounded-query benchmark",
             "",
@@ -253,7 +255,7 @@ def main() -> int:
             f"- reader context: {reader_ms} ms; tokens={ctx['tokens_used']}/{ctx['token_budget']}; materials={len(ctx.get('materials') or [])}",
             f"- tick dispatch (200 due tasks): {tick_stats}",
         ]
-        (out / "stability_bench.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (out / f"stability_bench{suffix}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     finally:

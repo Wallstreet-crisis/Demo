@@ -1,0 +1,53 @@
+{
+  "generated_at": "2026-12-19T08:59:55Z",
+  "scale": {
+    "seeded_unread_receipts": 100000,
+    "db_size_before_bytes": 1474560,
+    "db_size_after_bytes": 99041280
+  },
+  "candidate_query": {
+    "n": 25,
+    "p50_ms": 45.638,
+    "p95_ms": 55.799,
+    "max_ms": 60.731,
+    "mean_ms": 47.038,
+    "rows_returned": 200,
+    "limit": 200,
+    "query_plan": [
+      "SEARCH r USING INDEX idx_news_receipt_user_unread_order (user_id=? AND first_read_at=?)",
+      "SEARCH d USING INDEX sqlite_autoindex_news_deliveries_1 (delivery_id=?)",
+      "SEARCH n USING INDEX idx_news_variant_id (variant_id=?)"
+    ],
+    "tracemalloc_current_bytes": 384215,
+    "tracemalloc_peak_bytes": 724123
+  },
+  "group_selection": {
+    "n": 25,
+    "p50_ms": 2.549,
+    "p95_ms": 2.785,
+    "max_ms": 2.954,
+    "mean_ms": 2.459,
+    "groups": 200
+  },
+  "receipt_lookup": {
+    "n": 100,
+    "p50_ms": 0.25,
+    "p95_ms": 0.315,
+    "max_ms": 0.847,
+    "mean_ms": 0.235
+  },
+  "reader_context": {
+    "ms": 2046.798,
+    "tokens_used": 41,
+    "token_budget": 400,
+    "materials": 0
+  },
+  "tick_dispatch_200_tasks": {
+    "n": 8,
+    "p50_ms": 3067.256,
+    "p95_ms": 5651.115,
+    "max_ms": 5651.115,
+    "mean_ms": 3385.22
+  },
+  "note": "Bulk fixture rows are for query-cost measurement only; tick uses 200 due NEWS_ATTENTION_CYCLE tasks targeting non-cohort accounts; not a business-path benchmark."
+}

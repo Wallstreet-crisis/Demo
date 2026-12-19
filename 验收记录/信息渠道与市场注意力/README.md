@@ -9,6 +9,7 @@
 - 14 Hosted Agent 公开/私人上下文成本审计（只读；实测 ~6.7k tokens/prompt，无未收到内容泄露；WIP 未改）。
 - 实验原始数据：`experiments/results.json`、`channel_matrix.csv`、`budget_defense_matrix.csv`；重跑脚本 `backend/tools/news_channel_experiments.py`。
 - 规模/上下文审计：`experiments/stability_bench.json`/`.md`（脚本 `backend/tools/news_stability_bench.py`）、`14-Agent上下文成本审计.md`。
+- 100k 规模复核：`experiments/stability_bench_100k.json`/`.md`（候选查询 p50 45.6ms 有界；reader context 2.05s、tick 3.1s 为主要 100k 成本）。
 
 ## Round 2 追加
 

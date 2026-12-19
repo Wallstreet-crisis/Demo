@@ -61,6 +61,7 @@
 | 世界战未逐条 timed 映射 | 本轮 timed 已覆盖核心链 + 假战争新闻/旧闻再推不新事实/销毁凭证 409；提前卖未成交/误反应/失效引导不复活/延迟到达/后续条件仍主要靠旧 formal | 继续把剩余分支逐条迁入 timed |
 | Hosted Agent prompt 无 token/字符预算 | 实测 10 公开+10 私人+5 新闻（600 字）≈26,606 字符/6,677 tokens；无未收到内容泄露；`user_hosting_agent.py` 是用户 WIP，未改 | 见 14；评估在 prompt 前加预算/正文截断；不要在未确认时覆盖 WIP |
 | 10k 收件规模性能 | 候选查询加索引后 p50 49.6ms（原 123.4ms），无 TEMP B-TREE；reader context 402ms；tick 40 个到期任务 p50 2.6s；DB 10k 行约 10.98MB；见 08 §2.1/`experiments/stability_bench.json` | 复核 `EXPLAIN QUERY PLAN` 与 `test_news_scale_round26.py`；继续压 100k/长时间/多进程 |
+| 100k 收件规模性能 | 候选查询 p50 45.6ms（与 10k 基本持平）；DB 99.0MB；reader context **2,046.8ms**（100k 行扫描）；tick 40 任务 3.1s；见 08/`stability_bench_100k.json` | 复核候选有界性；评估 reader context/历史扫描缓存/索引；仍缺小时级/多进程/kill -9 |
 | 13 源联盟实跑中 1 个任务未首判 | 78 目标拦 13/放 65、费用 341.25/65、52 订单/21 成交均与公式一致；65 收件中 64 有 `first_judged_at`/trace，1 个未形成首判 | 复跑 `--only coalition_budget_65`，检查 `NEWS_REACTION_BOT_DELIVERY` 状态/`result`（是否 skipped/deferred）；本轮未定位 |
 | `news_time_scenario_support` 2800 行拆分 | 未做 | 按模型/驱动/报告拆模块，保留入口兼容 |
 | `commonbot_materials` 1234 行、`commonbot_emergency` 1205 行 | 略超 1200 行建议线（本轮新增策略/标记） | 评估把 `attention_style` 选择/判断标记抽到小模块；不新增第二套引擎 |
