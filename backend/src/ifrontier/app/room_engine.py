@@ -93,6 +93,11 @@ class RoomEngine:
 
             _ensure_news_time_schema()
 
+            # 1.05 Round 25 cash promotion/suppression ledger tables.
+            from ifrontier.infra.sqlite.news_economy import ensure_schema as _ensure_news_economy_schema
+
+            _ensure_news_economy_schema()
+
             # 1.06 Round 25 viral propagation/first-receipt ledger tables.
             from ifrontier.infra.sqlite.news_flow import ensure_schema as _ensure_news_flow_schema
 
