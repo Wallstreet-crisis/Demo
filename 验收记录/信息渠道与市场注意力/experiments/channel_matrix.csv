@@ -1,0 +1,7 @@
+﻿scenario,channel,broadcast_delivered,deliveries_to_bots,effective_receipts,read_bots,judged_bots,traces,bot_orders,bot_fills,first_read_latency_s,first_judged_latency_s,attacker_cash_delta,defender_cash_delta,suppression_reserved_cents,suppression_spent_cents,suppression_refunded_cents,suppression_blocked,promotion_id,suppression_id
+free_public-1,free_public,0,0,0,0,0,0,0,0,,,0.0,0.0,0,0,0,0,,
+stranger_private-1,stranger_private,,6,6,6,6,6,5,3,10.0,34.0,0.0,0.0,0,0,0,0,,
+contact_private-1,contact_private,,6,6,0,6,6,3,2,,34.0,0.0,0.0,0,0,0,0,,
+paid_promotion-1,paid_promotion,,6,6,0,6,6,4,3,,12.0,-30.0,0.0,0,0,0,0,nep_ef74561436854855968f987d18f68e15,
+paid_plus_suppression-1,paid_plus_suppression,,0,0,0,0,0,0,0,,,-7.5,-65.0,6500,3000,0,6,nep_25661d29f201450c955030f7ed271697,nes_80e5212e8b1041b897cc5f73dc231ddf
+counter_evidence-1,counter_evidence,,12,12,0,12,6,0,0,,12.0,-60.0,0.0,0,0,0,0,,
