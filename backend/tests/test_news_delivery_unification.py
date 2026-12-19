@@ -178,7 +178,10 @@ def env(tmp_path, monkeypatch):
 
 
 def _post(env, path: str, body: dict, *, actor: str, key: str | None = None):
-    return env.client.post(path, json=body, headers=env.auth(actor, key=key))
+    headers = env.auth(actor, key=key)
+    if path == "/news/broadcast":  # exercise the operator delivery bridge
+        headers["X-Admin-Token"] = ADMIN_TOKEN
+    return env.client.post(path, json=body, headers=headers)
 
 
 def _promotion_receipts(plan_id: str) -> list[dict]:

@@ -104,6 +104,7 @@ def _create_and_broadcast(env: _TimedRoomEnv, room: str, t0) -> tuple[str, str]:
     env.request(
         "POST",
         "/news/broadcast",
+        admin=True,
         room=room,
         actor="user:host",
         json={

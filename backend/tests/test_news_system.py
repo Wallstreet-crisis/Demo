@@ -105,7 +105,7 @@ def test_news_card_variant_mutate_propagate_and_inbox(monkeypatch) -> None:
     assert any(x["variant_id"] == new_variant_id and x["text"] == new_text for x in items)
 
 
-def test_news_broadcast_delivers_to_all_known_users() -> None:
+def test_news_broadcast_delivers_to_all_known_users(monkeypatch) -> None:
     u1 = f"user:broadcast:u1:{uuid4()}"
     u2 = f"user:broadcast:u2:{uuid4()}"
 
@@ -139,8 +139,10 @@ def test_news_broadcast_delivers_to_all_known_users() -> None:
     assert resp.status_code == 200
     variant_id = resp.json()["variant_id"]
 
+    monkeypatch.setenv("IF_ADMIN_TOKEN", "operator-test")
     resp = client.post(
         "/news/broadcast",
+        headers={"X-Admin-Token": "operator-test"},
         json={
             "variant_id": variant_id,
             # The variant was authored by the trusted system; a regular player

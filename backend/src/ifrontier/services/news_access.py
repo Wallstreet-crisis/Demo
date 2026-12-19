@@ -144,10 +144,11 @@ def private_deliveries_for(variant_id: str, actor: object) -> list[dict[str, Any
 
 
 def broadcast_rows_for(variant_id: str) -> list[dict[str, Any]]:
-    aliases = BROADCAST_EVENT_TYPES
+    # Disclosure visibility only. Reader history and bot triggers require actual exposure.
+    aliases = (*BROADCAST_EVENT_TYPES, "news.listed")
     try:
         rows = get_connection().execute(
-            f"SELECT event_id, occurred_at, payload_json FROM events WHERE event_type IN "
+            f"SELECT event_id, event_type, occurred_at, payload_json FROM events WHERE event_type IN "
             f"({','.join('?' for _ in aliases)}) "
             f"AND json_extract(payload_json, '$.variant_id') = ? "
             f"ORDER BY occurred_at ASC, event_id ASC",
@@ -171,6 +172,7 @@ def broadcast_rows_for(variant_id: str) -> list[dict[str, Any]]:
         out.append(
             {
                 "event_id": str(row["event_id"] or ""),
+                "listing": row["event_type"] == "news.listed",
                 "channel": str(payload.get("channel") or ""),
                 "broadcasted_at": str(row["occurred_at"] or ""),
                 "delivered_count": int(payload.get("delivered_count") or 0),
@@ -199,9 +201,14 @@ def _compute_basis(
         private_deliveries = [
             d for d in private_deliveries if str(d.get("delivery_id") or "") == str(delivery_id)
         ]
+    public_basis = []
+    if any(not b.get("listing") for b in broadcasts):
+        public_basis.append("PUBLIC_BROADCAST")
+    if any(b.get("listing") for b in broadcasts):
+        public_basis.append("PUBLIC_LISTING")
     if public_observer:
         return {
-            "basis": ["PUBLIC_BROADCAST"] if broadcasts else [],
+            "basis": public_basis,
             "owned": False,
             "ownership": None,
             "delivered": [],
@@ -231,8 +238,7 @@ def _compute_basis(
     )
     if publisher:
         bases.append("PUBLISHER")
-    if broadcasts:
-        bases.append("PUBLIC_BROADCAST")
+    bases.extend(public_basis)
     return {
         "basis": bases,
         "owned": owned_row is not None,

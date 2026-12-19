@@ -10,6 +10,7 @@ class EventType(str, Enum):
     NEWS_VARIANT_EMITTED = "news.variant_emitted"
     NEWS_VARIANT_MUTATED = "news.variant_mutated"
     NEWS_DELIVERED = "news.delivered"
+    NEWS_LISTED = "news.listed"
     NEWS_BROADCASTED = "news.broadcasted"
     NEWS_TRUTH_REVEALED = "news.truth_revealed"
     NEWS_CHAIN_STARTED = "news.chain_started"

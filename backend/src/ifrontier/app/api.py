@@ -260,7 +260,7 @@ def _news_variant_row(variant_id: str) -> Dict[str, Any] | None:
 
 
 def _authorize_public_broadcast(variant_id: str, actor_id: str) -> None:
-    """Legacy ``/news/broadcast``: read + public-disclosure right required.
+    """Check disclosure rights only. Mass delivery requires separate operator authority.
 
     The version author, the root card owner/publisher, an already public
     version and trusted system actors may publish; a private recipient may
@@ -1158,7 +1158,7 @@ class NewsFeedResponse(BaseModel):
 
 @router.get("/news/public/feed")
 async def news_public_feed(limit: int = 20) -> NewsFeedResponse:
-    """获取全服广播新闻流。"""
+    """主动查询已公开的版本，包含玩家公开稿和系统广播。"""
     from ifrontier.infra.sqlite import news as news_db
 
     rows = news_db.list_news(limit=limit)
@@ -4140,7 +4140,7 @@ async def _converge_legacy_broadcast_replay(replayed: Any) -> None:
         await asyncio.to_thread(
             legacy_delivery.converge_broadcast_reaction,
             replayed,
-            reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+            reactor=legacy_delivery.legacy_reactor(_get_room_commonbot_emergency_runner()),
         )
     except Exception:
         _log.exception("Legacy broadcast replay reaction convergence failed")
@@ -4237,24 +4237,50 @@ async def news_propagate(req: NewsPropagateRequest, request: Request = None) -> 
 
 @router.post("/news/broadcast")
 async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> NewsBroadcastResponse:
-    endpoint = "POST /news/broadcast"
+    """List a variant for lookup. Only authenticated operators may request inbox delivery."""
+    from ifrontier.services.auth import admin_authorized
+
+    # Never infer push authority from actor/channel, even in no-auth rooms.
+    # Separate replay scopes prevent a cached operator response or legacy
+    # reaction recovery from crossing into a player request.
+    push = admin_authorized(dict(request.headers) if request is not None else {})
+    endpoint = "POST /news/broadcast" if push else "POST /news/broadcast#listing"
     payload = req.model_dump(mode="json")
     replayed = _idempotent_early_replay(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
     if replayed is not None:
-        await _converge_legacy_broadcast_replay(replayed)
+        if push:
+            await _converge_legacy_broadcast_replay(replayed)
         return replayed
     replayed = _assert_can_act_with_replay(
         request, endpoint=endpoint, actor=req.actor_id, payload=payload, player_id=req.actor_id
     )
     if replayed is not None:
-        await _converge_legacy_broadcast_replay(replayed)
+        if push:
+            await _converge_legacy_broadcast_replay(replayed)
         return replayed
     guard = _idempotent_begin(request, endpoint=endpoint, actor=req.actor_id, payload=payload)
     try:
         replayed = _replay_if_completed(guard)
         if replayed is not None:
-            await _converge_legacy_broadcast_replay(replayed)
+            if push:
+                await _converge_legacy_broadcast_replay(replayed)
             return replayed
+        if not push:
+            try:
+                with transaction():
+                    _authorize_public_broadcast(req.variant_id, req.actor_id)
+                    listing = _get_room_news_service().list_public_variant(
+                        variant_id=req.variant_id, actor_id=req.actor_id, correlation_id=req.correlation_id
+                    )
+                    response = NewsBroadcastResponse(
+                        delivered=0, event_id=listing.event_id, correlation_id=listing.correlation_id
+                    )
+                    guard.finalize(response)
+                return response
+            except idem.IdempotencyError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         service_replayed = False
         from ifrontier.infra.sqlite import news_delivery as nd_db
         from ifrontier.services import news_delivery_legacy as legacy_delivery
@@ -4311,7 +4337,7 @@ async def news_broadcast(req: NewsBroadcastRequest, request: Request = None) -> 
         legacy_delivery.run_broadcast_reaction(
             plan_id=legacy_delivery.legacy_broadcast_plan_id(ev.correlation_id),
             event=ev,
-            reactor=legacy_delivery.legacy_reactor(_commonbot_emergency_runner),
+            reactor=legacy_delivery.legacy_reactor(_get_room_commonbot_emergency_runner()),
         )
         return response
     finally:

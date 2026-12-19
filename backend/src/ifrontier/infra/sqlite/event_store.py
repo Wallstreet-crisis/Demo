@@ -65,6 +65,10 @@ def init_event_store_schema() -> None:
         CREATE INDEX IF NOT EXISTS idx_events_correlation_id ON events(correlation_id);
         CREATE INDEX IF NOT EXISTS idx_events_contract_id_type ON events(contract_id, event_type);
         CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_events_news_listing
+            ON events(json_extract(payload_json, '$.variant_id')) WHERE event_type = 'news.listed';
+        CREATE INDEX IF NOT EXISTS idx_events_news_public_feed ON events(occurred_at)
+            WHERE event_type IN ('news.broadcasted', 'EventType.NEWS_BROADCASTED', 'news.listed');
         CREATE INDEX IF NOT EXISTS idx_events_news_broadcasts ON events(occurred_at)
             WHERE event_type IN ('news.broadcasted', 'EventType.NEWS_BROADCASTED');
         """

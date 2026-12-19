@@ -758,6 +758,35 @@ class NewsService:
 
         return delivered_events
 
+    def list_public_variant(
+        self, *, variant_id: str, actor_id: str, correlation_id: UUID | None = None,
+    ) -> EventEnvelopeJson:
+        """Publish a readable listing once. Never deliver, push, or enqueue reactions."""
+        from ifrontier.infra.sqlite.db import transaction
+
+        with transaction() as conn:
+            variant = news_db.get_variant(variant_id)
+            if not variant or not can_publicly_disclose_variant(actor_id, variant):
+                raise ValueError("variant not accessible for public disclosure")
+            # Do not refresh an old headline by relisting it. Broadcast events
+            # have a separate correlation namespace and delivery semantics.
+            existing = conn.execute(
+                "SELECT * FROM events WHERE event_type = 'news.listed' "
+                "AND json_extract(payload_json, '$.variant_id') = ? LIMIT 1",
+                (variant_id,),
+            ).fetchone()
+            if existing is not None:
+                return _event_json_from_stored_row(dict(existing))
+            event = EventEnvelopeJson(
+                event_id=uuid4(), event_type=EventType.NEWS_LISTED.value,
+                occurred_at=economic_now(), correlation_id=correlation_id or uuid4(),
+                actor={"user_id": actor_id},
+                payload={"card_id": variant["card_id"], "variant_id": variant_id,
+                         "channel": "PUBLIC_LISTING", "delivered_count": 0},
+            )
+            self._event_store.append(event)
+            return event
+
     def broadcast_variant(
         self,
         *,
@@ -795,6 +824,7 @@ class NewsService:
         )
         return delivered, event_json
 
+    # Trusted server dispatch only. Player tools must use list_public_variant.
     def broadcast_variant_once(
         self,
         *,

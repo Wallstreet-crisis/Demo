@@ -44,15 +44,15 @@ def _decision_stub(**kwargs):
 
 
 def test_news_broadcast_triggers_commonbot_emergency(monkeypatch) -> None:
-    from ifrontier.app import api as api_module
+    from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
 
     called = {"count": 0}
 
-    def _fake_maybe_react(*, broadcast_event, force: bool = False):
+    def _fake_maybe_react(self, *, broadcast_event, force: bool = False):
         called["count"] += 1
         return []
 
-    monkeypatch.setattr(api_module._commonbot_emergency_runner, "maybe_react", _fake_maybe_react)
+    monkeypatch.setattr(CommonBotEmergencyRunner, "maybe_react", _fake_maybe_react)
 
     u1 = f"user:cb_emerg:u1:{uuid4()}"
     u2 = f"user:cb_emerg:u2:{uuid4()}"
@@ -86,8 +86,10 @@ def test_news_broadcast_triggers_commonbot_emergency(monkeypatch) -> None:
     assert resp.status_code == 200
     variant_id = resp.json()["variant_id"]
 
+    monkeypatch.setenv("IF_ADMIN_TOKEN", "operator-test")
     resp = client.post(
         "/news/broadcast",
+        headers={"X-Admin-Token": "operator-test"},
         json={
             "variant_id": variant_id,
             "actor_id": "system",

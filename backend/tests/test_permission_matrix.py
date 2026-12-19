@@ -364,7 +364,7 @@ def test_propagate_cannot_exfiltrate_private_variant(env):
 # ---------------------------------------------------------------------------
 
 
-def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env):
+def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env, monkeypatch):
     articles = _make_private_and_public_news(env, with_truth="PUBLIC-TRUTH")
     secret_orig = articles["secret_orig"]
     secret_truth = articles["secret_truth"]
@@ -388,16 +388,14 @@ def test_row2_public_abridged_does_not_publish_original_truth_or_owner_list(env)
     # 公开 broadcast 的 WS 事件只带公开变体 id，不带原件正文/真相/持有人
     sock = next(iter(_room_event_socket(env.room1)))
     pub2, _ = ns.emit_variant(card_id=card_id, author_id=ALICE, text=f"PUBLIC-2-{uuid.uuid4().hex[:6]}")
-    asyncio.run(
-        api.news_broadcast(
-            api.NewsBroadcastRequest(
-                variant_id=pub2,
-                actor_id=ALICE,
-                channel="GLOBAL",
-                visibility_level="NORMAL",
-            )
-        )
-    )
+    from starlette.requests import Request
+    req = api.NewsBroadcastRequest(variant_id=pub2, actor_id=ALICE, channel="GLOBAL")
+    listed = asyncio.run(api.news_broadcast(req))
+    assert listed.delivered == 0
+    assert _sent_text(sock) == ""
+    monkeypatch.setenv("IF_ADMIN_TOKEN", "operator-test")
+    operator = Request({"type": "http", "headers": [(b"x-admin-token", b"operator-test")]})
+    asyncio.run(api.news_broadcast(req, operator))
     sent = _sent_text(sock)
     assert pub2 in sent
     assert secret_orig not in sent and secret_truth not in sent

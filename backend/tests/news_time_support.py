@@ -320,7 +320,7 @@ class NewsTimeHarness:
         if correlation_id is not None:
             body["correlation_id"] = str(correlation_id)
         resp = self.env.request(
-            "POST", "/news/broadcast", room=self.room, actor=actor, headers=headers, json=body, expect=expect
+            "POST", "/news/broadcast", room=self.room, actor=actor, admin=True, headers=headers, json=body, expect=expect
         )
         return resp.json() if expect == 200 or isinstance(expect, tuple) else {}
 

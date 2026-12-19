@@ -139,9 +139,9 @@ def _ownership_times(card_id: str) -> list[dict[str, Any]]:
 
 
 def _broadcasts_for_variant(variant_id: str) -> list[dict[str, Any]]:
-    aliases = _event_aliases("news.broadcasted")
+    aliases = (*_event_aliases("news.broadcasted"), "news.listed")
     rows = _fetchall(
-        f"SELECT event_id, occurred_at, payload_json FROM events WHERE event_type IN "
+        f"SELECT event_id, event_type, occurred_at, payload_json FROM events WHERE event_type IN "
         f"({','.join('?' for _ in aliases)}) AND json_extract(payload_json, '$.variant_id') = ? "
         f"ORDER BY occurred_at ASC, event_id ASC",
         (*aliases, variant_id),
@@ -155,6 +155,7 @@ def _broadcasts_for_variant(variant_id: str) -> list[dict[str, Any]]:
         out.append(
             {
                 "event_id": str(row.get("event_id") or ""),
+                "listing": row["event_type"] == "news.listed",
                 "channel": str(payload.get("channel") or ""),
                 "broadcasted_at": at,
                 "delivered_count": int(payload.get("delivered_count") or 0),
@@ -525,7 +526,7 @@ def resolve_news_variant(
                 "broadcasted_at": b["broadcasted_at"],
                 "delivered_count": b["delivered_count"],
             }
-            for b in broadcasts
+            for b in broadcasts if not b.get("listing")
         ],
         "public_first_at": first_broadcast,
         "suppressed": suppressed,

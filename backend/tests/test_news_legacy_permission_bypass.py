@@ -563,7 +563,9 @@ def test_private_recipient_cannot_broadcast_secret(env):
     # ALICE (author, publisher and owner) may still publish her own version.
     ok = broadcast(private_variant, ALICE)
     assert ok.status_code == 200, ok.text
-    assert env.event_count(BROADCAST_EVENTS) == broadcasts_before + 1
+    assert ok.json()["delivered"] == 0
+    assert env.event_count(BROADCAST_EVENTS) == broadcasts_before
+    assert env.event_count(("news.listed",)) == 1
     assert secret in env.client.get("/news/public/feed", headers=env.base_headers).text
 
 

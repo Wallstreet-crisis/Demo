@@ -426,7 +426,7 @@ def default_skills_registry() -> SkillsRegistry:
 
     reg.register(
         name="news.broadcast",
-        description="Broadcast a news variant to all users or a channel as the user.",
+        description="List a news variant publicly for lookup. No inbox delivery or bot notification. Channel is ignored.",
         input_schema={
             "type": "object",
             "properties": {

@@ -354,15 +354,13 @@ class UserCapabilityFacade:
         self._require_active()
         if self.news_service is None:
             raise RuntimeError("news_service not available on this facade instance")
-        delivered, event = self.news_service.broadcast_variant(
-            variant_id=variant_id,
-            actor_id=self._account_id(),
-            channel=channel,
-            visibility_level="NORMAL",
+        # Legacy tool name and channel argument are not broadcast authority.
+        event = self.news_service.list_public_variant(
+            variant_id=variant_id, actor_id=self._account_id()
         )
         return {
             "variant_id": variant_id,
-            "delivered": int(delivered),
+            "delivered": 0,
             "event_id": str(event.event_id),
             "correlation_id": str(event.correlation_id) if event.correlation_id else None,
         }

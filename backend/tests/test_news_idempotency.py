@@ -872,7 +872,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
         "correlation_id": corr1,
     }
 
-    first = _post(env, "/news/broadcast", body, key=key)
+    first = _post(env, "/news/broadcast", body, key=key, admin=True)
     assert first.status_code == 200, first.text
     assert first.headers.get("Idempotent-Replayed") is None
     first_body = first.json()
@@ -886,7 +886,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
     assert len([entry for entry in feed_after_first if entry[0] == variant_id]) == 1
 
     # Same request key retry: first response, no new deliveries/event/bot run.
-    retry = _post(env, "/news/broadcast", body, key=key)
+    retry = _post(env, "/news/broadcast", body, key=key, admin=True)
     assert retry.status_code == 200, retry.text
     assert retry.headers.get("Idempotent-Replayed") == "true"
     assert retry.json() == first_body
@@ -897,7 +897,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
 
     # A new key but the same correlation id is the same broadcast: the service
     # skips it, keeps the first event/count and does not re-run WS/bots.
-    same_correlation = _post(env, "/news/broadcast", body, key=f"broadcast-other-{uuid4()}")
+    same_correlation = _post(env, "/news/broadcast", body, key=f"broadcast-other-{uuid4()}", admin=True)
     assert same_correlation.status_code == 200, same_correlation.text
     assert same_correlation.headers.get("Idempotent-Replayed") is None
     assert same_correlation.json() == first_body
@@ -914,7 +914,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
         env,
         "/news/broadcast",
         {**body, "correlation_id": corr2},
-        key=f"broadcast-new-{uuid4()}",
+        key=f"broadcast-new-{uuid4()}", admin=True,
     )
     assert fresh.status_code == 200, fresh.text
     fresh_body = fresh.json()
@@ -924,7 +924,7 @@ def test_broadcast_replay_and_correlation_dedupe_skip_events_deliveries_and_bots
     assert _events("news.broadcasted") == 2
     assert len(calls) == 2
 
-    conflict = _post(env, "/news/broadcast", {**body, "channel": "LOCAL"}, key=key)
+    conflict = _post(env, "/news/broadcast", {**body, "channel": "LOCAL"}, key=key, admin=True)
     assert conflict.status_code == 409, conflict.text
     assert _table_count("news_deliveries") == 4
     assert _events("news.broadcasted") == 2
@@ -1442,8 +1442,8 @@ def test_legacy_requests_without_key_keep_repeat_semantics(env):
         "visibility_level": "NORMAL",
         "limit_users": 100,
     }
-    b1 = _post(env, "/news/broadcast", no_key_body)
-    b2 = _post(env, "/news/broadcast", no_key_body)
+    b1 = _post(env, "/news/broadcast", no_key_body, admin=True)
+    b2 = _post(env, "/news/broadcast", no_key_body, admin=True)
     assert b1.status_code == 200 and b2.status_code == 200
     assert b1.json()["event_id"] != b2.json()["event_id"]
     assert b1.json()["delivered"] == 3
