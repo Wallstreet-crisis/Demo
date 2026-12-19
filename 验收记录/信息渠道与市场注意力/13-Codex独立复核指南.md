@@ -76,4 +76,6 @@
 
 ## 5. 本轮 Lead 对抗性审计（非独立）
 
-独立审计子代理本轮因 provider QUOTA 429 未能运行（累计 3 次）；Lead 补写 `backend/tests/test_news_independent_audit_round26.py`（**4 passed / 19.24s**）：免费公开重复 key 永不再产生收件/周期/订单；10 个不同陌生来源共享 1 个周期且每周期最多读 3 组；私人手动转发不受压制、同源付费推广被拦且攻击者仍付 25% 被拦费；旧 `/news/propagate` 免费路径只到 followers（无 follower 0 收件，1 follower 只 1 收件），不是免费全服。该文件**不能替代**外部独立审计，请按 §3 继续审计。
+独立审计子代理自 round 1 起多次尝试（`history-memory` 5 次、`legacy-guard` 1 次）均因 provider **QUOTA 429** 无法启动（累计 6 次，跨 6 个 goal rounds）；Lead 补写 `backend/tests/test_news_independent_audit_round26.py`（**4 passed / 19.24s**）：免费公开重复 key 永不再产生收件/周期/订单；10 个不同陌生来源共享 1 个周期且每周期最多读 3 组；私人手动转发不受压制、同源付费推广被拦且攻击者仍付 25% 被拦费；旧 `/news/propagate` 免费路径只到 followers（无 follower 0 收件，1 follower 只 1 收件），不是免费全服。该文件**不能替代**外部独立审计，请按 §3 继续审计。
+
+**阻塞状态（round 6）**：上述 QUOTA 429 条件在连续多轮保持不变，外部独立反向审计无法在本会话启动；因此该目标项标记为外部阻塞，需恢复子代理配额或由外部审计者按 §3 执行。其余产品/测试/验收/根文档交付已完成，最终全量 `3d156ac` 1307 passed / 0 failed。
