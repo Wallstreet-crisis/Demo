@@ -193,3 +193,65 @@ def test_private_manual_forward_survives_suppression_but_paid_promotion_is_block
     # Suppression blocked the paid promotion and the usage is auditable.
     row = h.query("SELECT spent_cents FROM news_economy_suppressions WHERE suppression_id = ?", (sup["suppression_id"],))[0]
     assert row["spent_cents"] == 500
+
+
+def test_old_free_propagate_reaches_only_followers_not_all_bots(timed_news_room, monkeypatch):
+    """Legacy `/news/propagate` without spend_cash must not be a free full-server
+    broadcast: no followers -> 0 deliveries; followers -> only those accounts."""
+    assert_timing_mode("timed")
+    monkeypatch.setenv("IF_NEWS_ATTENTION_CYCLE_MIN", "10")
+    monkeypatch.setenv("IF_NEWS_ATTENTION_CYCLE_MAX", "10")
+    monkeypatch.setenv("IF_NEWS_NATURAL_FORWARD_PROBABILITY", "0")
+    random.seed(20261219)
+    h = timed_news_room(
+        "audit-old-free", players={"alice": 100_000.0, "host": 100_000.0}, clock=t(0)
+    )
+    _card, variant = h.create_material(actor="alice", at=t(0), symbol="BLUEGOLD", text=DOWN, direction="DOWN")
+    with h.env.room_scope(h.room):
+        from ifrontier.infra.sqlite import news as news_db
+
+        for bot in ("bot:ret:1", "bot:ret:2", "bot:ret:3"):
+            news_db.create_user(bot)
+    # No followers yet: legacy free propagate delivers to nobody (not all bots).
+    no_follow = h.env.request(
+        "POST",
+        "/news/propagate",
+        room=h.room,
+        actor="user:alice",
+        headers={"Idempotency-Key": "audit-old-free-none"},
+        json={"variant_id": variant, "from_actor_id": "alice", "limit": 50, "request_id": "audit-old-free-none"},
+    ).json()
+    assert no_follow["delivered"] == 0
+    for at in (6, 16, 40, 70):
+        h.set_clock(t(at))
+        h.tick_at(t(at), limit=400)
+    assert h.query("SELECT COUNT(*) AS c FROM news_deliveries WHERE variant_id = ?", (variant,))[0]["c"] == 0
+    assert h.reaction_tasks() == []
+    assert h.bot_orders() == []
+
+    # One follower: free propagate reaches only that account, not the other bots.
+    with h.env.room_scope(h.room):
+        news_db.follow("bot:ret:2", "user:alice")
+        # Legacy `/news/propagate` resolves the request's short actor id
+        # ("alice") in some paths; record the same followee alias too.
+        news_db.follow("bot:ret:2", "alice")
+    h.set_clock(t(100))
+    followed = h.env.request(
+        "POST",
+        "/news/propagate",
+        room=h.room,
+        actor="user:alice",
+        headers={"Idempotency-Key": "audit-old-free-one"},
+        json={"variant_id": variant, "from_actor_id": "alice", "limit": 50, "request_id": "audit-old-free-one"},
+    ).json()
+    assert followed["delivered"] == 1
+    for at in (106, 120, 160, 200):
+        h.set_clock(t(at))
+        h.tick_at(t(at), limit=500)
+    recipients = [
+        row["to_player_id"]
+        for row in h.query("SELECT to_player_id FROM news_deliveries WHERE variant_id = ?", (variant,))
+    ]
+    assert recipients == ["bot:ret:2"], f"unexpected free-propagate recipients: {recipients}"
+    assert h.reaction_tasks()
+    assert len(h.reaction_tasks()) == 1

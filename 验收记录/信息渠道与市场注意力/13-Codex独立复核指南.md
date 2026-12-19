@@ -58,7 +58,7 @@
 | 多进程 SQLite/kill -9/半提交 | 未实测；仅暂停/重启/幂等 | 隔离进程强杀后重启，检查重复订单/重复收费/覆盖 |
 | 旧 operator/模块级全局多房状态 | timed 已测隔离；legacy 未全清 | 两房并发走 legacy `/news/propagate`/broadcast，核对 runner/任务/收件归属 |
 | 联盟/阶级完整实跑 | 预算公式行 + 单样本；未穷举 50k/200k/1M × 5 档 × 13 人 | 用实验脚本扩展到多身份/多轮；核对 65 预算只拦 13 条（16.7%）是否仍成立 |
-| 世界战未逐条 timed 映射 | 本轮 timed 已覆盖核心链 + 假战争新闻/旧闻再推不新事实/销毁凭证 409；提前卖未成交/误反应/失效引导不复活/延迟到达/后续条件仍主要靠旧 formal | 继续把剩余分支逐条迁入 timed |
+| 世界战未逐条 timed 映射 | timed 已覆盖核心链、假新闻/旧闻再推/销毁 409、开战前高价 SELL 未成交、假新闻仅市场误反应；失效引导由 M1 `test_news_bot_guidance` 覆盖（legacy 引导路径）；延迟到达/后续条件/旧闻后引导仍待迁入 | 继续映射剩余分支；不要把 legacy 引导结论当作 timed 世界大战全覆盖 |
 | Hosted Agent prompt 无 token/字符预算 | 实测 10 公开+10 私人+5 新闻（600 字）≈26,606 字符/6,677 tokens；无未收到内容泄露；`user_hosting_agent.py` 是用户 WIP，未改 | 见 14；评估在 prompt 前加预算/正文截断；不要在未确认时覆盖 WIP |
 | 10k 收件规模性能 | 候选查询加索引后 p50 49.6ms（原 123.4ms），无 TEMP B-TREE；reader context 402ms；tick 40 个到期任务 p50 2.6s；DB 10k 行约 10.98MB；见 08 §2.1/`experiments/stability_bench.json` | 复核 `EXPLAIN QUERY PLAN` 与 `test_news_scale_round26.py`；继续压 100k/长时间/多进程 |
 | 100k 收件规模性能 | 候选查询 p50 45.6ms（与 10k 基本持平）；DB 99.0MB；reader context **2,046.8ms**（100k 行扫描）；tick 40 任务 3.1s；见 08/`stability_bench_100k.json` | 复核候选有界性；评估 reader context/历史扫描缓存/索引；仍缺小时级/多进程/kill -9 |
@@ -75,4 +75,4 @@
 
 ## 5. 本轮 Lead 对抗性审计（非独立）
 
-独立审计子代理本轮因 provider QUOTA 429 未能运行；Lead 补写 `backend/tests/test_news_independent_audit_round26.py`（3 passed / 14.00s）：免费公开重复 key 永不再产生收件/周期/订单；10 个不同陌生来源共享 1 个周期且每周期最多读 3 组；私人手动转发不受压制、同源付费推广被拦且攻击者仍付 25% 被拦费。该文件**不能替代**外部独立审计，请按 §3 继续审计。
+独立审计子代理本轮因 provider QUOTA 429 未能运行（累计 3 次）；Lead 补写 `backend/tests/test_news_independent_audit_round26.py`（**4 passed / 19.24s**）：免费公开重复 key 永不再产生收件/周期/订单；10 个不同陌生来源共享 1 个周期且每周期最多读 3 组；私人手动转发不受压制、同源付费推广被拦且攻击者仍付 25% 被拦费；旧 `/news/propagate` 免费路径只到 followers（无 follower 0 收件，1 follower 只 1 收件），不是免费全服。该文件**不能替代**外部独立审计，请按 §3 继续审计。

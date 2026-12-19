@@ -44,6 +44,29 @@ def test_timed_world_war_fact_to_bot_orders(tmp_path, monkeypatch):
         gamma = bought["world-war authorization gamma"]
         delta = bought["world-war authorization delta"]
 
+        # Alice's bearish expression is a resting SELL limit far above market
+        # (shorting is unsupported); seed the initial holding as a fixture and
+        # place the real order before the war.  It must stay OPEN/unfilled even
+        # though the war turns the market into sellers.
+        with env.room_scope(room):
+            from ifrontier.infra.sqlite.db import get_connection
+
+            conn = get_connection()
+            with conn:
+                conn.execute(
+                    "INSERT INTO positions(account_id, symbol, quantity) VALUES ('user:alice', 'NEURALINK', 300.0) "
+                    "ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = excluded.quantity"
+                )
+        resting = env.request(
+            "POST",
+            "/orders/limit",
+            room=room,
+            actor="user:alice",
+            expect=200,
+            json={"player_id": "alice", "symbol": "NEURALINK", "side": "SELL", "price": 1000.0, "quantity": 300.0},
+        ).json()["order_id"]
+        assert _one(room, "SELECT status FROM orders WHERE order_id = ?", (resting,)) == {"status": "OPEN"}
+
         # Consume the first authorization at real clock t=50: fact, plot,
         # publication and authored scenario card are committed; reactions and
         # delivery plans are durable delayed tasks in timed mode.
@@ -90,6 +113,13 @@ def test_timed_world_war_fact_to_bot_orders(tmp_path, monkeypatch):
         assert traces >= 1, "delayed bot judgment ran on the authored war card"
         orders = _count(room, "SELECT COUNT(*) AS n FROM orders WHERE account_id LIKE 'bot:%'")
         assert orders >= 1, "bot judgment produced a real order (not a fake receipt)"
+        assert _one(room, "SELECT status, quantity_remaining FROM orders WHERE order_id = ?", (resting,)) == {
+            "status": "OPEN",
+            "quantity_remaining": 300.0,
+        }, "the pre-war resting sell must remain unfilled under the war sell pressure"
+        assert _one(room, "SELECT quantity FROM positions WHERE account_id='user:alice' AND symbol='NEURALINK'") == {
+            "quantity": 300.0
+        }
         # War history exists and a second war is a distinct occurrence; a
         # destroyed/voided authorization creates no fact.
         destroyed = env.request(
@@ -178,9 +208,18 @@ def test_timed_fake_war_news_old_war_rerun_and_voided_card_create_no_new_facts(t
         h.set_clock(EPOCH + timedelta(seconds=10))
         effect = _consume(env, room, alpha["instance_id"], key=f"timed-fake-war1-{uuid4().hex[:8]}").json()["world_effect"]
         assert effect["occurred_fact_key"] == "world:war:1:began"
-        for at in (60, 90):
+        for at in (30, 60, 90):
             h.set_clock(EPOCH + timedelta(seconds=at))
             h.tick_at(EPOCH + timedelta(seconds=at), limit=800)
+        # The fake headline can still cause ordinary market *attention*
+        # (traces/orders), but it must not create world history; the real fact
+        # comes from the consumed authorization, not from the headline.
+        assert _count(
+            room,
+            "SELECT COUNT(*) AS n FROM market_reaction_traces WHERE variant_id = ? AND role='trader'",
+            (fake_variant,),
+        ) >= 1, "fake war headline should be judged as market news and confined to market"
+        assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE fact_key='world:war:1:began'") == 1
         assert _count(room, "SELECT COUNT(*) AS n FROM world_fact_records WHERE status='OCCURRED'") == 1
         assert _count(room, "SELECT COUNT(*) AS n FROM world_plot_instances") == 1
         assert _count(room, "SELECT COUNT(*) AS n FROM events WHERE event_type='world.action.executed'") == 1
