@@ -707,6 +707,18 @@ def forward_manual(
                     visible_root=visible_root,
                 )
         created_edges: List[Dict[str, Any]] = []
+        # F-审计/round 26: the per-variant edge cap must also bound MANUAL
+        # forwarding across *different* request keys.  Without this check a
+        # client could clone the same material to the same/different targets
+        # with fresh keys and grow unbounded edges/receipts.  Replayed keys are
+        # returned earlier by idempotency and are not counted again.
+        current_edges = flow_db.count_edges_for_variant(variant_id)
+        if current_edges + len(targets) > max_natural_edges_per_variant():
+            raise NewsFlowError(
+                "forward edge limit reached for this variant",
+                status_code=409,
+                code="EDGE_LIMIT",
+            )
         for target in targets:
             if key is not None:
                 edge_id = f"fwd:{uuid5(NAMESPACE_URL, f'ifrontier:news-forward:manual:{_room_id()}:{actor_norm}:{key}:{variant_id}:{target}')}"

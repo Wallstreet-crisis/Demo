@@ -52,7 +52,7 @@
 | 非默认 cohort 策略/默认全 HOLD | 默认 6 cohort 仍 `conflict_hold`；first/latest 仅测试自定义 cohort | 审计是否要求默认生产 cohort 直接分配不同策略；当前未做 |
 | 查验失败关闭无自动退款、覆盖更新失败仅日志 | 05/12 已记录 | 接受后撤读取权/改链，到期查询应 409 且钱未退；评估是否需退款任务 |
 | 旧 legacy 即时路径/直接 service 查验同步 | 兼容旧测试/脚本 | 用 timed HTTP 验证延迟；确认没有生产路由走 legacy 免费全服 |
-| 手工转发不同 key 绕 200 边上限 | 上轮残余；本轮未修 | 多 key 转发同一 variant/目标，记录边数/上限；重复来稿不增注意力但边/回执可能增加 |
+| 手工转发不同 key 绕 200 边上限 | **已修**：`forward_manual` 检查 `当前变体总边数 + 本次目标数 > 200` → 409 `EDGE_LIMIT`；幂等重放不计；测试见 `test_news_stability_round26.py` | 复核：cap=4 下 4 条后第 5 新 key 应 409；旧 key 重放 200 且边数不变；并发同/不同 key 仍需审计 |
 | `_excluded_targets`/历史扫描/大表性能 | 上轮残余；本轮新增候选/收件索引与上限 | 构造 10k+ 收件/历史，测候选查询/自然目标查询耗时与扫描行数 |
 | 多进程 SQLite/kill -9/半提交 | 未实测；仅暂停/重启/幂等 | 隔离进程强杀后重启，检查重复订单/重复收费/覆盖 |
 | 旧 operator/模块级全局多房状态 | timed 已测隔离；legacy 未全清 | 两房并发走 legacy `/news/propagate`/broadcast，核对 runner/任务/收件归属 |

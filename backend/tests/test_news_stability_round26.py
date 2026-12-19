@@ -118,3 +118,41 @@ def test_two_rooms_do_not_share_attention_tasks_orders_or_budget(timed_news_room
     assert len(a.reaction_tasks()) == 1 and len(b.reaction_tasks()) == 1
     assert not a.query("SELECT 1 FROM news_deliveries WHERE variant_id = ?", (vb,))
     assert not b.query("SELECT 1 FROM news_deliveries WHERE variant_id = ?", (va,))
+
+
+def test_manual_forward_different_request_keys_cannot_bypass_variant_edge_cap(timed_news_room, monkeypatch):
+    assert_timing_mode("timed")
+    monkeypatch.setenv("IF_NEWS_ATTENTION_CYCLE_MIN", "10")
+    monkeypatch.setenv("IF_NEWS_ATTENTION_CYCLE_MAX", "10")
+    monkeypatch.setenv("IF_NEWS_NATURAL_FORWARD_PROBABILITY", "0")
+    monkeypatch.setenv("IF_NEWS_NATURAL_MAX_EDGES_PER_VARIANT", "4")
+    random.seed(20261219)
+    h = timed_news_room(
+        "stability-edge-cap",
+        players={"alice": 100_000.0, "host": 100_000.0},
+        clock=t(0),
+    )
+    _card, variant = h.create_material(
+        actor="alice", at=t(0), symbol="BLUEGOLD", text="BREAKING: BLUEGOLD 兑付暂停。", direction="DOWN"
+    )
+    # Four fresh-key manual edges consume the cap (one target each).
+    for idx in range(4):
+        _forward(h, variant, [f"bot:ret:{(idx % 3) + 1}"], f"cap-{idx}")
+    edges = h.query("SELECT COUNT(*) AS c FROM news_forward_edges WHERE variant_id = ?", (variant,))[0]["c"]
+    assert edges == 4
+    # A fifth fresh key is rejected; a replay of an earlier key stays idempotent
+    # and does not add an edge even though the cap is now full.
+    rejected = h.env.request(
+        "POST",
+        "/news/forward",
+        room=h.room,
+        actor="user:alice",
+        headers={"Idempotency-Key": "cap-5"},
+        json={"variant_id": variant, "to_player_ids": ["bot:ret:1"], "request_key": "cap-5"},
+        expect=409,
+    )
+    assert rejected.json().get("detail")
+    replay = _forward(h, variant, ["bot:ret:1"], "cap-0")
+    assert replay["count"] >= 1
+    edges_after = h.query("SELECT COUNT(*) AS c FROM news_forward_edges WHERE variant_id = ?", (variant,))[0]["c"]
+    assert edges_after == 4
