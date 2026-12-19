@@ -1,9 +1,9 @@
-﻿scenario,channel,broadcast_delivered,deliveries_to_bots,effective_receipts,read_bots,judged_bots,traces,bot_orders,bot_fills,first_read_latency_s,first_judged_latency_s,attacker_cash_delta,defender_cash_delta,suppression_reserved_cents,suppression_spent_cents,suppression_refunded_cents,suppression_blocked,promotion_id,suppression_id,suppression_budget_cash,attackers,defense_budget_cash,per_source_budget_cash,suppression_ids
-free_public-1,free_public,0,0,0,0,0,0,0,0,,,0.0,0.0,0,0,0,0,,,,,,,
-stranger_private-1,stranger_private,,6,6,6,6,6,4,3,10.0,34.0,0.0,0.0,0,0,0,0,,,,,,,
-contact_private-1,contact_private,,6,6,0,6,6,4,3,,34.0,0.0,0.0,0,0,0,0,,,,,,,
-paid_promotion-1,paid_promotion,,6,6,0,6,6,3,2,,12.0,-30.0,0.0,0,0,0,0,nep_8cb6e65b0bf64dc18801f72f22b3e95e,,,,,,
-paid_plus_suppression-10,paid_plus_suppression,,4,4,0,4,4,4,3,,12.0,-22.5,-10.0,1000,1000,0,2,nep_25209dde6eec46b7ac1bce8d5d204695,nes_034acbe2e1d347c1bc5a123849122a19,10.0,,,,
-paid_plus_suppression-65,paid_plus_suppression,,0,0,0,0,0,0,0,,,-7.5,-65.0,6500,3000,0,6,nep_5674ee210bec4d528d42ef598a976cce,nes_e8c42f4fb8e141af839051b6b1f8ffe5,65.0,,,,
-counter_evidence-1,counter_evidence,,12,12,0,12,6,0,0,,12.0,-60.0,0.0,0,0,0,0,,,,,,,
-coalition_budget_65-1,coalition_budget_65,,65,65,0,64,64,52,21,,12.0,-341.25,-65.0,6500,6500,0,13,,,,13,65.0,5.0,"['nes_197e6ab270c3488abda21bc942b4a759', 'nes_8d1e8b8df8574ecb94620558ca01b842', 'nes_e14d21250b3d4663ad9cf157312a2845', 'nes_2915f9070826419c90f3b1e2f6a9d612', 'nes_c194b4cded0a41b184e898acf1d5db7e', 'nes_adf9049f9d404b369abdeefe3d9fbbe0', 'nes_2f705d245ea94e509b05991d1d892ccd', 'nes_2349aba5017a4b7ea403f34a3d055c27', 'nes_2f3ff5c73c0f4d88895ded1210b732ee', 'nes_4be595ecb8544a26adafd6c73d2c66f3', 'nes_7441cafa907541528f2d751c3d4bd29a', 'nes_16a3c302065a49eca15f1bfbaee696ee', 'nes_ee2d44e5d8f0457182b624f74c556913']"
+﻿scenario,channel,broadcast_delivered,deliveries_to_bots,effective_receipts,read_bots,judged_bots,traces,bot_orders,bot_fills,first_read_latency_s,first_judged_latency_s,attacker_cash_delta,defender_cash_delta,suppression_reserved_cents,suppression_spent_cents,suppression_refunded_cents,suppression_blocked,promotion_id,suppression_id,suppression_budget_cash,attackers,defense_budget_cash,per_source_budget_cash,suppression_ids,reaction_task_statuses,claimed_reactions
+free_public-1,free_public,0,0,0,0,0,0,0,0,,,0.0,0.0,0,0,0,0,,,,,,,,,
+stranger_private-1,stranger_private,,6,6,6,6,6,5,4,10.0,34.0,0.0,0.0,0,0,0,0,,,,,,,,,
+contact_private-1,contact_private,,6,6,0,6,6,4,3,,34.0,0.0,0.0,0,0,0,0,,,,,,,,,
+paid_promotion-1,paid_promotion,,6,6,0,6,6,4,3,,12.0,-30.0,0.0,0,0,0,0,nep_ef8a2ff05abe4dc0989f0ac90903307d,,,,,,,,
+paid_plus_suppression-10,paid_plus_suppression,,4,4,0,4,4,2,0,,12.0,-22.5,-10.0,1000,1000,0,2,nep_a7c346446d1b4208834b2aa84b358626,nes_86cc37a318e5473083284efabc697652,10.0,,,,,,
+paid_plus_suppression-65,paid_plus_suppression,,0,0,0,0,0,0,0,,,-7.5,-65.0,6500,3000,0,6,nep_8ee295a23d41425ab84e6e24138af939,nes_0f593a700799469fb5d6af812508b4ff,65.0,,,,,,
+counter_evidence-1,counter_evidence,,12,12,0,12,6,0,0,,12.0,-60.0,0.0,0,0,0,0,,,,,,,,,
+coalition_budget_65-1,coalition_budget_65,,65,65,0,65,65,52,21,,12.0,-341.25,-65.0,6500,6500,0,13,,,,13,65.0,5.0,"['nes_231963793c0d4cc09966dca09d69b370', 'nes_d4826fffd917476d84f3ab228d26dfd8', 'nes_697256bef0054fcb875e0012ac64a020', 'nes_e40fcca60e1d4aa7982341f798ec5638', 'nes_37586a292753400f8cdb94d2bc5f1415', 'nes_62662ec1253045a2828baf3884b81a06', 'nes_275a61fef61143b1814a54e98e6fa972', 'nes_15b5a7d516654515bce26d812536a32e', 'nes_78a167056ba8479b951b8c1d45f449fe', 'nes_d18658321d9a4b1381f8c2e6e9f1c37a', 'nes_2f5505cf14fc4f9d9b38c5c35e02deed', 'nes_b7515356cb6144a5a78d0fee462ceb2b', 'nes_33afafaf455d4240be1e572e286ad67c']",{'DONE': 65},[]

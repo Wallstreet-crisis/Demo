@@ -338,7 +338,24 @@ def _scenario(
             sup = _suppress(h, defender, source, 5.0, f"{tag}-sup-{idx}")
             extra.setdefault("suppression_ids", []).append(sup.get("suppression_id"))
             _promote(h, attacker, variant, BOTS, f"{tag}-promo-{idx}")
-        _advance(h, (6, 18, 40, 70))
+        # Slow institution cohorts can be scheduled up to ~55s after the 6s
+        # delivery (due ~61s); tick through 130s so a task claimed by a bounded
+        # tick is not left CLAIMED at the measurement point.
+        _advance(h, (6, 18, 40, 70, 100, 130))
+        extra["reaction_task_statuses"] = {
+            str(row["status"]): int(row["c"])
+            for row in h.query(
+                "SELECT status, COUNT(*) AS c FROM news_time_tasks "
+                "WHERE kind = 'NEWS_REACTION_BOT_DELIVERY' GROUP BY status"
+            )
+        }
+        extra["claimed_reactions"] = [
+            dict(row)
+            for row in h.query(
+                "SELECT task_id, status, due_at, claimed_at, attempts, payload_json "
+                "FROM news_time_tasks WHERE kind = 'NEWS_REACTION_BOT_DELIVERY' AND status = 'CLAIMED'"
+            )
+        ]
     else:
         raise ValueError(f"unknown channel {channel}")
     row = {"scenario": tag, "channel": channel, **extra}
