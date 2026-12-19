@@ -1,0 +1,68 @@
+# 13 Codex 独立复核指南（round 26）
+
+> 本文件给独立审计者/下一轮 Codex 使用；发现的问题请按最小复现提交，不要直接改产品。  
+> 工作区：`E:\GitClone\Demo`；环境：`E:\CondaEnvs\ifrontier\python.exe`；当前提交见 `git log --oneline -6`。
+
+## 1. 快速复核命令
+
+```powershell
+# 定向新验收（约 2–3 分钟）
+& E:\GitClone\Demo\pytest-tmp-check\run-pytest.cmd `
+  backend/tests/test_news_channel_policy.py `
+  backend/tests/test_news_attention_channels.py `
+  backend/tests/test_news_inspection_timed.py `
+  backend/tests/test_news_stability_round26.py `
+  backend/tests/test_world_war_timed_chain.py `
+  backend/tests/test_news_channel_convergence.py `
+  backend/tests/test_thirteen_lies_full.py `
+  backend/tests/test_thirteen_lies_min.py -q -p no:cacheprovider --tb=short
+
+# 旧基线迁移/权限（约 1 分钟）
+& E:\GitClone\Demo\pytest-tmp-check\run-pytest.cmd `
+  backend/tests/test_news_public_listing.py `
+  backend/tests/test_news_patch_inspection.py `
+  backend/tests/test_news_claim_billing.py `
+  backend/tests/test_news_propagation_forward.py `
+  backend/tests/test_news_propagation_natural.py `
+  backend/tests/test_news_propagation_views.py `
+  backend/tests/test_news_propagation_rooms.py -q -p no:cacheprovider --tb=short
+
+# 实验重跑（约 1 分钟；输出 CSV/JSON）
+& E:\CondaEnvs\ifrontier\python.exe backend\tools\news_channel_experiments.py `
+  --out 验收记录\信息渠道与市场注意力\experiments
+```
+
+完整全量结果与真实库指纹见 11；每个测试用隔离临时房，不触碰 `backend/data/ledger.db`。
+
+## 2. 已确认修复（不得回退）
+
+1. `3ad9da1`：普通玩家公开只写 `news.listed`；运营/系统才广播；普通/运营幂等范围分离。
+2. 陌生 `/news/forward` 不再直接排紧急反应；进入 10–30s 阅读周期、每周期 1–3 组、重复/不同 key 不增抽签。
+3. 付费曝光不被未读私人收件吞；已判同版本再推广不重复紧急判断；私人渠道不可被压制。
+4. 关注/合约私聊仍 ACTIVE；系统/剧情/业务保留授权；自然起点需有效曝光或阅读。
+5. 查验 HTTP 接受后 6–12s 才完成，结果查询完成前 202 无内容；暂停/重启/幂等；四条真实时间线。
+6. `thirteen_lies` 迁移到运营强制广播 + 房间 runner；未回退 `3ad9da1`。
+7. timed 世界大战从真实黑市/库存/销毁/消耗到事实/剧情/投递/延迟判断/订单。
+
+## 3. 仍需独立审计的高风险点
+
+| 风险 | 现状 | 最小复现建议 |
+| --- | --- | --- |
+| 免费陌生转发仍可让 6 个 bot 在 10–34s 后交易 | 注意力机制使然；每 bot 只有一个候选时仍会读 | 给 bot 同时发 5+ 不同源来稿，检查只读 2 组/周期与剩余顺延；不能仅凭“最终有交易”判缺陷 |
+| 非默认 cohort 策略/默认全 HOLD | 默认 6 cohort 仍 `conflict_hold`；first/latest 仅测试自定义 cohort | 审计是否要求默认生产 cohort 直接分配不同策略；当前未做 |
+| 查验失败关闭无自动退款、覆盖更新失败仅日志 | 05/12 已记录 | 接受后撤读取权/改链，到期查询应 409 且钱未退；评估是否需退款任务 |
+| 旧 legacy 即时路径/直接 service 查验同步 | 兼容旧测试/脚本 | 用 timed HTTP 验证延迟；确认没有生产路由走 legacy 免费全服 |
+| 手工转发不同 key 绕 200 边上限 | 上轮残余；本轮未修 | 多 key 转发同一 variant/目标，记录边数/上限；重复来稿不增注意力但边/回执可能增加 |
+| `_excluded_targets`/历史扫描/大表性能 | 上轮残余；本轮新增候选/收件索引与上限 | 构造 10k+ 收件/历史，测候选查询/自然目标查询耗时与扫描行数 |
+| 多进程 SQLite/kill -9/半提交 | 未实测；仅暂停/重启/幂等 | 隔离进程强杀后重启，检查重复订单/重复收费/覆盖 |
+| 旧 operator/模块级全局多房状态 | timed 已测隔离；legacy 未全清 | 两房并发走 legacy `/news/propagate`/broadcast，核对 runner/任务/收件归属 |
+| 联盟/阶级完整实跑 | 预算公式行 + 单样本；未穷举 50k/200k/1M × 5 档 × 13 人 | 用实验脚本扩展到多身份/多轮；核对 65 预算只拦 13 条（16.7%）是否仍成立 |
+| 世界战未逐条 timed 映射 | 旧 formal legacy 覆盖较多；本轮 timed 核心链 | 将“提前卖未成交/误反应/假新闻/失效引导不复活/旧闻再推”逐条迁入 timed 测试 |
+| `news_time_scenario_support` 2800 行拆分 | 未做 | 按模型/驱动/报告拆模块，保留入口兼容 |
+| 长期运行 p50/p95/max、内存、DB 体积 | 未测；仅稳定性测试 | 独立压测工具跑小时级/万级历史，输出曲线 |
+
+## 4. 审计产出要求
+
+- 新测试只放 `backend/tests/test_news_independent_audit*.py`；隔离房/只读优先；发现问题给 Lead/owner 最小复现、期望/实际、最近提交。
+- 不修改产品代码、不提交真实库/用户 WIP；不删除/放宽旧断言；迁移必须说明原因并保留安全断言。
+- 审计结论请追加到本文件 §3 或新 `验收记录/信息渠道与市场注意力/13-审计发现-*.md`。
