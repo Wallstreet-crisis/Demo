@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -11,6 +12,9 @@ from news_time_support import t, timed_news_room
 from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite import news_flow as flow_db
 from ifrontier.services import news_promotion, news_suppression, news_time
+from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
+from ifrontier.services.market_analytics import get_market_trends
+from market_reaction_support import cohort
 
 BOT_A = "bot:ret:1"
 BOT_B = "bot:ret:2"
@@ -313,3 +317,75 @@ def test_paid_repeat_after_judgment_does_not_retrigger_urgent_reaction(timed_new
         (variant, BOT_A),
     )
     assert paid[0]["c"] >= 1
+
+
+def test_default_cohort_conflict_strategies_are_deterministic_and_distinct(timed_news_room, monkeypatch):
+    """M2.3: first-arrival, latest-arrival and conflict-hold cohorts disagree on
+    the same conflicting material without LLM calls or hidden truth."""
+    assert_timing_mode("timed")
+    monkeypatch.setenv("IF_NEWS_NATURAL_FORWARD_PROBABILITY", "0")
+    monkeypatch.setenv("IF_NEWS_BOT_REACTION_DELAY_MIN", "12")
+    monkeypatch.setenv("IF_NEWS_BOT_REACTION_DELAY_MAX", "12")
+    random.seed(20261219)
+    h = timed_news_room(
+        "attn-styles",
+        players={"alice": 200_000.0, "host": 100_000.0},
+        clock=t(0),
+    )
+    engine = h.engine
+    runner = CommonBotEmergencyRunner(
+        news=engine.news_service,
+        event_store=engine.event_store,
+        market_data_provider=lambda symbols: get_market_trends(symbols=symbols),
+        cohorts=[
+            replace(cohort("hold", "bot:ret:1", persona="retail", judgment_mode="follow"), conflict_hold=True, attention_style="conflict_hold"),
+            replace(
+                cohort("first", "bot:inst:1", persona="institution", judgment_mode="follow", rumor_sensitivity=0.65, risk_appetite=1.15),
+                conflict_hold=True,
+                attention_style="first_arrival",
+            ),
+            replace(
+                cohort("latest", "bot:inst:2", persona="institution", judgment_mode="follow", rumor_sensitivity=0.7, risk_appetite=0.7),
+                conflict_hold=True,
+                attention_style="latest_arrival",
+            ),
+        ],
+    )
+    engine.commonbot_emergency_runner = runner
+    engine.news_tick_engine._commonbot_emergency_runner = runner
+    from ifrontier.app import api as api_module
+
+    monkeypatch.setattr(api_module, "_commonbot_emergency_runner", runner)
+    card, first = h.create_material(
+        actor="host",
+        at=t(0),
+        symbol="BLUEGOLD",
+        text="BREAKING: BLUEGOLD 主干线路中断，兑付暂停，市场预期恶化。",
+        direction="DOWN",
+    )
+    h.http_broadcast(first)
+    h.set_clock(t(5))
+    second = h.create_variant(
+        card,
+        actor="host",
+        at=t(5),
+        parent_variant_id=first,
+        text="BREAKING: BLUEGOLD 主干线路正常，兑付正常，市场预期改善。",
+        direction="UP",
+    )
+    h.http_broadcast(second)
+    # t=17: both versions are visible; the first judgment runs for v1 (due 12)
+    # and v2 (due 17).
+    for at in (12, 17, 30):
+        h.set_clock(t(at))
+        h.tick_at(t(at), limit=300)
+    by_account: dict[str, list[dict]] = {}
+    for order in h.bot_orders():
+        by_account.setdefault(order["account_id"], []).append(order)
+    # Conflict-hold cohort stays flat; first-arrival follows the first (DOWN)
+    # version; latest-arrival follows the newest (UP) version.
+    assert by_account.get("bot:ret:1", []) == []
+    first_orders = by_account.get("bot:inst:1", [])
+    latest_orders = by_account.get("bot:inst:2", [])
+    assert first_orders and all(o["side"] == "SELL" for o in first_orders)
+    assert latest_orders and all(o["side"] == "BUY" for o in latest_orders)

@@ -64,6 +64,12 @@ class CommonBotCohortConfig:
     conflict_hold: bool = True
     conflict_hold_threshold: float = 0.55
     conflict_hold_bias_floor: float = 0.18
+    # Design 28 / M2.3: cheap, deterministic same-source conflict strategies.
+    # "conflict_hold" (default) keeps all received versions for the existing
+    # conflict-hold rule; "first_arrival" / "latest_arrival" compare only the
+    # earliest/latest received version of the trigger's source group so that
+    # different cohorts can disagree without reading hidden truth or LLM calls.
+    attention_style: str = "conflict_hold"
 
 
 @dataclass(frozen=True)

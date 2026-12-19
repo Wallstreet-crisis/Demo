@@ -954,6 +954,26 @@ def process_scheduled_reaction(runner: Any, task: Any, now: Any = None) -> Dict[
     covered_now = [
         str(m.get("variant_id") or "") for m in group_materials if m.get("variant_id")
     ]
+    # Design 28 / M2.3: cheap deterministic conflict behavior differences.  A
+    # cohort configured as "first_arrival" only compares the earliest received
+    # version of this source group; "latest_arrival" only compares the newest.
+    # They never inspect hidden truth or call an LLM; all other groups remain
+    # visible evidence.  The default "conflict_hold" keeps the existing rule
+    # (and therefore the existing counter-evidence acceptance tests).
+    attention_style = str(getattr(cohort, "attention_style", "conflict_hold") or "conflict_hold").strip().lower()
+    if attention_style in {"first_arrival", "latest_arrival"} and len(group_materials) > 1:
+        def _arrival_key(material: Dict[str, Any]) -> tuple[str, str]:
+            return (
+                str(material.get("delivered_at") or material.get("actionable_at") or ""),
+                str(material.get("variant_id") or ""),
+            )
+
+        chosen = min(group_materials, key=_arrival_key) if attention_style == "first_arrival" else max(group_materials, key=_arrival_key)
+        chosen_group = _material_source_group(chosen)
+        materials = [
+            m for m in materials if _material_source_group(m) != chosen_group
+        ]
+        materials.append(chosen)
 
     # O(1) deterministic state lookup: exact version and material fingerprint.
     state = sched.load_reaction_state(account_id=account_id, source_group=source_group)
