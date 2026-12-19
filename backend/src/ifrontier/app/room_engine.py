@@ -93,6 +93,11 @@ class RoomEngine:
 
             _ensure_news_time_schema()
 
+            # 1.06 Round 25 viral propagation/first-receipt ledger tables.
+            from ifrontier.infra.sqlite.news_flow import ensure_schema as _ensure_news_flow_schema
+
+            _ensure_news_flow_schema()
+
             # 1a. Ensure the additive world-fact / plot-instance tables exist
             # before any write transaction (idempotent; also covers rooms whose
             # schema predates the explicit init_schema migration) so consuming
