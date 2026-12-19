@@ -45,6 +45,7 @@ for _path in (str(SRC), str(TESTS)):
         sys.path.insert(0, _path)
 
 from room_scenario_support import EPOCH, RoomTestEnv, room_env  # noqa: E402
+from news_time_legacy import ensure_default_legacy_timing  # noqa: E402
 from room_information_steps import (  # noqa: E402
     build_pack,
     cash_transfer,
@@ -62,6 +63,11 @@ from room_information_steps import (  # noqa: E402
     submit_material,
     submit_pack,
 )
+
+# The thirteen-lies scenario uses HTTP /news/propagate and /news/broadcast and
+# reads bot orders immediately afterwards; default it to legacy timing.  A new
+# timed variant must pin `IF_NEWS_TIMING_MODE=timed` and advance the queue.
+ensure_default_legacy_timing()
 
 # ---------------------------------------------------------------------------
 # Cast and story constants

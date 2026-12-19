@@ -102,7 +102,27 @@ _ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}$")
 class RoomTestEnv(RoomObservationMixin, RoomWaitMixin):
     """One isolated test world with a real FastAPI app and real RoomManager."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        timing_mode: str = "legacy",
+    ) -> None:
+        # Old formal-room tests keep the pre-M1 immediate timing semantics.
+        # New timed tests MUST pass timing_mode="timed" (and may assert
+        # news_time.timing_mode() == "timed"); never rely on the default for
+        # new acceptance coverage.
+        normalized_mode = str(timing_mode or "legacy").strip().lower()
+        if normalized_mode in {"immediate", "legacy", "immediate_legacy"}:
+            normalized_mode = "legacy"
+        elif normalized_mode in {"timed", "time", "delayed"}:
+            normalized_mode = "timed"
+        else:
+            raise ValueError(
+                f"timing_mode must be 'legacy' or 'timed', got {timing_mode!r}"
+            )
+        self.timing_mode = normalized_mode
         self.monkeypatch = monkeypatch
         self.tmp_path = Path(tmp_path)
         self.base = self.tmp_path / "formal-rooms"
@@ -176,6 +196,15 @@ class RoomTestEnv(RoomObservationMixin, RoomWaitMixin):
         mp.setenv("IF_HOLIDAY_EVERY_DAYS", "0")
         mp.setenv("IF_HOLIDAY_LENGTH_DAYS", "0")
         mp.setenv("IF_GAME_NOW_UTC", EPOCH.isoformat())
+        mp.setenv("IF_NEWS_TIMING_MODE", self.timing_mode)
+        from ifrontier.services import news_time as news_time_service
+
+        active_timing_mode = news_time_service.timing_mode()
+        if active_timing_mode != self.timing_mode:
+            raise AssertionError(
+                "RoomTestEnv timing mismatch: requested "
+                f"{self.timing_mode!r}, active {active_timing_mode!r}"
+            )
         # Controlled test funding for formal onboarding fixtures: bootstrap
         # normally grants server-drawn castes only and rejects explicit
         # initial_cash.  This process-level flag is for the acceptance harness

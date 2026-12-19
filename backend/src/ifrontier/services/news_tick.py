@@ -26,6 +26,7 @@ from ifrontier.infra.sqlite.db import transaction
 from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
 from ifrontier.services.news import NewsService
 from ifrontier.services.game_time import economic_now, parse_time_utc
+from ifrontier.services import news_time
 from ifrontier.services.news_tick_recovery import (
     CHAIN_BROADCAST_KINDS,
     # Re-exported for existing callers/tests of this module.
@@ -324,6 +325,14 @@ class NewsTickEngine:
             # 0.9) 统一情报投递层：幂等执行私投/推广/广播；本 tick 新版本可立即进入首步。
             delivery_result = await advance_engine_deliveries(self, now=now)
             spawn_events.extend(delivery_result.get("events") or [])
+            # 1.0) 到期时间任务：先结算发出/到达，再执行到期判断（机器人/MM/传播/推广等）。
+            #      同一 tick 新送达的材料可参与同刻到期判断；旧即时路径不产生调度任务。
+            time_tasks = await asyncio.to_thread(
+                self._process_news_time_tasks, now, limit
+            )
+            for due_event in time_tasks.get("events") or []:
+                if due_event is not None:
+                    spawn_events.append(due_event)
 
             return {
                 "now": now.isoformat(), 
@@ -337,7 +346,74 @@ class NewsTickEngine:
                     k: v for k, v in world_plot.items() if k != "events"
                 },
                 "deliveries": {k: v for k, v in delivery_result.items() if k != "events"},
+                "time_tasks": {
+                    k: v for k, v in time_tasks.items() if k != "events"
+                },
             }
+
+    # --- Time queue hooks (M1) ------------------------------------------------
+
+    def _process_news_time_tasks(
+        self, now: datetime, limit: int | None = None
+    ) -> Dict[str, Any]:
+        """Run best-effort tick hooks then execute due time tasks (worker thread)."""
+        if not news_time.is_timed_mode():
+            # Legacy mode keeps the historical immediate behaviour only: no
+            # delayed queue processing or M2/M3 time work is driven by ticks.
+            return {
+                "now": now.isoformat(),
+                "paused": False,
+                "skipped": "legacy",
+                "claimed": 0,
+                "completed": 0,
+                "failed": 0,
+                "deferred": 0,
+                "expired": 0,
+                "processed": [],
+                "errors": [],
+                "events": [],
+            }
+        news_time.run_tick_hooks(now)
+        handlers = news_time.default_handlers(self._commonbot_emergency_runner)
+        return news_time.process_due_tasks(now=now, handlers=handlers, limit=limit)
+
+    def pending_due_count(self, now: datetime | str | None = None) -> int:
+        """Room-clock instant of tasks that are due now (for empty-room ticks)."""
+        if not news_time.is_timed_mode():
+            return 0
+        now_dt = economic_now() if now is None else parse_time_utc(now, name="now")
+        return news_time.pending_due_count(now_dt)
+
+    async def process_due_only(
+        self, now: datetime | str | None = None, limit: int | None = None
+    ) -> Dict[str, Any]:
+        """Process only due time work; never spawns news or advances plots.
+
+        Used by ``NewsTickScheduler`` when no human presence is connected so
+        delivered materials, promotion batches and reaction deadlines do not
+        freeze in an empty room.  Returns the same event payloads as ``tick``
+        under ``events``/``spawned_events``.
+        """
+        now_dt = economic_now() if now is None else parse_time_utc(now, name="now")
+        if not news_time.is_timed_mode():
+            return {
+                "now": now_dt.isoformat(),
+                "events": [],
+                "spawned_events": [],
+                "chains": [],
+                "time_tasks": {"skipped": "legacy"},
+            }
+        time_tasks = await asyncio.to_thread(
+            self._process_news_time_tasks, now_dt, limit
+        )
+        events = [ev for ev in (time_tasks.get("events") or []) if ev is not None]
+        return {
+            "now": now_dt.isoformat(),
+            "events": events,
+            "spawned_events": [],
+            "chains": [],
+            "time_tasks": {k: v for k, v in time_tasks.items() if k != "events"},
+        }
 
     async def _advance_world_plot(self, *, now: datetime) -> Dict[str, Any]:
         """Re-evaluate world-fact plot candidates before scenario cards run.
@@ -378,13 +454,20 @@ class NewsTickEngine:
         from ifrontier.services import company_news
 
         def _publish():
+            if news_time.is_timed_mode():
+                # timed: 只记录入队，到期由 time queue 触发判断；不在此刻产生订单。
+                reactor = news_time.enqueue_reactor(
+                    self._commonbot_emergency_runner, now=now, force=True
+                )
+            else:
+                reactor = lambda event: self._commonbot_emergency_runner.maybe_react(
+                    broadcast_event=event, force=True
+                )
             return company_news.publish_ready_company_disclosures(
                 now=now,
                 news_service=self._news,
                 event_store=self._event_store,
-                reactor=lambda event: self._commonbot_emergency_runner.maybe_react(
-                    broadcast_event=event, force=True
-                ),
+                reactor=reactor,
             )
 
         try:
@@ -395,6 +478,15 @@ class NewsTickEngine:
 
         summaries: List[Dict[str, Any]] = []
         for outcome in outcomes:
+            broadcast_event = getattr(outcome, "broadcast_event", None)
+            if broadcast_event is not None:
+                news_time.notify_broadcast_hooks(
+                    broadcast_event=broadcast_event,
+                    delivered_count=int(
+                        (broadcast_event.payload or {}).get("delivered_count") or 0
+                    ),
+                    now=now,
+                )
             # A tick reports work it actually performed; already-published
             # disclosures are the normal steady-state and would otherwise flood
             # the tick result on every pass.
@@ -491,11 +583,23 @@ class NewsTickEngine:
                             **self._news_now_kwargs(self._news.deliver_variant, now),
                         )
                         spawned_events.append(deliv_ev.model_dump(mode="json"))
+                        if deliv_ev is not None:
+                            news_time.notify_delivery_hooks(
+                                delivery_event=deliv_ev, now=now
+                            )
                         
-                        # 立即触发机器人对该投递的反应
-                        emergency_events = await self._commonbot_emergency_runner.react_to_delivery(delivery_event=deliv_ev)
-                        for eev in emergency_events:
-                            spawned_events.append(eev.model_dump(mode="json"))
+                        if news_time.is_timed_mode():
+                            # timed: 先记录收件并入队，到期再判断（不在送达同刻下单）。
+                            news_time.schedule_delivery_reaction(
+                                self._commonbot_emergency_runner,
+                                delivery_event=deliv_ev,
+                                now=now,
+                            )
+                        else:
+                            # 立即触发机器人对该投递的反应
+                            emergency_events = await self._commonbot_emergency_runner.react_to_delivery(delivery_event=deliv_ev)
+                            for eev in emergency_events:
+                                spawned_events.append(eev.model_dump(mode="json"))
                             
                     if verbose:
                         _log.info("Spawned %s for %s to %d users. Bias: %s", kind, target_symbol, len(lucky_ones), impact_direction)
@@ -1051,11 +1155,21 @@ class NewsTickEngine:
                     delivered_to.append(to_player_id)
                     if deliv_ev is not None:
                         omen_events.append(deliv_ev.model_dump(mode="json"))
+                        news_time.notify_delivery_hooks(
+                            delivery_event=deliv_ev, now=now
+                        )
                     # 立即触发机器人对该投递的反应（如果是机器人）
                     if deliv_ev is not None:
-                        await self._commonbot_emergency_runner.react_to_delivery(
-                            delivery_event=deliv_ev
-                        )
+                        if news_time.is_timed_mode():
+                            news_time.schedule_delivery_reaction(
+                                self._commonbot_emergency_runner,
+                                delivery_event=deliv_ev,
+                                now=now,
+                            )
+                        else:
+                            await self._commonbot_emergency_runner.react_to_delivery(
+                                delivery_event=deliv_ev
+                            )
 
             await asyncio.to_thread(
                 news_chain_db.update_next_omen,
@@ -1132,10 +1246,23 @@ class NewsTickEngine:
                     **self._news_now_kwargs(self._news.broadcast_variant, now),
                 )
                 if broadcast_event is not None:
-                    emergency_events = self._commonbot_emergency_runner.maybe_react(
+                    news_time.notify_broadcast_hooks(
                         broadcast_event=broadcast_event,
-                        force=True,
+                        delivered_count=int(broadcasted or 0),
+                        now=now,
                     )
+                    if news_time.is_timed_mode():
+                        news_time.schedule_broadcast_reactions(
+                            self._commonbot_emergency_runner,
+                            broadcast_event=broadcast_event,
+                            now=now,
+                            force=True,
+                        )
+                    else:
+                        emergency_events = self._commonbot_emergency_runner.maybe_react(
+                            broadcast_event=broadcast_event,
+                            force=True,
+                        )
             # Mark the notification step complete so a restart cannot announce
             # the same event or run its bots a second time.
             await asyncio.to_thread(append_chain_notified, self._event_store, chain_id, now)

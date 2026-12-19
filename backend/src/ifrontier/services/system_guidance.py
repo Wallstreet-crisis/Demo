@@ -32,6 +32,8 @@ Trust chain (and why a player cannot copy it):
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -965,6 +967,156 @@ def describe_issuance(issuance: Dict[str, Any], account_id: str) -> Dict[str, An
     }
 
 
+# ---------------------------------------------------------------------------
+# M1 delayed guidance availability (market-bots)
+# ---------------------------------------------------------------------------
+
+def _mm_delay_bounds() -> Tuple[float, float]:
+    try:
+        lo = float(os.getenv("IF_NEWS_MM_GUIDANCE_DELAY_MIN") or 8.0)
+    except Exception:
+        lo = 8.0
+    try:
+        hi = float(os.getenv("IF_NEWS_MM_GUIDANCE_DELAY_MAX") or 15.0)
+    except Exception:
+        hi = 15.0
+    lo = max(0.0, lo)
+    hi = max(lo, hi)
+    return lo, hi
+
+
+def _mm_delay_seed_unit(*, issuance_id: str, account_id: str, variant_id: str) -> float:
+    raw = "|".join(
+        [
+            "mm-guidance-delay",
+            str(room_id_var.get() or ""),
+            str(issuance_id or ""),
+            str(account_id or ""),
+            str(variant_id or ""),
+        ]
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+
+def mm_guidance_delay_seconds(
+    issuance_id: str, account_id: str, *, variant_id: str = ""
+) -> float:
+    """Deterministic 8-15s delay from actual receipt; 0 in legacy mode.
+
+    The value is a pure function of the room/issuance/account, so a paused or
+    restarted process cannot resample it; it is persisted implicitly through
+    these stable identifiers and re-derived identically.
+    """
+    try:
+        from ifrontier.services.commonbot_context import timing_mode_is_legacy
+
+        if timing_mode_is_legacy():
+            return 0.0
+    except Exception:
+        pass
+    lo, hi = _mm_delay_bounds()
+    roll = _mm_delay_seed_unit(
+        issuance_id=str(issuance_id), account_id=str(account_id), variant_id=str(variant_id)
+    )
+    return round(lo + roll * (hi - lo), 3)
+
+
+def _mm_observation_at(observation: Dict[str, Any]) -> Optional[datetime]:
+    for key in ("delivered_at", "occurred_at"):
+        raw = observation.get(key)
+        if raw:
+            try:
+                return _as_utc(raw, name=key)
+            except Exception:
+                continue
+    return None
+
+
+def mm_guidance_availability(
+    issuance: Dict[str, Any], *, account_id: str, now: Any = None
+) -> Dict[str, Any]:
+    """Whether one MM guidance issuance may be applied at this quote round.
+
+    The action becomes available at ``actual observation time + deterministic
+    delay`` (8-15s timed; 0 legacy).  Before that it is ``GUIDANCE_NOT_YET_DUE``
+    and is never consumed.  At/after expiry it is ``GUIDANCE_EXPIRED`` with
+    ``missed=True``; a paused room simply stops the clock, and a restart
+    re-derives the same observation time/delay from persisted rows.
+    """
+
+    now_dt = _now_dt(now)
+    target = issuance.get("config") or {}
+    base = {
+        "issuance_id": issuance.get("issuance_id"),
+        "guidance_id": issuance.get("guidance_id"),
+        "card_id": issuance.get("card_id"),
+        "variant_id": issuance.get("variant_id"),
+        "decision": target.get("decision") or issuance.get("decision"),
+        "expires_at": issuance.get("expires_at"),
+    }
+    try:
+        expires_at = _as_utc(issuance.get("expires_at"), name="expires_at")
+    except Exception:
+        return {
+            **base,
+            "available": False,
+            "reason": "GUIDANCE_EXPIRED",
+            "missed": True,
+            "missed_reason": "INVALID_EXPIRY",
+        }
+    if now_dt >= expires_at:
+        return {
+            **base,
+            "available": False,
+            "reason": "GUIDANCE_EXPIRED",
+            "missed": True,
+            "missed_reason": "GUIDANCE_EXPIRED",
+            "expires_at": expires_at.isoformat(),
+        }
+    observation = market_maker_observation(issuance, account_id=account_id)
+    if observation is None:
+        return {**base, "available": False, "reason": "NOT_OBSERVED_BY_ROLE", "missed": False}
+    if guidance_remaining(issuance, account_id) <= 0:
+        return {**base, "available": False, "reason": "ROUNDS_EXHAUSTED", "missed": False}
+    observation_at = _mm_observation_at(observation)
+    delay = mm_guidance_delay_seconds(
+        str(issuance.get("issuance_id") or ""),
+        account_id,
+        variant_id=str(issuance.get("variant_id") or ""),
+    )
+    if observation_at is None:
+        # No parseable delivery/broadcast timestamp: do not invent a future
+        # delay; treat the gate as due now (old data compatibility).
+        effective_at = now_dt
+    else:
+        effective_at = observation_at + timedelta(seconds=float(delay))
+    entry = {
+        **base,
+        "observation": observation,
+        "observation_kind": observation.get("kind"),
+        "observation_at": observation_at.isoformat() if observation_at else None,
+        "delay_seconds": float(delay),
+        "effective_at": effective_at.isoformat(),
+        "expires_at": expires_at.isoformat(),
+    }
+    if now_dt < effective_at:
+        return {
+            **entry,
+            "available": False,
+            "reason": "GUIDANCE_NOT_YET_DUE",
+            "missed": False,
+            "remaining_seconds": (effective_at - now_dt).total_seconds(),
+        }
+    return {
+        **entry,
+        "available": True,
+        "reason": "AVAILABLE",
+        "missed": False,
+        "remaining_seconds": max(0.0, (expires_at - now_dt).total_seconds()),
+    }
+
+
 __all__ = [
     "BOT_DECISIONS",
     "BOT_ROLES",
@@ -988,6 +1140,8 @@ __all__ = [
     "guidance_state",
     "list_guidance_issuances",
     "market_maker_observation",
+    "mm_guidance_availability",
+    "mm_guidance_delay_seconds",
     "mm_target_matches",
     "parse_system_guidance",
     "public_observation",

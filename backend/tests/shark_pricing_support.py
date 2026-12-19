@@ -64,6 +64,11 @@ from ifrontier.services.news_intelligence import (
     visible_text_polarity,
 )
 from ifrontier.services.news_mutation import NewsMutationError, NewsMutationService
+from news_time_legacy import ensure_default_legacy_timing
+
+# Previous-round pricing/counterfactual experiments assert immediate bot and MM
+# reactions; default them to legacy unless a timed experiment pins timed.
+ensure_default_legacy_timing()
 
 
 # ---------------------------------------------------------------------------

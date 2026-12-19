@@ -34,6 +34,7 @@ from ifrontier.infra.sqlite import news as news_db
 from ifrontier.infra.sqlite import news_chain as news_chain_db
 from ifrontier.infra.sqlite.db import get_connection, transaction
 from ifrontier.services import scenario_rules as rules
+from ifrontier.services import news_time
 from ifrontier.services.game_time import parse_time_utc
 
 _log = get_logger(__name__)
@@ -444,11 +445,22 @@ async def broadcast_scenario_success(
     )
     if broadcast_ev:
         events.append(broadcast_ev.model_dump(mode="json"))
+        news_time.notify_broadcast_hooks(
+            broadcast_event=broadcast_ev,
+            delivered_count=int((broadcast_ev.payload or {}).get("delivered_count") or 0),
+            now=now,
+        )
         if runner is not None:
-            for emergency_event in runner.maybe_react(
-                broadcast_event=broadcast_ev, force=True
-            ):
-                events.append(emergency_event.model_dump(mode="json"))
+            if news_time.is_timed_mode():
+                # timed: record the exposure and enqueue delayed judgments.
+                news_time.schedule_broadcast_reactions(
+                    runner, broadcast_event=broadcast_ev, now=now, force=True
+                )
+            else:
+                for emergency_event in runner.maybe_react(
+                    broadcast_event=broadcast_ev, force=True
+                ):
+                    events.append(emergency_event.model_dump(mode="json"))
     return events
 
 
@@ -464,6 +476,10 @@ async def advance_delivery_boundary(
         return asyncio.run(
             runner.react_to_delivery(delivery_event=kwargs["delivery_event"])
         )
+
+    # Let the timed enqueue adapter resolve the runner from this closure so
+    # delivery plans enqueue delayed reactions instead of executing immediately.
+    _reactor.__ifrontier_runner__ = runner  # type: ignore[attr-defined]
 
     def _advance() -> Dict[str, Any]:
         return news_delivery.advance_deliveries(
@@ -601,12 +617,27 @@ async def finish_scenario_publication(
         )
         if broadcast_event is not None:
             events.append(broadcast_event.model_dump(mode="json"))
+            news_time.notify_broadcast_hooks(
+                broadcast_event=broadcast_event,
+                delivered_count=int(
+                    (broadcast_event.payload or {}).get("delivered_count") or 0
+                ),
+                now=now,
+            )
     else:
         broadcast_event = _row_to_event(broadcast_row, fallback_at=now)
     if is_alternative or broadcast_event is None:
         return events
     correlation = getattr(broadcast_event, "correlation_id", None)
     if correlation is None:
+        return events
+    if news_time.is_timed_mode():
+        # Timed recovery must enqueue the reaction even when no decision event
+        # exists yet; the stable dedupe key makes repeated recovery idempotent.
+        if runner is not None:
+            news_time.schedule_broadcast_reactions(
+                runner, broadcast_event=broadcast_event, now=now, force=True
+            )
         return events
     bot_count = await asyncio.to_thread(_count_bot_reactions, str(correlation))
     if bot_count == 0:
@@ -915,18 +946,34 @@ async def recover_chains(
                 )
                 if broadcast_event is not None:
                     events.append(broadcast_event.model_dump(mode="json"))
+                    news_time.notify_broadcast_hooks(
+                        broadcast_event=broadcast_event,
+                        delivered_count=int(
+                            (broadcast_event.payload or {}).get("delivered_count") or 0
+                        ),
+                        now=now,
+                    )
             if broadcast_required and broadcast_event is not None:
                 correlation = getattr(broadcast_event, "correlation_id", None)
                 if correlation is not None:
-                    bot_count = await asyncio.to_thread(
-                        _count_bot_reactions, str(correlation)
-                    )
-                    if bot_count == 0:
-                        reactions = runner.maybe_react(
-                            broadcast_event=broadcast_event, force=True
+                    if news_time.is_timed_mode():
+                        if runner is not None:
+                            news_time.schedule_broadcast_reactions(
+                                runner,
+                                broadcast_event=broadcast_event,
+                                now=now,
+                                force=True,
+                            )
+                    else:
+                        bot_count = await asyncio.to_thread(
+                            _count_bot_reactions, str(correlation)
                         )
-                        for reaction in reactions or []:
-                            events.append(reaction.model_dump(mode="json"))
+                        if bot_count == 0:
+                            reactions = runner.maybe_react(
+                                broadcast_event=broadcast_event, force=True
+                            )
+                            for reaction in reactions or []:
+                                events.append(reaction.model_dump(mode="json"))
             await asyncio.to_thread(append_chain_notified, event_store, chain_id, now)
         except Exception:
             _log.exception("Failed to recover chain notification for %s", chain_id)

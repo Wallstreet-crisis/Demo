@@ -299,19 +299,30 @@ class MarketMaker:
                 "decision": target.get("decision") or issuance.get("decision"),
                 "expires_at": issuance.get("expires_at"),
             }
-            expires_at = _parse_iso(issuance.get("expires_at"))
-            if expires_at is None or now >= expires_at:
-                info["skipped"].append({**entry, "reason": "GUIDANCE_EXPIRED"})
-                continue
-            observation = guidance.market_maker_observation(
-                issuance, account_id=self._cfg.account_id
+            availability = guidance.mm_guidance_availability(
+                issuance, account_id=self._cfg.account_id, now=now
             )
-            if observation is None:
-                info["skipped"].append({**entry, "reason": "NOT_OBSERVED_BY_ROLE"})
+            if not availability.get("available"):
+                skipped = {
+                    **entry,
+                    "reason": availability.get("reason") or "GUIDANCE_NOT_AVAILABLE",
+                    "missed": bool(availability.get("missed")),
+                }
+                if availability.get("missed_reason"):
+                    skipped["missed_reason"] = availability.get("missed_reason")
+                if availability.get("observation_at"):
+                    skipped["observation_at"] = availability.get("observation_at")
+                if availability.get("effective_at"):
+                    skipped["effective_at"] = availability.get("effective_at")
+                if availability.get("delay_seconds") is not None:
+                    skipped["delay_seconds"] = availability.get("delay_seconds")
+                if availability.get("remaining_seconds") is not None:
+                    skipped["remaining_seconds"] = availability.get("remaining_seconds")
+                info["skipped"].append(skipped)
+                if availability.get("missed"):
+                    info.setdefault("missed", []).append(skipped)
                 continue
-            if guidance.guidance_remaining(issuance, self._cfg.account_id) <= 0:
-                info["skipped"].append({**entry, "reason": "ROUNDS_EXHAUSTED"})
-                continue
+            observation = availability["observation"]
             try:
                 described = guidance.describe_issuance(issuance, self._cfg.account_id)
             except Exception:
@@ -321,6 +332,10 @@ class MarketMaker:
                     "issuance": issuance,
                     "target": target,
                     "observation": observation,
+                    "observation_kind": availability.get("observation_kind"),
+                    "observation_at": availability.get("observation_at"),
+                    "actionable_at": availability.get("effective_at"),
+                    "delay_seconds": availability.get("delay_seconds"),
                     "description": described,
                 }
             )
@@ -454,6 +469,9 @@ class MarketMaker:
                 "card_id": item["issuance"]["card_id"],
                 "variant_id": item["issuance"]["variant_id"],
                 "observation_kind": (item.get("observation") or {}).get("kind"),
+                "observation_at": item.get("observation_at"),
+                "actionable_at": item.get("actionable_at"),
+                "delay_seconds": item.get("delay_seconds"),
                 "spread_multiplier": float(target.get("spread_multiplier") or 1.0),
                 "size_multiplier": float(target.get("size_multiplier") or 1.0),
                 "symbols": None,
@@ -937,8 +955,8 @@ class MarketMaker:
                 "active_chains_count": int(active_chains_count),
                 "health": round(float(health), 8),
                 "mode": mode.value,
-                "guidance": {
-                    "available": [
+            "guidance": {
+                "available": [
                         {
                             "issuance_id": item["issuance"]["issuance_id"],
                             "guidance_id": item["issuance"]["guidance_id"],
@@ -946,9 +964,10 @@ class MarketMaker:
                             "observation": item.get("observation"),
                         }
                         for item in (guidance_info.get("available") or [])
-                    ],
-                    "skipped": list(guidance_info.get("skipped") or []),
-                },
+                ],
+                "skipped": list(guidance_info.get("skipped") or []),
+                "missed": list(guidance_info.get("missed") or []),
+            },
             }
             applied_ids = [entry["issuance_id"] for entry in applied_guidance]
             judgment = {
@@ -976,6 +995,7 @@ class MarketMaker:
                         for item in (guidance_info.get("available") or [])
                     ],
                     "skipped": list(guidance_info.get("skipped") or []),
+                    "missed": list(guidance_info.get("missed") or []),
                     "applied": applied_ids,
                 },
                 "quote_count": len(quotes),

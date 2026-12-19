@@ -7,7 +7,16 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _legacy_news_timing(monkeypatch):
+    from news_time_legacy import pin_legacy
+
+    pin_legacy(monkeypatch)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"

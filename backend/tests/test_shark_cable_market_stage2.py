@@ -30,6 +30,13 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _legacy_news_timing(monkeypatch):
+    from news_time_legacy import pin_legacy
+
+    pin_legacy(monkeypatch)
+
 from market_reaction_support import (
     EPOCH,
     WorldEnv,

@@ -726,9 +726,12 @@ def deliver_variant(
     from_actor_id: str,
     visibility_level: str,
     delivery_reason: str,
+    delivered_at: Optional[str] = None,
 ) -> None:
     conn = get_connection()
-    now = datetime.now(timezone.utc).isoformat()
+    # Room-clock authoritative when the caller supplies it (M1/25).  Keep the
+    # wall-clock default for old schema/tools that call this function directly.
+    now = str(delivered_at) if delivered_at else datetime.now(timezone.utc).isoformat()
     with conn:
         conn.execute(
             """

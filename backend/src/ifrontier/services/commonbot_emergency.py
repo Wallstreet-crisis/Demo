@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
@@ -53,6 +53,17 @@ class CommonBotCohortConfig:
     # reader-visible material is judged.  Defaults preserve existing bots.
     persona: str = ""
     judgment_mode: str = "follow"
+    # M1 delayed reactions: ordinary cohorts react in 12-24s, slower
+    # institution cohorts in 28-55s (configurable per cohort/env).  Legacy
+    # immediate calls keep delay=0.  ``conflict_hold`` lets a cheap bot pause
+    # when its actually-received same-source materials contradict each other;
+    # set it False for a deliberately dumb follower.
+    reaction_delay_class: str = ""
+    reaction_delay_min: Optional[float] = None
+    reaction_delay_max: Optional[float] = None
+    conflict_hold: bool = True
+    conflict_hold_threshold: float = 0.55
+    conflict_hold_bias_floor: float = 0.18
 
 
 @dataclass(frozen=True)
@@ -115,13 +126,62 @@ class CommonBotEmergencyRunner:
             CommonBotCohortConfig(cohort_id="insider_sector", bot_id="commonbot:insider_sector", account_id="bot:inst:3", use_llm=False, is_insider=True, rumor_sensitivity=0.55, risk_appetite=0.9, llm_preference=0.2, persona="institution", judgment_mode="follow"),
         ]
         self._market_data_provider = market_data_provider
-        self._pending_market_open: _PendingMarketOpenReaction | None = None
+        # Legacy immediate path only: one independent slot per trigger.  The
+        # timed path keeps each task in news_time_tasks and DEFERs at close,
+        # so it never overwrites another pending trigger.
+        self._pending_market_open: List[_PendingMarketOpenReaction] = []
         self._intel = NewsIntelligenceEngine()
         self._broadcaster = broadcaster
 
     # ------------------------------------------------------------------
     # Trigger entry points
     # ------------------------------------------------------------------
+
+    def _remember_pending(self, correlation_id: UUID, reader: ReaderView) -> None:
+        key = (str(correlation_id), str(reader.variant_id))
+        if any((str(p.correlation_id), str(p.reader.variant_id)) == key for p in self._pending_market_open):
+            return
+        self._pending_market_open.append(
+            _PendingMarketOpenReaction(correlation_id=correlation_id, reader=reader)
+        )
+
+    def schedule_broadcast_reactions(
+        self,
+        *,
+        broadcast_event: EventEnvelopeJson,
+        now: Optional[datetime] = None,
+        force: bool = False,
+    ) -> List[Dict[str, Any]]:
+        from ifrontier.services import commonbot_scheduled as sched
+        return sched.schedule_broadcast_reactions(
+            self,
+            broadcast_event=broadcast_event,
+            now=now,
+            force=force,
+        )
+
+    def schedule_delivery_reaction(
+        self,
+        *,
+        delivery_event: EventEnvelopeJson,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        from ifrontier.services import commonbot_scheduled as sched
+        return sched.schedule_delivery_reaction(
+            self,
+            delivery_event=delivery_event,
+            now=now,
+        )
+
+    def process_scheduled_reaction(
+        self,
+        *,
+        task: Any,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        from ifrontier.services import commonbot_context as ctx
+
+        return ctx.process_scheduled_reaction(self, task, now)
 
     def maybe_react(
         self,
@@ -200,52 +260,58 @@ class CommonBotEmergencyRunner:
         if session.phase != MarketPhase.TRADING:
             return []
 
-        pending = self._pending_market_open
-        if pending is None:
+        pending_list = list(self._pending_market_open)
+        if not pending_list:
             return []
-        # 清除 pending，避免反复触发
-        self._pending_market_open = None
-
-        reader = pending.reader
-        variant_id = reader.variant_id
-        signal = self._intel.build_reader_signal(reader, force=True)
-        self._intel.ingest(signal)
-        now = economic_now()
-        trigger_payload = {
-            "event_type": "market.open",
-            "variant_id": variant_id,
-            "correlation_id": str(pending.correlation_id),
-        }
-
+        # Drain every independent pending slot exactly once.  The timed path
+        # does not use this list; each closed-market task is DEFERred in the
+        # queue and re-run at open.
+        self._pending_market_open = []
         emitted: List[EventEnvelopeJson] = []
-        for cohort in self._cohorts:
-            recent_news_items = self._recent_news_items(cohort.account_id)
-            ctx = self._build_shared_context(
-                cohort=cohort,
-                variant_id=variant_id,
-                news_text=reader.robot_news_text(),
-                symbols=list(reader.symbols),
-                recent_news_items=recent_news_items,
-            )
-            if ctx is None:
-                continue
-            emitted.extend(
-                self._execute_cohort_reaction(
+        seen_reactions: set[Tuple[str, str]] = set()
+        for pending in pending_list:
+            reader = pending.reader
+            variant_id = reader.variant_id
+            signal = self._intel.build_reader_signal(reader, force=True)
+            self._intel.ingest(signal)
+            now = economic_now()
+            trigger_payload = {
+                "event_type": "market.open",
+                "variant_id": variant_id,
+                "correlation_id": str(pending.correlation_id),
+            }
+            for cohort in self._cohorts:
+                key = (cohort.account_id, variant_id)
+                if key in seen_reactions:
+                    continue
+                seen_reactions.add(key)
+                recent_news_items = self._recent_news_items(cohort.account_id)
+                ctx = self._build_shared_context(
                     cohort=cohort,
-                    reader=reader,
-                    ctx=ctx,
                     variant_id=variant_id,
-                    corr=pending.correlation_id,
-                    market_phase=MarketPhase.TRADING,
-                    trigger_kind="market_open",
-                    trigger_payload=trigger_payload,
-                    now=now,
-                    force=True,
-                    symbols_limit=1,
-                    allow_guidance=True,
-                    set_pending_on_closed=False,
+                    news_text=reader.robot_news_text(),
+                    symbols=list(reader.symbols),
+                    recent_news_items=recent_news_items,
                 )
-            )
+                if ctx is None:
+                    continue
+                emitted.extend(
+                    self._execute_cohort_reaction(
+                        cohort=cohort,
+                        reader=reader,
+                        ctx=ctx,
+                        variant_id=variant_id,
+                        corr=pending.correlation_id,
+                        market_phase=MarketPhase.TRADING,
+                        trigger_kind="market_open",
+                        trigger_payload=trigger_payload,
+                        now=now,
+                        force=True,
+                        symbols_limit=1,
+                        allow_guidance=True,
+                        set_pending_on_closed=False,
+                    )
+                )
         return emitted
 
     async def react_to_delivery(
@@ -335,6 +401,7 @@ class CommonBotEmergencyRunner:
             "available": [],
             "matched": None,
             "skipped": [],
+            "missed": [],
             "delivery": None,
             "active_count": 0,
         }
@@ -376,7 +443,14 @@ class CommonBotEmergencyRunner:
                 "decision": target.get("decision") or issuance.get("decision"),
             }
             if issuance["issuance_id"] not in active_ids:
-                info["skipped"].append({**entry, "reason": "GUIDANCE_EXPIRED"})
+                skipped = {
+                    **entry,
+                    "reason": "GUIDANCE_EXPIRED",
+                    "missed": True,
+                    "missed_reason": "GUIDANCE_EXPIRED",
+                }
+                info["skipped"].append(skipped)
+                info["missed"].append(skipped)
                 continue
             if not allow_guidance:
                 info["skipped"].append({**entry, "reason": "MARKET_NOT_TRADING_DEFERRED"})
@@ -408,8 +482,15 @@ class CommonBotEmergencyRunner:
         symbols_limit: Optional[int] = None,
         allow_guidance: bool = True,
         set_pending_on_closed: bool = False,
+        engine: Optional[NewsIntelligenceEngine] = None,
+        conflict_hold: bool = False,
+        replace_open_orders: bool = False,
+        scheduled_outcome: Optional[Dict[str, Any]] = None,
+        scheduled_meta: Optional[Dict[str, Any]] = None,
     ) -> List[EventEnvelopeJson]:
         emitted: List[EventEnvelopeJson] = []
+        intel_engine = engine if engine is not None else self._intel
+        cancelled_orders: List[Dict[str, Any]] = []
         variant_text = reader.robot_news_text()
         symbols = list(reader.symbols)
         robot_truth_payload = {"kind": reader.kind}
@@ -510,13 +591,40 @@ class CommonBotEmergencyRunner:
                 guided_target = {}
                 guided_decision = ""
 
+        if replace_open_orders:
+            # A new material fingerprint is a new decision: replace this
+            # account's resting orders on the judged symbols via the real
+            # cancel_order path.  Already-executed fills stay untouched.
+            from ifrontier.services.commonbot_context import (
+                cancel_open_orders_for_symbols,
+            )
+
+            cancel_scope = sorted(
+                {
+                    str(s).upper()
+                    for s in list(loop_symbols) + list(symbols)
+                    if s
+                }
+            )
+            cancelled_orders = cancel_open_orders_for_symbols(
+                cohort.account_id, cancel_scope
+            )
+
         for symbol in loop_symbols:
             signal_symbol = source_symbol if (guided_applied and guided_decision == "wrong_symbol") else symbol
-            outlook = self._intel.symbol_outlook(
-                symbol=signal_symbol or symbol,
-                rumor_sensitivity=cohort.rumor_sensitivity,
-                risk_appetite=cohort.risk_appetite,
-            )
+            if engine is not None:
+                outlook = intel_engine.symbol_outlook(
+                    symbol=signal_symbol or symbol,
+                    now=now,
+                    rumor_sensitivity=cohort.rumor_sensitivity,
+                    risk_appetite=cohort.risk_appetite,
+                )
+            else:
+                outlook = intel_engine.symbol_outlook(
+                    symbol=signal_symbol or symbol,
+                    rumor_sensitivity=cohort.rumor_sensitivity,
+                    risk_appetite=cohort.risk_appetite,
+                )
             if guided_applied:
                 judgment_mode = "contrarian" if guided_decision == "contrarian" else "follow"
                 size_multiplier = float(guided_target.get("size_multiplier") or 1.0)
@@ -549,11 +657,44 @@ class CommonBotEmergencyRunner:
                     "confidence": outlook.confidence,
                     "urgency": outlook.urgency,
                     "conflict": outlook.conflict,
+                    "conflict_hold": bool(conflict_hold and not guided_applied),
+                    "conflict_hold_threshold": float(
+                        getattr(cohort, "conflict_hold_threshold", 0.55)
+                    ),
+                    "conflict_hold_bias_floor": float(
+                        getattr(cohort, "conflict_hold_bias_floor", 0.18)
+                    ),
                 },
                 llm_policy=llm_policy,
                 judgment_mode=judgment_mode,
                 size_multiplier=size_multiplier,
             )
+
+            if engine is not None:
+                # Timed decisions use the room clock in event metadata; fills
+                # are still recorded by the matching engine at execution time.
+                try:
+                    decision_json = decision_json.model_copy(
+                        update={
+                            "occurred_at": now,
+                            "payload": {
+                                **dict(decision_json.payload or {}),
+                                "decided_at": now.isoformat(),
+                            },
+                        }
+                    )
+                    if trade_json is not None:
+                        trade_json = trade_json.model_copy(
+                            update={
+                                "occurred_at": now,
+                                "payload": {
+                                    **dict(trade_json.payload or {}),
+                                    "created_at": now.isoformat(),
+                                },
+                            }
+                        )
+                except Exception:
+                    pass
 
             self._event_store.append(decision_json)
             emitted.append(decision_json)
@@ -597,10 +738,7 @@ class CommonBotEmergencyRunner:
             if market_phase != MarketPhase.TRADING:
                 # 休市期间仅产生可观测的决策事件，且记录“开市补决策”状态。
                 if set_pending_on_closed:
-                    self._pending_market_open = _PendingMarketOpenReaction(
-                        correlation_id=corr,
-                        reader=reader,
-                    )
+                    self._remember_pending(corr, reader)
                 failures.append(
                     {
                         "code": "MARKET_CLOSED",
@@ -625,6 +763,10 @@ class CommonBotEmergencyRunner:
                 orders.extend(result.get("orders") or [])
                 fills.extend(result.get("fills") or [])
                 failures.extend(result.get("failures") or [])
+                if scheduled_outcome is not None:
+                    scheduled_outcome.setdefault("fill_events", []).extend(
+                        result.get("fill_events") or []
+                    )
 
         actions = [j.get("action") for j in judgments]
         if fills:
@@ -653,7 +795,19 @@ class CommonBotEmergencyRunner:
             fills=fills,
             failures=failures,
             outcome=outcome,
+            cancelled_orders=cancelled_orders,
+            scheduled_meta=scheduled_meta,
         )
+        if scheduled_outcome is not None:
+            scheduled_outcome["cancelled_orders"] = list(cancelled_orders)
+            scheduled_outcome["order_ids"] = [
+                str(o.get("order_id")) for o in orders if o.get("order_id")
+            ]
+            scheduled_outcome["fills"] = list(fills)
+            scheduled_outcome["judged"] = list(judgments)
+            scheduled_outcome["guidance_info"] = guidance_info
+            scheduled_outcome["guided_applied"] = bool(guided_applied)
+            scheduled_outcome["outcome"] = outcome
         return emitted
 
     def _record_trader_trace(
@@ -675,94 +829,31 @@ class CommonBotEmergencyRunner:
         fills: List[Dict[str, Any]],
         failures: List[Dict[str, Any]],
         outcome: str,
+        cancelled_orders: Optional[List[Dict[str, Any]]] = None,
+        scheduled_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        try:
-            from ifrontier.services import market_reaction_trace as trace
-            from ifrontier.services import system_guidance as guidance
-
-            materials: List[Dict[str, Any]] = [
-                {"type": "visible_news", **_reader_visible_material(reader)},
-                {
-                    "type": "market_quotes",
-                    "phase": market_phase.value,
-                    "quotes": ctx.trends.market_quotes,
-                },
-                {
-                    "type": "recent_inbox_visible",
-                    "items": list(ctx.recent_news_items or [])[:5],
-                },
-            ]
-            applied_issuance = None
-            if guided_applied and guidance_info.get("available"):
-                applied_issuance = guidance_info["available"][0]
-                try:
-                    materials.append(
-                        {
-                            "type": "system_guidance",
-                            "authority": "room_scenario_snapshot",
-                            "note": (applied_issuance.get("config") or {}).get("note") or "",
-                            **guidance.describe_issuance(applied_issuance, cohort.account_id),
-                        }
-                    )
-                except Exception:
-                    pass
-            received = {
-                "trigger": trigger_kind,
-                "event": trigger_payload,
-                "visible_news": _reader_visible_material(reader),
-                "market_phase": market_phase.value,
-                "attention": "forced" if force else "broadcast_attention_gate_passed",
-                "account": {
-                    "cohort_id": cohort.cohort_id,
-                    "bot_id": cohort.bot_id,
-                    "cash": float(ctx.cash),
-                    "positions": dict(ctx.positions or {}),
-                },
-            }
-            extra = {
-                "cohort": {
-                    "cohort_id": cohort.cohort_id,
-                    "bot_id": cohort.bot_id,
-                    "persona": _cohort_persona(cohort),
-                    "judgment_mode": cohort.judgment_mode,
-                },
-                "guidance": {
-                    "available": [
-                        {
-                            "issuance_id": item["issuance_id"],
-                            "guidance_id": item["guidance_id"],
-                            "decision": item["decision"],
-                        }
-                        for item in (guidance_info.get("available") or [])
-                    ],
-                    "skipped": list(guidance_info.get("skipped") or []),
-                    "delivery": guidance_info.get("delivery"),
-                    "applied": bool(guided_applied),
-                    "applied_issuance_id": applied_issuance["issuance_id"] if applied_issuance else "",
-                },
-            }
-            trace.record_trace(
-                role=trace.ROLE_TRADER,
-                agent_id=cohort.bot_id,
-                account_id=cohort.account_id,
-                trigger_type=trigger_kind,
-                trigger_event_id=str(trigger_payload.get("event_id") or ""),
-                card_id=reader.source_group,
-                variant_id=variant_id,
-                guidance_id=str(applied_issuance.get("guidance_id") or "") if applied_issuance else "",
-                noticed=bool(judged),
-                outcome=outcome,
-                received=received,
-                materials=materials,
-                judgment={"decisions": judged},
-                orders=orders,
-                fills=fills,
-                failures=failures,
-                extra=extra,
-                now=now,
-            )
-        except Exception:
-            _log.exception("Failed to record trader reaction trace for %s", cohort.bot_id)
+        from ifrontier.services import commonbot_scheduled as sched
+        sched.record_trader_trace(
+            self,
+            cohort=cohort,
+            reader=reader,
+            ctx=ctx,
+            variant_id=variant_id,
+            trigger_kind=trigger_kind,
+            trigger_payload=trigger_payload,
+            market_phase=market_phase,
+            force=force,
+            now=now,
+            guidance_info=guidance_info,
+            guided_applied=guided_applied,
+            judged=judged,
+            orders=orders,
+            fills=fills,
+            failures=failures,
+            outcome=outcome,
+            cancelled_orders=cancelled_orders,
+            scheduled_meta=scheduled_meta,
+        )
 
     # ------------------------------------------------------------------
     # Context / reader helpers (reader-only; hidden truth never enters)
@@ -876,6 +967,7 @@ class CommonBotEmergencyRunner:
             "price": None,
             "orders": [],
             "fills": [],
+            "fill_events": [],
             "failures": [],
         }
         if side not in {"BUY", "SELL"}:
@@ -1034,6 +1126,8 @@ class CommonBotEmergencyRunner:
                     "order_type": payload.get("order_type") or result["order_type"],
                 }
                 result["fills"].append(fill)
+                if isinstance(ev, dict) and ev:
+                    result["fill_events"].append(dict(ev))
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:

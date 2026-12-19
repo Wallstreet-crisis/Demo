@@ -95,6 +95,11 @@ for _p in (str(BACKEND / "src"), str(BACKEND / "tests")):
         sys.path.insert(0, _p)
 
 import pytest  # noqa: E402  (MonkeyPatch + test support reuse)
+from news_time_legacy import ensure_default_legacy_timing  # noqa: E402
+
+# Design-24 balance experiments assert immediate bot/MM reactions and old
+# promotion timing; default them to legacy unless a timed experiment pins timed.
+ensure_default_legacy_timing()
 
 # ---------------------------------------------------------------------------
 # Story constants (all edits/claims are visible text only; no hidden truth)

@@ -28,6 +28,13 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _legacy_news_timing(monkeypatch):
+    from news_time_legacy import pin_legacy
+
+    pin_legacy(monkeypatch)
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]

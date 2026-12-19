@@ -249,6 +249,22 @@ def run_commonbot_for_earnings(
         action = "SELL" if action == "BUY" else "BUY"
         w_visual, w_text, w_trend = 0.2, 0.5, 0.3
 
+    # Timed reactions read a bounded same-source material group.  When the
+    # actually-received visible material contains a genuine contradiction
+    # (conflict high) and the net bias is near zero, a cheap-but-not-dumb bot
+    # waits instead of letting a single trigger's keyword heuristic dominate.
+    # Configurable per cohort / pass; legacy direct calls never set the flag so
+    # their existing single-trigger behaviour is unchanged.
+    if bool(strategy_signal.get("conflict_hold")):
+        try:
+            hold_threshold = float(strategy_signal.get("conflict_hold_threshold") or 0.55)
+            bias_floor = float(strategy_signal.get("conflict_hold_bias_floor") or 0.18)
+        except Exception:
+            hold_threshold, bias_floor = 0.55, 0.18
+        if strategy_conflict >= hold_threshold and abs(strategy_bias) < bias_floor:
+            action = "HOLD"
+            w_visual, w_text, w_trend = 0.2, 0.5, 0.3
+
     now = datetime.now(timezone.utc)
     decision_payload = AiCommonBotDecisionPayload(
         bot_id=bot_id,

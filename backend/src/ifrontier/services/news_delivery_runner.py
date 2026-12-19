@@ -20,6 +20,7 @@ from ifrontier.infra.sqlite import news_delivery as nd_db
 from ifrontier.infra.sqlite.db import get_connection
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.services import scenario_rules
+from ifrontier.services import news_time
 from ifrontier.services.news import NewsService
 from ifrontier.services.news_delivery_spec import (
     CHANNEL_BROADCAST,
@@ -430,6 +431,26 @@ def deliver_targeted_recipient(
         effective_at=_iso(effective_dt),
         now=_iso(now),
     )
+    if event is not None:
+        # Best-effort first-receipt notification for downstream time work
+        # (e.g. viral-flow natural-forward opportunities).  Failures are
+        # isolated inside the hook dispatcher and never undo the delivery.
+        news_time.notify_delivery_hooks(
+            delivery_event=event,
+            receipt={
+                "delivery_id": str(delivery_id or ""),
+                "variant_id": str(variant_id),
+                "card_id": card_id,
+                "user_id": str(user_id),
+                "channel": channel,
+                "delivery_reason": str(reason),
+                "delivered_at": _iso(delivered_dt),
+                "effective_at": _iso(effective_dt),
+                "plan_id": plan_id,
+                "step_id": step_id,
+            },
+            now=now,
+        )
     reaction_event = event
     if reaction_event is None:
         reaction_event = _find_delivered_event(corr)
@@ -594,6 +615,15 @@ def _execute_broadcast(
         parsed = _parse_stored(event.occurred_at)
         if parsed is not None:
             broadcast_dt = parsed
+    effective_dt = broadcast_dt + timedelta(seconds=int(step.get("effective_delay_seconds") or 0))
+    # Action eligibility starts at max(actual delivery, effective_at).
+    reaction_base = max(now, effective_dt)
+    # timed mode: the exposure only enqueues delayed per-cohort judgments; the
+    # react_once marker then means "queued" and never blocks the due handler.
+    timed = news_time.is_timed_mode()
+    exposure_reactor = (
+        news_time.enqueue_reactor(reactor, now=reaction_base) if timed else reactor
+    )
     emitted = react_once(
         plan_id=plan_id,
         step_id=step_id,
@@ -602,12 +632,17 @@ def _execute_broadcast(
         correlation_id=corr,
         event=event,
         kind="broadcast",
-        reactor=reactor,
+        reactor=exposure_reactor,
         now=now,
         event_store=event_store,
     )
+    if event is not None and not replayed:
+        news_time.notify_broadcast_hooks(
+            broadcast_event=event,
+            delivered_count=int(delivered or 0),
+            now=now,
+        )
     events.extend(emitted)
-    effective_dt = broadcast_dt + timedelta(seconds=int(step.get("effective_delay_seconds") or 0))
     timings = {
         "produced_at": _iso(produced_at) if produced_at else None,
         "delivered_at": _iso(broadcast_dt),
@@ -643,6 +678,7 @@ def _execute_targeted(
     visibility = str(step.get("visibility_level") or ("PRIVATE" if channel == CHANNEL_PRIVATE else "NORMAL"))
     reason = _delivery_reason_for(step)
     effective_delay = int(step.get("effective_delay_seconds") or 0)
+    timed = news_time.is_timed_mode()
     recipient_rows: list[dict[str, Any]] = []
     fresh_events: list[EventEnvelopeJson] = []
     reaction_events: list[EventEnvelopeJson] = []
@@ -698,6 +734,15 @@ def _execute_targeted(
         # the same once-only convergence path.
         reaction_event = outcome.get("reaction_event")
         if reaction_event is not None:
+            # Action eligibility starts at max(actual delivery, effective_at);
+            # in timed mode the delayed reaction is based on that instant.
+            base_dt = now
+            effective_dt = _parse_stored(outcome.get("effective_at"))
+            if effective_dt is not None and effective_dt > base_dt:
+                base_dt = effective_dt
+            exposure_reactor = (
+                news_time.enqueue_reactor(reactor, now=base_dt) if timed else reactor
+            )
             reaction_events.extend(
                 react_once(
                     plan_id=plan_id,
@@ -707,7 +752,7 @@ def _execute_targeted(
                     correlation_id=corr,
                     event=reaction_event,
                     kind="delivery",
-                    reactor=reactor,
+                    reactor=exposure_reactor,
                     now=now,
                     event_store=event_store,
                 )

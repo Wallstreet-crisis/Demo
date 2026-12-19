@@ -39,6 +39,12 @@ from ifrontier.services.commonbot_emergency import (  # noqa: E402
 )
 from ifrontier.services.news import NewsService  # noqa: E402
 from ifrontier.services.news_tick import NewsTickEngine  # noqa: E402
+from news_time_legacy import ensure_default_legacy_timing  # noqa: E402
+
+# Old immediate-reaction helpers default to legacy timing unless a new timed
+# test explicitly pins `IF_NEWS_TIMING_MODE=timed` before constructing its app
+# / engine (and asserts `news_time.timing_mode() == "timed"`).
+ensure_default_legacy_timing()
 
 
 DEFAULT_SYMBOLS = (

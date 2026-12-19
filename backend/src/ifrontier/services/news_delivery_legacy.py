@@ -47,6 +47,7 @@ from ifrontier.infra.sqlite.db import get_connection, transaction
 from ifrontier.infra.sqlite.event_store import SqliteEventStore
 from ifrontier.infra.sqlite.ledger import spend_cash as ledger_spend_cash
 from ifrontier.services.auth import identity_variants, same_actor
+from ifrontier.services import news_time
 from ifrontier.services.news import NewsService
 from ifrontier.services.news_access import can_read_variant, is_trusted_system_actor
 from ifrontier.services.news_delivery_runner import (
@@ -144,9 +145,18 @@ def legacy_reactor(runner: Any) -> Callable[..., list[EventEnvelopeJson]] | None
     (the legacy service and routes invoke the reactor from a worker thread or
     the request thread, never from inside a running loop).  Sync test doubles
     and already-awaitable results are both tolerated.
+
+    In ``timed`` mode (the default) the reactor instead records a delayed
+    per-cohort/per-recipient task and returns ``[]``: the legacy route only
+    *exposes* the version, and the due handler performs the judgment later.
+    ``react_once`` still writes its marker (meaning "queued", not "judged"), so
+    replays are idempotent and never block the due handler.  ``legacy`` mode
+    keeps the historical immediate behaviour.
     """
     if runner is None:
         return None
+    if news_time.is_timed_mode():
+        return news_time.enqueue_reactor(runner)
 
     def _react(**kwargs: Any) -> list[EventEnvelopeJson]:
         if "broadcast_event" in kwargs:
@@ -275,7 +285,7 @@ def run_broadcast_reaction(
     if not variant_id:
         return []
     try:
-        return react_once(
+        emitted = react_once(
             plan_id=str(plan_id),
             step_id=LEGACY_BROADCAST_STEP,
             variant_id=variant_id,
@@ -287,6 +297,18 @@ def run_broadcast_reaction(
             now=_resolve_now(now),
             event_store=event_store or SqliteEventStore(),
         )
+        try:
+            # Best-effort first-receipt hook for downstream time work
+            # (e.g. viral-flow natural-forward opportunities) after the legacy
+            # broadcast route; idempotent on replay/convergence.
+            news_time.notify_broadcast_hooks(
+                broadcast_event=event,
+                delivered_count=int((event.payload or {}).get("delivered_count") or 0),
+                now=_resolve_now(now),
+            )
+        except Exception:
+            _log.exception("Legacy broadcast hook dispatch failed for %s", plan_id)
+        return emitted
     except Exception:
         _log.exception("Legacy broadcast reaction failed for %s", plan_id)
         return []

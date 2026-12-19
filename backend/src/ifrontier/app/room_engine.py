@@ -86,6 +86,13 @@ class RoomEngine:
             # 1. Initialize schema
             init_schema()
 
+            # 1.0 Round 25 durable due-work queue (delayed reactions,
+            # propagation, promotion batches).  Idempotent; write paths also
+            # self-ensure so service-level callers and old rooms stay safe.
+            from ifrontier.infra.sqlite.news_time import ensure_schema as _ensure_news_time_schema
+
+            _ensure_news_time_schema()
+
             # 1a. Ensure the additive world-fact / plot-instance tables exist
             # before any write transaction (idempotent; also covers rooms whose
             # schema predates the explicit init_schema migration) so consuming

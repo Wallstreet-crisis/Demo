@@ -694,6 +694,10 @@ class NewsService:
             from_actor_id=from_actor_id,
             visibility_level=visibility_level,
             delivery_reason=delivery_reason,
+            # Persist the same room-clock instant as the news.delivered event.
+            # Inbox/guidance/lifecycle reads must agree with scheduled due work
+            # even when the room clock is anchored away from wall time.
+            delivered_at=now.isoformat(),
         )
         payload = NewsDeliveredPayload(
             delivery_id=delivery_id,
