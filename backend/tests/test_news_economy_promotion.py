@@ -21,6 +21,7 @@ from news_economy_support import (
     use_default_economy_env,
 )
 from ifrontier.infra.sqlite import news as news_db
+from ifrontier.infra.sqlite import news_delivery as nd_db
 from ifrontier.infra.sqlite import news_economy as econ_db
 from ifrontier.infra.sqlite.ledger import create_account
 from ifrontier.services import news_promotion
@@ -414,3 +415,38 @@ def test_invalid_m3_config_refuses_without_writes(economy_env, monkeypatch):
         assert count_rows("SELECT COUNT(*) FROM news_economy_requests") == 0
         assert count_rows("SELECT COUNT(*) FROM news_economy_quotes") == 0
     use_default_economy_env(monkeypatch)
+
+
+def test_cold_room_first_promotion_bootstraps_delivery_schema(economy_env, monkeypatch):
+    """Regression (balance-lab formal probe): a room initialized without
+    ``news_delivery.ensure_schema()`` must still succeed when the very first
+    action is a paid promotion; the batch transaction itself cannot run DDL."""
+    env = economy_env
+    _make_players(["user:p1", "user:p2"])
+    _force(monkeypatch, price="5", first=6, interval=12, batches=1)
+    conn = env.get_connection()
+    for table in ("news_delivery_receipts", "news_delivery_steps", "news_delivery_plans"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.commit()
+    nd_db._READY_CACHE.clear()
+    assert [
+        r["name"] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'news_delivery_%'"
+        ).fetchall()
+    ] == []
+
+    svc = env.service()
+    card_id, root_id = create_root_news(svc, owner="user:alice", text="ROOT-COLD-PROMO")
+    accepted = news_promotion.accept_promotion(
+        root_id, "user:alice", recipient_ids=["user:p1", "user:p2"],
+        request_key="cold-promo", now=env.now(),
+    )
+    assert accepted["reserved_cents"] == 1000
+    result = send_due(env, at(6))
+    assert result["sent_count"] == 2
+    receipts = env.get_connection().execute(
+        "SELECT user_id FROM news_delivery_receipts WHERE plan_id = ? ORDER BY user_id",
+        (f"econ-promo:{accepted['promotion_id']}",),
+    ).fetchall()
+    assert [r["user_id"] for r in receipts] == ["user:p1", "user:p2"]
+    assert cash("user:alice") == pytest.approx(99990.0)

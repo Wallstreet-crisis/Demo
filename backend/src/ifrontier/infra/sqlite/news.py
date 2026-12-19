@@ -793,7 +793,12 @@ def list_inbox(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         JOIN news n ON n.variant_id = d.variant_id
         LEFT JOIN news_ownership no ON no.card_id = n.card_id AND no.user_id = d.to_player_id
         WHERE d.to_player_id = ?
-        ORDER BY d.delivered_at DESC
+        -- delivered_at is the room/economic clock; several deliveries can
+        -- share the same logical instant (e.g. a batch or a frozen-clock
+        -- test).  Use insertion order as the deterministic newest-first
+        -- tie-breaker so the inbox window is stable and never drops newer
+        -- rows when timestamps tie.
+        ORDER BY d.delivered_at DESC, d.rowid DESC
         LIMIT ?
         """,
         (user_id, limit),

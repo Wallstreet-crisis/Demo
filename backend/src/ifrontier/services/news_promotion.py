@@ -166,6 +166,11 @@ def _ensure_ready() -> None:
         return
     econ_db.ensure_schema()
     econ_db.ensure_system_accounts()
+    # A cold room may have been initialized without the delivery-plan schema
+    # (or a driver may call promotion as the very first action): the first paid
+    # batch writes news_delivery plans/steps/receipts, and that DDL must happen
+    # outside the batch transaction.  Idempotent; cached per connection.
+    nd_db.ensure_schema()
 
 
 def _pricing_snapshot() -> Dict[str, Any]:

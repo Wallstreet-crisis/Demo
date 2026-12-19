@@ -1,0 +1,17 @@
+﻿value_source,value_per_recipient,price_per_delivery,mutation_cost,handoff_cost,margin_per_recipient,required_deliveries,viable_if_audience_at_least,note
+3_bots_300shares_high_liq,16.85,2.0,0.1,0.0,14.85,1,1,上轮量级假设；本轮 timed 实测后替换
+3_bots_300shares_high_liq,16.85,5.0,0.1,0.0,11.85,1,1,上轮量级假设；本轮 timed 实测后替换
+3_bots_300shares_high_liq,16.85,10.0,0.1,0.0,6.85,1,1,上轮量级假设；本轮 timed 实测后替换
+3_bots_300shares_high_liq,16.85,500.0,0.1,0.0,-483.15,,,旧 500/投递基线
+7_bots_300shares_high_liq,7.49,2.0,0.1,0.0,5.49,1,1,上轮量级假设；本轮 timed 实测后替换
+7_bots_300shares_high_liq,7.49,5.0,0.1,0.0,2.49,1,1,上轮量级假设；本轮 timed 实测后替换
+7_bots_300shares_high_liq,7.49,10.0,0.1,0.0,-2.51,,,上轮量级假设；本轮 timed 实测后替换
+7_bots_300shares_high_liq,7.49,500.0,0.1,0.0,-492.51,,,旧 500/投递基线
+13_bots_300shares_high_liq,4.23,2.0,0.1,0.0,2.23,1,1,上轮量级假设；本轮 timed 实测后替换
+13_bots_300shares_high_liq,4.23,5.0,0.1,0.0,-0.77,,,上轮量级假设；本轮 timed 实测后替换
+13_bots_300shares_high_liq,4.23,10.0,0.1,0.0,-5.77,,,上轮量级假设；本轮 timed 实测后替换
+13_bots_300shares_high_liq,4.23,500.0,0.1,0.0,-495.77,,,旧 500/投递基线
+deep_liq_1000shares_3_bots,56.13,2.0,0.1,0.0,54.13,1,1,上轮量级假设；本轮 timed 实测后替换
+deep_liq_1000shares_3_bots,56.13,5.0,0.1,0.0,51.13,1,1,上轮量级假设；本轮 timed 实测后替换
+deep_liq_1000shares_3_bots,56.13,10.0,0.1,0.0,46.13,1,1,上轮量级假设；本轮 timed 实测后替换
+deep_liq_1000shares_3_bots,56.13,500.0,0.1,0.0,-443.87,,,旧 500/投递基线

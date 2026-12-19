@@ -366,9 +366,9 @@ def claim_task(
                 UPDATE news_time_tasks
                 SET status = 'CLAIMED', claimed_at = ?, updated_at = ?,
                     attempts = attempts + 1
-                WHERE task_id = ? AND status = 'PENDING'
+                WHERE task_id = ? AND status = 'PENDING' AND due_at <= ?
                 """,
-                (now_iso, now_iso, str(task_id)),
+                (now_iso, now_iso, str(task_id), now_iso),
             )
         else:
             stale_iso = iso_utc(stale_before, name="stale_before")
@@ -377,11 +377,11 @@ def claim_task(
                 UPDATE news_time_tasks
                 SET status = 'CLAIMED', claimed_at = ?, updated_at = ?,
                     attempts = CASE WHEN status = 'CLAIMED' THEN attempts ELSE attempts + 1 END
-                WHERE task_id = ?
+                WHERE task_id = ? AND due_at <= ?
                   AND (status = 'PENDING'
                        OR (status = 'CLAIMED' AND (claimed_at IS NULL OR claimed_at <= ?)))
                 """,
-                (now_iso, now_iso, str(task_id), stale_iso),
+                (now_iso, now_iso, str(task_id), now_iso, stale_iso),
             )
         changed = cursor.rowcount
     if changed <= 0:

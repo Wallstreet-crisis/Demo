@@ -773,3 +773,94 @@ def test_real_accepted_suppression_blocks_natural_forward_and_late_buy_is_ignore
         carol_before2 - int(accepted2["reserved_cents"]) / 100.0, abs=0.011
     )
     assert cash(SYSTEM_REVENUE) == pytest.approx(rev_before2, abs=0.011)
+
+
+def test_first_receipt_enqueues_real_cohort_reaction_task_once(propagation_env: PropagationEnv, monkeypatch):
+    """First receipt → real time-core reaction task (market-bots cohort scheduler).
+
+    Two first receipts enqueue two ``NEWS_REACTION_BOT_DELIVERY`` tasks (no
+    immediate orders; execution is time-core/market-bots' delayed phase).  A
+    duplicate mention of the same version does not enqueue a third reaction.
+    """
+    from ifrontier.infra.sqlite.event_store import SqliteEventStore
+    from ifrontier.services.commonbot_emergency import CommonBotEmergencyRunner
+
+    env = propagation_env
+    _pin_natural(monkeypatch, probability="1.0", decision=14, transfer=3, targets=2, fallback=False)
+    # Default CommonBotEmergencyRunner cohorts map to these account ids.
+    for account in ("bot:ret:1", "bot:ret:2", "bot:ret:3"):
+        env.add_bot(account)
+    env.follow("bot:ret:2", "bot:ret:1")
+    env.follow("bot:ret:3", "bot:ret:1")
+    runner = CommonBotEmergencyRunner(news=env.news_service(), event_store=SqliteEventStore())
+    news_propagation.register_reaction_runner(runner)
+
+    env.set_now(0)
+    card_id, root = env.seed_root(publisher="user:alice", text="cohort reaction root")
+    env.deliver(root, "bot:ret:1", frm="system", reason="PAID_PROMOTION")
+    env.run_until(20)  # natural decision 14 -> both cohort deliveries at 17
+
+    natural = {e["to_user"]: e for e in env.edges(variant_id=root, channel="NATURAL")}
+    assert set(natural) == {"bot:ret:2", "bot:ret:3"}
+    assert all(e["status"] == "DELIVERED" and e["delivered_at"] == _at(env, 17) for e in natural.values())
+
+    tasks = env.tasks(kind="NEWS_REACTION_BOT_DELIVERY")
+    assert len(tasks) == 2
+    by_target = {str(t.get("target_id") or (t.get("payload") or {}).get("account_id")): t for t in tasks}
+    assert set(by_target) == {"bot:ret:2", "bot:ret:3"}
+    for target, task in by_target.items():
+        assert task["status"] == "PENDING"
+        assert task["variant_id"] == root
+        assert task["dedupe_key"] == f"reaction:bot:delivery:{root}:{target}"
+        payload = task["payload"]
+        assert payload["trigger_kind"] == "delivery"
+        assert payload["variant_id"] == root and payload["account_id"] == target
+        assert payload["source_group"] == card_id
+        assert payload["delivery_reason"] == "NATURAL_FORWARD"
+        assert payload["cohort_id"] == ("ret_fast_2" if target == "bot:ret:2" else "ret_slow_1")
+        # Both retail cohorts use the 12–24s bot-reaction delay band (slow is for
+        # institution/insider cohorts); the task is never due before receipt+delay.
+        delay = float(payload["delay_seconds"])
+        assert 12.0 <= delay <= 24.0
+        assert payload["slow"] is False
+        # Reaction due time is strictly after the receipt (never same-instant action).
+        due = task["due_at"]
+        assert due > _at(env, 17)
+    # The first receipt of each cohort enqueued exactly one task; no task is due yet
+    # in this probe (so no market order is placed here).
+    assert all(t["status"] == "PENDING" for t in tasks)
+
+    # A duplicate manual arrival of the same version is a mention only: still 2 tasks.
+    env.set_now(20)
+    dup = env.manual_forward("user:alice", root, targets=["bot:ret:2"], key="reaction-dup")
+    assert dup.status_code == 200, dup.text
+    env.run_until(23)
+    assert env.edges(variant_id=root, channel="MANUAL")[0]["status"] == "DELIVERED"
+    assert news_propagation.first_effective_receipt("bot:ret:2", root)["mention_count"] == 2
+    assert len(env.tasks(kind="NEWS_REACTION_BOT_DELIVERY")) == 2
+    assert {t["status"] for t in env.tasks(kind="NEWS_REACTION_BOT_DELIVERY")} == {"PENDING"}
+
+    # Let time-core/market-bots execute the delayed reactions in a trading room.
+    # The neutral RUMOR seed (no directional signal) makes both cohorts decide HOLD,
+    # so the proven chain is: first receipt -> one delayed reaction task -> executed
+    # decision at its due time, with zero immediate/duplicate orders for this neutral
+    # material.  (Directional material/orders are market-bots' rules, not propagation's.)
+    env.run_until(45, runner=runner)
+    done_tasks = env.tasks(kind="NEWS_REACTION_BOT_DELIVERY")
+    orders = env.query(
+        "SELECT order_id, account_id, side, status, created_at FROM orders "
+        "WHERE account_id IN ('bot:ret:2','bot:ret:3') ORDER BY rowid ASC"
+    )
+    assert len(done_tasks) == 2
+    assert all(t["status"] == "DONE" for t in done_tasks)
+    for task in done_tasks:
+        result = task["result"] or {}
+        assert result["status"] == "DONE"
+        assert result["outcome"] == "HOLD" and result["reason"] == "EXECUTED_HOLD"
+        assert result["order_ids"] == [] and result["fills"] == []
+        assert result["account_id"] in {"bot:ret:2", "bot:ret:3"}
+        # The reaction executed at its delayed due time, strictly after receipt+delay.
+        assert task["due_at"] > _at(env, 17)
+        assert result["decided_at"] == task["due_at"]
+        assert float(result["delay_seconds"]) == pytest.approx(float(task["payload"]["delay_seconds"]))
+    assert orders == []  # neutral material -> HOLD, no orders placed by reaction rules

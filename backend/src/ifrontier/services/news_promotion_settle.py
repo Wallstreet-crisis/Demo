@@ -55,6 +55,10 @@ def _ensure_ready() -> None:
         return
     econ_db.ensure_schema()
     econ_db.ensure_system_accounts()
+    # Same cold-room guard as the accept path: batch delivery writes the
+    # delivery-plan schema, so ensure it outside this handler's transaction even
+    # when a promotion predates room bootstrap or a driver skipped init.
+    nd_db.ensure_schema()
 
 
 def _schedule_delivery_reaction(event: Any, now_dt: datetime) -> None:

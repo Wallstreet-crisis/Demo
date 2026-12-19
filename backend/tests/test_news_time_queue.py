@@ -349,6 +349,47 @@ def test_stale_claimed_task_is_reclaimed_after_lease(queue_room, monkeypatch):
     assert stored["attempts"] == 1 and stored["status"] == "DONE"
 
 
+def test_claim_refuses_task_rescheduled_past_claim_instant(queue_room):
+    """A worker holding a stale due-list must not claim a task retried later.
+
+    Concurrency regression: worker A lists a task due at T, worker B claims it,
+    fails and reschedules it to T+5, then worker A's ``claim_task(now=T)`` must
+    not grab the PENDING row early (it would run/completed the retry with the
+    old timestamp and violate the retry schedule).
+    """
+    task, _ = news_time.enqueue_task(
+        kind=KIND, dedupe_key="resched-race", due_at=_t(0), now=_t(0)
+    )
+    stale_before = _t(0 - 30)
+    listed = time_db.list_due_tasks(_t(0), stale_before=stale_before)
+    assert [row["task_id"] for row in listed] == [task["task_id"]]
+
+    # Worker B fails the first attempt and schedules a retry at +5.
+    claimed = time_db.claim_task(task["task_id"], now=_t(0), stale_before=stale_before)
+    assert claimed is not None and claimed["attempts"] == 1
+    assert time_db.fail_task(
+        task["task_id"], now=_t(0), error="boom", retry_at=_t(5)
+    )
+    # Worker A's stale claim attempt at T must lose; at T+5 it succeeds.
+    assert (
+        time_db.claim_task(task["task_id"], now=_t(0), stale_before=stale_before)
+        is None
+    )
+    assert (
+        time_db.claim_task(task["task_id"], now=_t(0), stale_before=None) is None
+    )
+    stored = news_time.get_task(task["task_id"])
+    assert stored["status"] == "PENDING" and stored["attempts"] == 1
+    retried = time_db.claim_task(task["task_id"], now=_t(5), stale_before=stale_before)
+    assert retried is not None and retried["attempts"] == 2
+    completed = time_db.complete_task(
+        task["task_id"], now=_t(5), result={"status": "DONE", "outcome": "RETRIED"}
+    )
+    assert completed is True
+    stored = news_time.get_task(task["task_id"])
+    assert stored["status"] == "DONE" and stored["completed_at"] == _t(5).isoformat()
+
+
 def test_batch_limit_bounds_one_round_and_reports_backlog(queue_room):
     seen: list[str] = []
     for i in range(7):

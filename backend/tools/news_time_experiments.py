@@ -361,7 +361,7 @@ def run_experiments(
         data["meta"]["scenario_errors"] = errors
 
     if "formal" in sections:
-        from news_time_scenario_support import run_formal_matrix
+        from news_time_scenario_support import FORMAL_SEEDS, run_formal_matrix
 
         rows, errors, summary = run_formal_matrix(workdir=workdir, keep_workdir=keep_workdir)
         data["scenarios"] = rows
@@ -369,6 +369,9 @@ def run_experiments(
         data["meta"]["scenario_runs"] = len(rows)
         data["meta"]["scenario_errors"] = errors
         data["meta"]["mode"] = "formal_timed"
+        data["meta"]["profile"] = "formal"
+        data["meta"]["seeds"] = list(FORMAL_SEEDS)
+        data["meta"]["rates"] = [2.0, 5.0, 10.0, 500.0]
 
     real_after = _real_db_fingerprint() if room_sections else {}
     data["meta"]["real_db_after"] = real_after

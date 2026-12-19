@@ -3111,6 +3111,10 @@ def _append_formal_readings(lines: List[str], rows: Sequence[Mapping[str, Any]])
     def nn(rs: Sequence[Mapping[str, Any]]) -> int:
         return len([r for r in rs if not r.get("error")])
 
+    def cbf(rs: Sequence[Mapping[str, Any]]) -> Optional[float]:
+        vals = [1.0 if r.get("counter_before_first_trade") is True else 0.0 for r in rs if not r.get("error") and r.get("counter_before_first_trade") is not None]
+        return statistics.fmean(vals) if vals else None
+
     a_trade, a_edit = sel(scenario="A", arm="trade_only"), sel(scenario="A", arm="edit_paid", rate=5.0)
     a_late = sel(scenario="A", arm="edit_paid_root_late", rate=5.0)
     a_r2, a_r10, a_r500 = sel(scenario="A", arm="edit_paid", rate=2.0), sel(scenario="A", arm="edit_paid", rate=10.0), sel(scenario="A", arm="edit_paid", rate=500.0)
@@ -3122,24 +3126,24 @@ def _append_formal_readings(lines: List[str], rows: Sequence[Mapping[str, Any]])
     b_cb, b_ca = sel(scenario="B", arm="edit_paid_counter_before", rate=5.0), sel(scenario="B", arm="edit_paid_counter_after", rate=5.0)
     if b_edit:
         lines.append(
-            f"- **B 银行挤兑**：仅交易 {m(b_trade,'trader_vs_hold')}；1 单位删改 + flat5：净 **{m(b_edit,'trader_vs_hold')}**、绝对 {m(b_edit,'trader_abs_pnl')}、首送达→首单 {m(b_edit,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(b_edit,'bot_actions')}`；**事前预驳**（独立巡检先付费）：净 {m(b_cb,'trader_vs_hold')}、反证先于成交比例 {g(b_cb,'counter_before_share')}、bot `{mode(b_cb,'bot_actions')}`；**查后反证**（首送达后查验再付费）：净 {m(b_ca,'trader_vs_hold')}、反证先于成交比例 {g(b_ca,'counter_before_share')}、bot `{mode(b_ca,'bot_actions')}`。"
+            f"- **B 银行挤兑**：仅交易 {m(b_trade,'trader_vs_hold')}；1 单位删改 + flat5：净 **{m(b_edit,'trader_vs_hold')}**、绝对 {m(b_edit,'trader_abs_pnl')}、首送达→首单 {m(b_edit,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(b_edit,'bot_actions')}`；**事前预驳**（独立巡检先付费）：净 {m(b_cb,'trader_vs_hold')}、反证先于成交比例 {_fmt(cbf(b_cb))}、bot `{mode(b_cb,'bot_actions')}`；**查后反证**（首送达后查验再付费）：净 {m(b_ca,'trader_vs_hold')}、反证先于成交比例 {_fmt(cbf(b_ca))}、bot `{mode(b_ca,'bot_actions')}`；两条反证臂均无 bot 订单（HOLD），首送达→首单为 `-`（无订单）。"
         )
     c_edit = sel(scenario="C", arm="old_paid", rate=5.0)
     c_late, c_new, c_trade = sel(scenario="C", arm="old_paid_new_late", rate=5.0), sel(scenario="C", arm="new_paid", rate=5.0), sel(scenario="C", arm="trade_only")
     if c_edit:
         lines.append(
-            f"- **C 富豪旧持仓再推**：仅交易 {m(c_trade,'trader_abs_pnl')}（净 {m(c_trade,'trader_vs_hold')}）；旧报 flat5 再推 + 挂 10.02 卖单：净 **{m(c_edit,'trader_vs_hold')}**、绝对 **{m(c_edit,'trader_abs_pnl')}**、费用 {m(c_edit,'fees_total')}、bot `{mode(c_edit,'bot_actions')}`；新负面披露单独付费（富持有不动）：绝对 {m(c_new,'trader_abs_pnl')}、bot `{mode(c_new,'bot_actions')}`；旧报推后晚到新披露：净 {m(c_late,'trader_vs_hold')}、反证先于成交比例 {g(c_late,'counter_before_share')}。"
+            f"- **C 富豪旧持仓再推**：仅交易 {m(c_trade,'trader_abs_pnl')}（净 {m(c_trade,'trader_vs_hold')}）；旧报 flat5 再推（富豪自付 15）+ 挂 10.02 卖单：净 **{m(c_edit,'trader_vs_hold')}**、绝对 **{m(c_edit,'trader_abs_pnl')}**、费用 {m(c_edit,'fees_total')}、bot `{mode(c_edit,'bot_actions')}`；新负面披露单独付费（富持有不动）：绝对 {m(c_new,'trader_abs_pnl')}、bot `{mode(c_new,'bot_actions')}`；旧报推后晚到新披露：净 {m(c_late,'trader_vs_hold')}、反证先于成交比例 {_fmt(cbf(c_late))}、中位卖出 {m(c_late,'trader_sell_qty')}/300 股。"
         )
     d_parent = sel(scenario="D", arm="parent_natural")
     d_child, d_coal, d_rich = sel(scenario="D", arm="child_paid", rate=5.0), sel(scenario="D", arm="coalition_child_paid", rate=5.0, coalition_members=13), sel(scenario="D", arm="rich_child_paid", rate=5.0)
     if d_child or d_parent:
         lines.append(
-            f"- **D 子稿逆袭**：父稿纯自然扩散（2 初始 bot，概率 1.0、每跳 2–3 目标、+14–32s 决策 +3–6s 传输）下仅交易：净 {m(d_parent,'trader_vs_hold')}、父覆盖 {g(d_parent,'parent_coverage',1)}；子稿 flat5 付费 13 位：净 **{m(d_child,'trader_vs_hold')}**、绝对 {m(d_child,'trader_abs_pnl')}、费用 {m(d_child,'fees_total')}、父/子覆盖 {g(d_child,'parent_coverage',1)}/{g(d_child,'child_coverage',1)}、子稿先到 {g(d_child,'child_overtake_mean',1)} 位、首送达→首单 {m(d_child,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(d_child,'bot_actions')}`；13 人联盟各付 1 位：净 {m(d_coal,'trader_vs_hold')}、联盟净 {g(d_coal,'group_net')}；1 富豪付 13 位：净 {m(d_rich,'trader_vs_hold')}、富豪组净 {g(d_rich,'group_net')}。同额 65 下联盟/富豪的全体覆盖与费用相同，差异在出资结构与单人所占现金比例。"
+            f"- **D 子稿逆袭**：父稿纯自然扩散（2 初始 bot，概率 1.0、每跳 2–3 目标、+14–32s 决策 +3–6s 传输）下仅交易：净 {m(d_parent,'trader_vs_hold')}、父覆盖 {g(d_parent,'parent_coverage',1)}、首 bot 单 {m(d_parent,'first_delivery_to_first_bot_order_seconds')}s；子稿 flat5 一次 13 位（3 批）：净 **{m(d_child,'trader_vs_hold')}**、绝对 {m(d_child,'trader_abs_pnl')}、费用 {m(d_child,'fees_total')}、父/子覆盖 {g(d_child,'parent_coverage',1)}/{g(d_child,'child_coverage',1)}、子稿先到 {g(d_child,'child_overtake_count',1)} 位、首送达→首单 {m(d_child,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(d_child,'bot_actions')}`；13 人联盟各付 1 位（13 个单槽活动，全部首批到达）：净 {m(d_coal,'trader_vs_hold')}、联盟净均值 {g(d_coal,'group_net')}、子稿先到 {g(d_coal,'child_overtake_count',1)} 位、bot `{mode(d_coal,'bot_actions')}`；1 富豪付 13 位：净 {m(d_rich,'trader_vs_hold')}、富豪组净 {g(d_rich,'group_net')}、bot `{mode(d_rich,'bot_actions')}`。同额 65 下覆盖相同，但一次 13 位的 3 批节奏让父稿自然追上（更多 HOLD），联盟拆成 13 个单槽活动后全部在首批到达、反超更多——**批次节奏被“拆单”绕过**；出资结构上联盟为 13 人各 −5、富豪为 1 人 −65。"
         )
     e_hold, e_before, e_after = sel(scenario="E", arm="war_hold"), sel(scenario="E", arm="war_sell_before"), sel(scenario="E", arm="war_sell_after")
     if e_hold:
         lines.append(
-            f"- **E 世界大战**：真实 WORLD_EVENT 卡 + 系统引导经 `NewsTickEngine.tick(160)` 发布，M1 队列延迟反应；持有不动：绝对 {m(e_hold,'trader_abs_pnl')}（净 {m(e_hold,'trader_vs_hold')}）、MM 引导应用 {g(e_hold,'mm_guidance_applied')}、引导 trace {g(e_hold,'guidance_traces')}；提前卖 300@9.90 后公告再买回：净 **{m(e_before,'trader_vs_hold')}**、绝对 {m(e_before,'trader_abs_pnl')}；公告后立即卖（162，早于 bot 反应）：净 {m(e_after,'trader_vs_hold')}、绝对 {m(e_after,'trader_abs_pnl')}；首送达→首 bot 单 {m(e_hold,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(e_hold,'bot_actions')}`。"
+            f"- **E 世界大战**：真实 WORLD_EVENT 卡 + 系统引导经 `NewsTickEngine.tick(160)` 发布，M1 队列延迟反应；持有不动：绝对 {m(e_hold,'trader_abs_pnl')}（净 {m(e_hold,'trader_vs_hold')}）、MM 引导应用 {g(e_hold,'mm_guidance_applied')}、引导 trace {g(e_hold,'guidance_traces')}；提前卖 300@9.90 后公告再买回：净 **{m(e_before,'trader_vs_hold')}**（3 seeds 均正）、绝对 {m(e_before,'trader_abs_pnl')}；公告后立即卖（162，早于 bot 首单）：净中位 {m(e_after,'trader_vs_hold')}（2/3 seeds 因 MM 库存偏斜后价回到 10.07 而为负，仅 1 seed 9.90 时 +9.25）——**“公告后再跑”不稳健**；首送达→首 bot 单 {m(e_hold,'first_delivery_to_first_bot_order_seconds')}s、bot `{mode(e_hold,'bot_actions')}`。"
         )
     f_none = sel(scenario="F", arm="suppress_none")
     f_pre, f_pre100 = sel(scenario="F", arm="suppress_pre_25", suppress_budget=65.0), sel(scenario="F", arm="suppress_pre_100", suppress_budget=65.0, channel_fee_ratio=1.0)
@@ -3147,7 +3151,7 @@ def _append_formal_readings(lines: List[str], rows: Sequence[Mapping[str, Any]])
     f_coal = sel(scenario="F", arm="coalition_vs_rich", suppress_budget=65.0, coalition_members=13)
     if f_none or f_pre:
         lines.append(
-            f"- **F 富豪压制**（真实 SOURCE 压制 + M3 托管）：无压制基线：rich 绝对 **{m(f_none,'rich_abs_pnl')}**、清算价值 {m(f_none,'rich_liquidation_value')}、bot `{mode(f_none,'bot_actions')}`、rival 费用 {m(f_none,'trader_fees')}；预压制 65（25%）：rich 绝对 **{m(f_pre,'rich_abs_pnl')}**、清算价值 {m(f_pre,'rich_liquidation_value')}、拦截 {mn(f_pre,'promo_blocked',1)} 位、推广费 {m(f_pre,'promotion_fee')}、渠道费 {m(f_pre,'channel_fee')}、退款 {mn(f_pre,'promo_refund',1)}、压制方花费 {mn(f_pre,'suppress_spent',1)}、bot `{mode(f_pre,'bot_actions')}`；预压制 65（100%）：rich 绝对 {m(f_pre100,'rich_abs_pnl')}、渠道费 {m(f_pre100,'channel_fee')}、bot `{mode(f_pre100,'bot_actions')}`；晚压制 45（批1 已发后）：拦截 {mn(f_late,'promo_blocked',1)} 位、推广费 {m(f_late,'promotion_fee')}、bot `{mode(f_late,'bot_actions')}`；压制+独立披露：rich 绝对 {m(f_ind,'rich_abs_pnl')}、bot `{mode(f_ind,'bot_actions')}`、反证方动作 `{mode(f_ind,'counter_actions')}`；联盟 39 位 vs 富豪预算 65：拦截 {mn(f_coal,'promo_blocked',1)} 位、推广费 {m(f_coal,'promotion_fee')}、渠道费 {m(f_coal,'channel_fee')}、rich 绝对 {m(f_coal,'rich_abs_pnl')}、bot `{mode(f_coal,'bot_actions')}`。"
+            f"- **F 富豪压制**（真实 SOURCE 压制 + M3 托管；**固定小预算 65/45，不是富豪 1%=10,000**）：无压制基线：rich 绝对 **{m(f_none,'rich_abs_pnl')}**、清算价值 **{m(f_none,'rich_liquidation_value')}**、bot `{mode(f_none,'bot_actions')}`、rival 费用 {m(f_none,'trader_fees')}；预压制 65（25%）：rich 绝对 **{m(f_pre,'rich_abs_pnl')}**、清算价值 **{m(f_pre,'rich_liquidation_value')}**、拦截 {mn(f_pre,'promo_blocked',1)} 位、推广费 {m(f_pre,'promotion_fee')}、渠道费 {m(f_pre,'channel_fee')}、退款 {mn(f_pre,'promo_refund',1)}、压制方花费 {mn(f_pre,'suppress_spent',1)}、bot `{mode(f_pre,'bot_actions')}`；预压制 65（100%）：rich 绝对 {m(f_pre100,'rich_abs_pnl')}、渠道费 {m(f_pre100,'channel_fee')}、bot `{mode(f_pre100,'bot_actions')}`；晚压制 45（批1 已发后）：预算 9 个拦截位被 promo+自然机会竞争（promo 被拦 {mn(f_late,'promo_blocked',1)} 位、自然被拦约 {_fmt((mean(f_late,'suppress_blocks') or 0)-(mean(f_late,'promo_blocked') or 0),1)} 位）、实际送达 {mn(f_late,'delivered_total',1)} 位、bot `{mode(f_late,'bot_actions')}`、rich 绝对 {m(f_late,'rich_abs_pnl')}、清算 {m(f_late,'rich_liquidation_value')}；压制+独立披露：rich 绝对 {m(f_ind,'rich_abs_pnl')}、清算 {m(f_ind,'rich_liquidation_value')}、bot `{mode(f_ind,'bot_actions')}`、独立材料动作 `{mode(f_ind,'counter_actions')}`；联盟 39 位 vs 预算 65：拦截 {mn(f_coal,'promo_blocked',1)} 位、送达 {mn(f_coal,'delivered_total',1)} 位、推广费 {m(f_coal,'promotion_fee')}、渠道费 {m(f_coal,'channel_fee')}、rich 绝对 {m(f_coal,'rich_abs_pnl')}、清算 {m(f_coal,'rich_liquidation_value')}、bot `{mode(f_coal,'bot_actions')}`。"
         )
     lines.append("")
     lines.append("> 以上为正式 timed 行按 seed 聚合（3 seeds；`n` 为有效行数）；逐行数值、`row_key`、批次时刻与 `notes` 见 `scenario_rows.csv` / `results.json`。")

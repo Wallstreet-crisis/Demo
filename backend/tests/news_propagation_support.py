@@ -411,8 +411,10 @@ class PropagationEnv:
         return self.post("/news/forward", actor=actor, body=body, key=key or f"fwd-{uuid4()}")
 
     # -- due processing / controlled clock --------------------------------
-    def process(self, *, limit: int | None = None) -> Dict[str, Any]:
-        self.last_process = news_propagation.process_due(now=self.current_dt(), limit=limit)
+    def process(self, *, limit: int | None = None, runner: Any = None) -> Dict[str, Any]:
+        self.last_process = news_propagation.process_due(
+            now=self.current_dt(), limit=limit, runner=runner
+        )
         return self.last_process
 
     def _next_due_dt(self) -> Optional[datetime]:
@@ -437,19 +439,21 @@ class PropagationEnv:
             pass
         return min(candidates) if candidates else None
 
-    def run_until(self, target_seconds: float, *, max_steps: int = 200) -> Dict[str, Any]:
+    def run_until(
+        self, target_seconds: float, *, max_steps: int = 200, runner: Any = None
+    ) -> Dict[str, Any]:
         """Advance the room clock through due task times up to ``target_seconds``.
 
         Each due instant is visited in order (so natural decisions happen near
         their real due times instead of all being late-executed at the end),
         then due propagation tasks are processed.  Returns the last process
-        outcome.
+        outcome.  Pass ``runner=`` to let time-core run real bot reaction tasks.
         """
         target = self.t(target_seconds)
         now = self.current_dt()
         if now > target:
             target = now
-        outcome = self.process()
+        outcome = self.process(runner=runner)
         steps = 0
         while steps < max_steps:
             due = self._next_due_dt()
@@ -457,13 +461,13 @@ class PropagationEnv:
             if due is None or due > target:
                 if now < target:
                     self.set_now(target)
-                outcome = self.process()
+                outcome = self.process(runner=runner)
                 break
             when = due if due > now else now
             if when > target:
                 when = target
             self.set_now(when)
-            outcome = self.process()
+            outcome = self.process(runner=runner)
             steps += 1
             if when >= target:
                 # Process anything else that became due exactly at target.
@@ -472,7 +476,7 @@ class PropagationEnv:
                     if nxt is None or nxt > target:
                         break
                     self.set_now(max(nxt, target))
-                    outcome = self.process()
+                    outcome = self.process(runner=runner)
                     steps += 1
                 break
         return outcome

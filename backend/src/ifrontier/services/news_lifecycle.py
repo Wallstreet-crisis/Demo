@@ -926,7 +926,10 @@ def __getattr__(name: str):
 
         return getattr(news_fact_lifecycle, name)
     if name in {"handle_lifecycle_task", "TIME_TASK_HANDLERS"}:
-        from ifrontier.services import news_lifecycle_tasks
+        try:
+            from ifrontier.services import news_lifecycle_tasks
+        except Exception:  # pragma: no cover - partial checkout must stay importable
+            raise AttributeError(name) from None
 
         return getattr(news_lifecycle_tasks, name)
     raise AttributeError(name)

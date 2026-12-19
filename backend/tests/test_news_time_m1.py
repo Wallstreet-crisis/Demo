@@ -231,7 +231,11 @@ def test_holiday_multi_message_backlog_survives_and_all_judged_at_open(timed_new
     # Advance more than the 180s natural window but before reopen: still pending.
     h.set_clock(holiday + timedelta(seconds=600))
     still = h.reaction_tasks()
-    assert all(x["status"] == "PENDING" for x in still)
+    assert all(x["status"] == "PENDING" for x in still), [
+        (x["variant_id"], x["cohort_id"], x["status"], x["due_at"], x["attempts"], x["result"].get("status"), x["result"].get("reason"))
+        for x in still
+        if x["status"] != "PENDING"
+    ]
     assert h.bot_orders() == []
 
     # Reopen: all 18 tasks are due and evaluated; multi-symbol orders appear.
@@ -617,6 +621,68 @@ def test_omen_grant_deliveries_enqueue_delayed_reactions(timed_news_room):
 # ---------------------------------------------------------------------------
 # Production call sites: legacy /news/propagate (run_promotion_reactions)
 # ---------------------------------------------------------------------------
+
+
+def test_periodic_spawn_delivery_enqueues_reaction_instead_of_reacting_immediately(
+    timed_news_room, monkeypatch
+):
+    random.seed(20261219)
+    h = timed_news_room(
+        "m1-spawn", presence=False, players={"host": 100_000.0, "alice": 200_000.0}, clock=t(T0)
+    )
+    tick_engine = h.engine.news_tick_engine
+    tick_engine._small_news_interval_seconds = 1
+    tick_engine._last_small_news_at = None
+    # Pick one institutional bot deterministically from the real user list so
+    # the SYSTEM_SPAWN delivery targets a bot with cash/positions.
+    monkeypatch.setattr(
+        "ifrontier.services.news_tick.py_random.sample",
+        lambda population, k: ["bot:inst:1"],
+    )
+    monkeypatch.setattr("ifrontier.services.news_tick.py_random.randint", lambda a, b: 1)
+
+    result = h.tick_at(t(T0))
+    delivered = h.query(
+        "SELECT d.variant_id, d.to_player_id, d.delivered_at, d.delivery_reason "
+        "FROM news_deliveries d WHERE d.delivery_reason = 'SYSTEM_SPAWN' ORDER BY d.rowid ASC"
+    )
+    assert len(delivered) == 1, delivered
+    variant_id = str(delivered[0]["variant_id"])
+    assert delivered[0]["to_player_id"] == "bot:inst:1"
+    assert delivered[0]["delivered_at"] == t(T0).isoformat()
+    assert any(
+        ev.get("event_type") == "news.delivered"
+        or "DELIVERED" in str(ev.get("event_type") or "")
+        for ev in result.get("spawned_events") or []
+        if isinstance(ev, dict)
+    ), [ev.get("event_type") for ev in result.get("spawned_events") or [] if isinstance(ev, dict)]
+    # Delivery instant: no immediate bot order, one durable delivery task.
+    assert h.bot_orders() == []
+    tasks = h.reaction_tasks(variant_id=variant_id)
+    assert len(tasks) == 1, [
+        (x["kind"], x["cohort_id"], x["status"]) for x in h.reaction_tasks()
+    ]
+    task = tasks[0]
+    assert task["kind"] == "NEWS_REACTION_BOT_DELIVERY"
+    assert task["status"] == "PENDING"
+    assert task["dedupe_key"] == f"reaction:bot:delivery:{variant_id}:bot:inst:1"
+    assert task["due_at"] == t(DUE).isoformat()
+
+    # Due instant: the delivered SYSTEM_SPAWN material is judged once.
+    h.set_clock(t(DUE))
+    h.tick_at(t(DUE))
+    tasks = h.wait_reaction_tasks(count=1, variant_id=variant_id)
+    assert tasks[0]["status"] == "DONE"
+    assert tasks[0]["completed_at"] == t(DUE).isoformat()
+    assert tasks[0]["result"].get("decisions"), "delivered SYSTEM_SPAWN was not judged"
+    assert not tasks[0]["result"].get("fallback")
+    orders = h.bot_orders()
+    assert all(o["created_at"] == t(DUE).isoformat() for o in orders)
+    print(
+        "M1-SPAWN "
+        f"variant={variant_id[:8]} task={task['task_id'][:8]} "
+        f"outcome={tasks[0]['result'].get('outcome')} orders={len(orders)}"
+    )
 
 
 def test_legacy_propagate_enqueues_bot_delivery_reaction_once(timed_news_room):

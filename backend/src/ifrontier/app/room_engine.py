@@ -103,6 +103,14 @@ class RoomEngine:
 
             _ensure_news_flow_schema()
 
+            # 1.07 Round 25 unified delivery schema.  M3 promotion batches may be
+            # the first news action in a fresh room; the batch handler runs in a
+            # transaction where lazy DDL is forbidden, so prepare it at bootstrap
+            # (idempotent; old rooms also get additive tables here).
+            from ifrontier.infra.sqlite.news_delivery import ensure_schema as _ensure_news_delivery_schema
+
+            _ensure_news_delivery_schema(force=True)
+
             # 1a. Ensure the additive world-fact / plot-instance tables exist
             # before any write transaction (idempotent; also covers rooms whose
             # schema predates the explicit init_schema migration) so consuming
