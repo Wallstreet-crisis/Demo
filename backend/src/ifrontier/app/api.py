@@ -1290,14 +1290,54 @@ class HostingDisableResponse(BaseModel):
     event_id: UUID
     correlation_id: UUID | None
 
+
+def _infer_caste_for_account(account_id: str) -> str | None:
+    """为托管 AI 账户推断一个合理的入局阶级。
+
+    依据账户命名中的玩家类型粗略分层，让新创建的 AI 托管账户
+    也能拿到与 bootstrap 玩家一致的初始资金：
+      - 对冲/机构/内幕/动量/套利/做市 => ELITE (1M)
+      - 普通交易者/投机客/逆势 => MIDDLE (200K)
+      - 散户 => WORKING (50K)
+    """
+    low = str(account_id).lower()
+    if any(k in low for k in ("hedge", "inst", "insider", "momenta", "arb", "mm")):
+        return "ELITE"
+    if any(k in low for k in ("retail",)):
+        return "WORKING"
+    if any(k in low for k in ("trader", "spec", "contrarian")):
+        return "MIDDLE"
+    return None
+
+
 @router.post("/hosting/{user_id}/enable")
 async def hosting_enable(user_id: str) -> HostingEnableResponse:
     prefixed = f"user:{user_id}" if not user_id.startswith("user:") else user_id
     assert_player_can_act(prefixed)
     try:
-        get_snapshot(prefixed)
+        snap = get_snapshot(prefixed)
     except Exception:
-        create_account(prefixed, owner_type="user", initial_cash=0.0)
+        snap = None
+    if snap is None:
+        # AI 托管玩家也应有入局资金，否则无法参与真实交易。
+        # 与 /players/bootstrap 一致：优先 caste 配置，其次环境变量，最后 0。
+        caste_id = _infer_caste_for_account(prefixed)
+        c_cfg = get_caste_config(caste_id) if caste_id else None
+        initial_cash = float(os.getenv("IF_HOSTING_INITIAL_CASH") or "0") or (c_cfg.initial_cash if c_cfg else 0.0)
+        create_account(prefixed, owner_type="user", initial_cash=float(initial_cash), caste_id=caste_id)
+    elif os.getenv("IF_HOSTING_TOPUP_EMPTY_ACCOUNTS", "").lower() in ("1", "true", "yes"):
+        # 修复遗留空账户：cash=0 且无持仓时按 caste 补发初始资金（幂等，仅生效一次）。
+        if snap.cash == 0 and not snap.positions and snap.caste_id is None:
+            caste_id = _infer_caste_for_account(prefixed)
+            c_cfg = get_caste_config(caste_id) if caste_id else None
+            bonus_cash = (c_cfg.initial_cash if c_cfg else 0.0) or float(os.getenv("IF_HOSTING_INITIAL_CASH") or "0")
+            if bonus_cash > 0:
+                conn = get_connection()
+                with conn:
+                    conn.execute(
+                        "UPDATE accounts SET caste_id = ?, cash = ? WHERE account_id = ?",
+                        (caste_id, bonus_cash, prefixed),
+                    )
     st = upsert_hosting_state(user_id=user_id, enabled=True, status="ON_IDLE")
     from ifrontier.domain.events.payloads import AiHostingStateChangedPayload
     
@@ -2028,6 +2068,7 @@ class PlayerAccountResponse(BaseModel):
     positions: Dict[str, float]
     caste_id: str | None = None
 
+
 _ONBOARDING_TEST_FUNDING_ENV = "IF_ONBOARDING_TEST_FUNDING"
 
 
@@ -2135,7 +2176,6 @@ def _onboarding_existing_access_ok(
     return True
 
 
-
 class PlayerBootstrapRequest(BaseModel):
     player_id: str
     initial_cash: float | None = None
@@ -2147,6 +2187,14 @@ async def _warm_player_bootstrap_data(*, player_id: str, account_id: str, prefer
         from ifrontier.infra.sqlite.securities import list_securities
 
         def _run_warmup() -> None:
+            # 确保玩家（含 AI 托管玩家）在新闻用户表中，否则收不到新闻投递
+            # 无法产生新闻驱动的交易决策。幂等：INSERT OR IGNORE。
+            try:
+                from ifrontier.infra.sqlite.news import create_user as news_create_user
+                news_create_user(player_id)
+            except Exception:
+                pass
+
             value_account(account_id=account_id, discount_factor=1.0)
             get_market_session()
             get_market_trends(symbols=[])
@@ -2303,8 +2351,9 @@ async def players_bootstrap(req: PlayerBootstrapRequest, request: Request = None
                 conn.execute(
                     "UPDATE accounts SET caste_id = ? WHERE account_id = ?",
                     (cfg.caste_id, account_id),
-            snap = get_snapshot(account_id)
                 )
+            snap = get_snapshot(account_id)
+
     asyncio.create_task(
         _warm_player_bootstrap_data(
             player_id=str(plain),
@@ -2313,10 +2362,18 @@ async def players_bootstrap(req: PlayerBootstrapRequest, request: Request = None
         )
     )
 
-
-    # 确保 SQLite 中存在该玩家 User 记录，供新闻传播使用。
+    # 同步注册新闻用户（幂等），确保 AI 托管玩家能收到新闻投递。
+    # 托管代理使用无前缀 user_id（如 ai:trader_1）读取收件箱。
     try:
         from ifrontier.infra.sqlite import news as news_db
+        news_db.create_user(str(req.player_id))
+    except Exception:
+        pass
+    # 确保 SQLite 中存在该玩家 User 记录，供新闻传播使用。
+    # 同时注册无前缀 player_id（AI 托管代理读取收件箱用）与带前缀账户。
+    try:
+        from ifrontier.infra.sqlite import news as news_db
+        news_db.create_user(str(req.player_id))
         news_db.create_user(account_id)
     except Exception:
         pass
@@ -2370,9 +2427,9 @@ async def room_join(req: RoomJoinRequest) -> RoomJoinResponse:
     plain, account_id = _canonical_onboarding_player(req.player_id)
     try:
         snap = get_snapshot(account_id)
+        if snap.caste_id:
             # Public onboarding probe: status/caste only, never balances or
             # positions (those belong to the authenticated account view).
-        if snap.caste_id:
             return RoomJoinResponse(
                 status="already_onboarded",
                 caste_id=snap.caste_id,

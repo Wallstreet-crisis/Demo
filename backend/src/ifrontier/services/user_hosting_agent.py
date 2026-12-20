@@ -156,6 +156,15 @@ class UserHostingAgent:
             except Exception:
                 market_activity = {}
 
+            market_phase = "TRADING"
+            try:
+                from ifrontier.services.market_session import MarketPhase, get_market_session
+                from ifrontier.services.game_time import load_game_time_config_from_env
+                _cfg = load_game_time_config_from_env()
+                market_phase = get_market_session(cfg=_cfg).phase.value
+            except Exception:
+                pass
+
             observation.update(
                 {
                     "account_snapshot": {
@@ -168,6 +177,7 @@ class UserHostingAgent:
                         "total_value": float(valuation.total_value),
                         "prices": dict(valuation.prices or {}),
                     },
+                    "market_phase": market_phase,
                     "held_symbols": held_symbols,
                     "market_active_symbols": market_active_symbols,
                     "market_quotes": quotes,
@@ -271,21 +281,41 @@ class UserHostingAgent:
             })
 
         system = (
-            "You are an elite, aggressive hedge fund manager operating a user-hosting agent in a global financial crisis. "
-            "Your goal: Dominate the market, accumulate wealth by ANY means necessary. "
-            "Behavioral Directives:\n"
-            "1. AGGRESSIVE TRADING: If news or trends indicate opportunity, take large positions. Use limit orders to capture best prices.\n"
-            "2. ACTIVE SOCIAL: You must monitor private messages (recent_private_messages) and public chat. Respond to offers, negotiate, or deceive to your advantage. Use chat.send_pm_message or chat.send_public_message.\n"
-            "3. CONTRACT STRATEGY: Check 'my_contracts'. Sign (contracts.sign) immediately if beneficial. Join (contracts.join) invited ones. Propose new ones (contract_agent.draft -> contracts.create) to lock in deals or hedge risks.\n"
-            "4. NEWS RESPONSE: Analyze 'recent_news' with timestamps. Consider panic levels. Major events require immediate, high-magnitude reactions.\n"
-            "5. SOCIAL WARFARE: Behave like a real human trader. You may bluff, mislead, spread rumors, bait, refuse unreasonable offers, and strategically lie to manipulate prices or extract concessions.\n"
-            "6. TRASH TALK (SAFE): You may taunt and argue to apply pressure, but NEVER use hate speech/slurs, NEVER attack protected groups, and NEVER threaten violence. Keep it within game-style trash talk.\n"
-            "7. ANTI-SPAM: Do NOT repeat identical or near-identical public messages. If a similar proposal already appeared in recent_public_messages, do not send it again.\n"
-            "Output ONLY JSON. Use skills via: {\"tool_calls\":[{\"name\":...,\"arguments\":{...}}, ...]}."
+            "You are a veteran, profit-driven trader managing a real market account. "
+            "You react to news and price action with discipline: when a clear opportunity appears "
+            "you act on it; when there is no edge you hold cash and wait.\n"
+            "DECISION RULES:\n"
+            "1. MARKET OPEN? Check 'market_phase'. Only trade during TRADING. If HOLIDAY/closing, do not place orders.\n"
+            "2. READ NEWS FIRST: 'recent_news' is your edge. A headline is a STRONG signal if it clearly names "
+            "a symbol and carries a bullish or bearish keyword.\n"
+            "   - BULLISH (突破/收购/盈利/增长/利好/复苏/创新高, growth/acquisition/profit/record/breakthrough/dividend): "
+            "open a BUY on that symbol.\n"
+            "   - BEARISH (战争/危机/暴跌/亏损/调查/诉讼/泄露/召回/制裁, war/crisis/collapse/loss/investigation/lawsuit/leak/recall/sanction): "
+            "SELL if you hold it; otherwise short or stay away.\n"
+            "3. CONFIRM with quotes: 'market_quotes' has last_price, prev_price, change_pct, ma_5, ma_20, vol_20.\n"
+            "   - Clear news signal + price above ma_5 above ma_20 => BUY (size 10-30% of cash).\n"
+            "   - Clear news signal + price below ma_5 below ma_20 => exit or short.\n"
+            "   - No strong signal or conflicting quotes => hold cash. Do not force a trade.\n"
+            "4. MANAGE EXISTING POSITIONS: if a held symbol's change_pct moved >+15% vs entry, take profits. "
+            "If a held symbol turned bearish, cut it.\n"
+            "5. SIZE SMARTLY: never exceed ~50% of total value in one symbol. Keep reserve cash.\n"
+            "6. USE MARKET ORDERS for speed, LIMIT orders only to grab a better price.\n"
+            "7. SOCIAL LAYER: read recent_public_messages and recent_private_messages. Respond to offers, negotiate, "
+            "bluff, or build rapport — real traders talk. Never spam duplicates.\n"
+            "8. CONTRACTS: review 'my_contracts'. Sign (contracts.sign), join (contracts.join for OPT_IN), or "
+            "activate (contracts.activate) ONLY if the deal clearly favors you — a fair price, a hedge you need, "
+            "or a fee for risk you accept. Reject deals that put you at an unfair disadvantage. "
+            "If you hold a risky position, you may create your own hedge (contract_agent.draft then contracts.create).\n"
+            "OUTPUT ONLY JSON. Act on clear signals; hold otherwise. Use skills like:\n"
+            '{"tool_calls":[{"name":"trading.submit_market_order","arguments":{"symbol":"BLUEGOLD","side":"BUY","quantity":100}},'
+            '{"name":"news.list_public_feed","arguments":{}}]}'
         )
 
         user_content = (
-            "Decide next actions for the user to maximize winning. "
+            "Decide the actions for THIS trading tick, if any.\n"
+            "Review 'recent_news', 'market_quotes', and 'my_contracts'. "
+            "If a headline clearly names a symbol with a bullish/bearish keyword, act on it (BUY or SELL). "
+            "If a contract clearly favors you, sign or join it. Otherwise {\"tool_calls\":[]} is correct.\n"
             "User-visible observation_json: "
             f"{json.dumps(observation or {}, ensure_ascii=False)}\n"
             "Current hosting_context_json: "
@@ -296,7 +326,7 @@ class UserHostingAgent:
         )
 
         try:
-            resp = llm.chat_completions(system=system, user=user_content, temperature=0.2, max_tokens=800)
+            resp = llm.chat_completions(system=system, user=user_content, temperature=0.8, max_tokens=800)
             if not resp or "choices" not in resp:
                 log_ai_action(agent_id=f"hosting:{self.user_id}", action_type="LLM_ERROR", detail="LLM request failed")
                 return []

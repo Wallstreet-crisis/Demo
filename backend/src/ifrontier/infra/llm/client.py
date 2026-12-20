@@ -235,4 +235,9 @@ def extract_first_message_text(resp_json: Dict[str, Any]) -> str:
     content = msg.get("content")
     if isinstance(content, list):
         return "".join(str(x.get("text") or "") for x in content if isinstance(x, dict))
-    return str(content or "")
+    if content:
+        return str(content)
+    # 推理模型（如 deepseek-v4-flash）有时会把答案写入 reasoning_content，
+    # 而 content 为空；此时回退读取 reasoning_content，避免丢失决策。
+    reasoning = msg.get("reasoning_content")
+    return str(reasoning or "")
