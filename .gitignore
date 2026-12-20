@@ -1,4 +1,8 @@
 *.pyc
+__pycache__/
+.pytest_cache/
+/node_modules/
+/backend/ifrontier.db
 backend/src/data/
 backend/data/
 backend/logs/*
@@ -7,9 +11,6 @@ backend/logs/*
 .env.*
 deploy/.env
 deploy/.env.*
-logs/ai_behavior.log
-backend/src/logs/ai_behavior.log
-backend/src/logs/ai_behavior.log
 backend/src/global_studio.db
 backend/global_studio.db
 frontend/global_studio.db
